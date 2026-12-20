@@ -1,4 +1,4 @@
-# MatFun
+# mat.c
 
 A small, self-contained 2-D and 3-D (batched) matrix library in C with
 hand-written SIMD microkernels for ARM64 (NEON) and x86-64 (AVX2+FMA).
@@ -84,8 +84,8 @@ main.c                # small benchmark / smoke test
 
 ## Documentation
 
-- [docs/usage.md](docs/usage.md) - building, views, GEMM, elementwise ops.
-- [docs/design.md](docs/design.md) - kernel selection, streaming, epilogue
+- [Usage.md](docs/Usage.md) - building, views, GEMM, elementwise ops.
+- [Design.md](docs/Design.md) - kernel selection, streaming, epilogue
   fusion, thread pool, performance.
 
 ## Notes
