@@ -5,8 +5,11 @@
 ### 构建 / 工具链
 - [x] Makefile 适配目录结构（根 `main.c` + `mat/src` + `vendor/rng`）
 - [x] 头文件统一裸名 + `-I` 路径解析
-- [x] `bear` 生成 `compile_commands.json`，修复 clangd 嵌套目录误报（`make cdb` 重新生成）
+- [x] `make cdb` 通过 `bear -- $(MAKE) -B all bench $(TEST_BINS)` 生成 `compile_commands.json`（Bear 4.3.1 Windows 使用 wrapper 模式，非 CMake 项目需在 MSYS2 UCRT64 环境执行）；`.cache/clangd/index` 由 clangd 后台索引自动生成
+- [x] Windows MinGW 默认 `CC` 回退为 `gcc`（无 `cc.exe`），`make run` 可直接执行，显式 `CC=...` 仍可覆盖
+- [x] `make hot` 按平台分支：Windows 使用 `watchexec -c -r -e c,h --shell=none -- $(MAKE) run`（清屏并绕过默认 PowerShell shell），POSIX 保留 `find ... | entr -c $(MAKE) run`
 - [x] `mat` 编译为静态库 `lib/libmat.a`（`make lib`），无 rng 依赖（现含 `mul.o`/`utils.o`/`elementwise.o`/`parallel.o`）
+- [x] `MAT2_SIMD` 的 `target_clones` 仅限 ELF 目标启用，规避 MinGW PE/COFF 不支持 ifunc 的编译失败
 
 ### 正确性
 - [x] 修复 `mat/src/mul.c` 缺失 `<stddef.h>` 的编译错误

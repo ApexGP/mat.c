@@ -31,7 +31,8 @@
 #endif
 
 // Multi-version fallback for auto-vectorized kernels on GCC x86 builds.
-#if defined(__GNUC__) && !defined(__clang__) &&                                \
+// target_clones depends on ELF ifunc; MinGW PE/COFF and Mach-O reject it.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__ELF__) &&          \
     (defined(__x86_64__) || defined(__i386__))
 #define MAT2_SIMD __attribute__((target_clones("arch=x86-64-v3", "default")))
 #else

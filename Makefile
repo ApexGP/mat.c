@@ -4,6 +4,13 @@ BIN = bin
 LIBDIR = lib
 LIB = $(LIBDIR)/libmat.a
 
+# MinGW ships gcc.exe without a cc.exe alias; keep explicit CC=... overrides.
+ifeq ($(origin CC),default)
+ifeq ($(OS),Windows_NT)
+CC := gcc
+endif
+endif
+
 # Parallel build by default (override with `make -jN` or `make JOBS=N`).
 # Skipped when `clean` is in the same invocation to avoid clean/build races.
 ifeq ($(origin JOBS), undefined)
@@ -114,13 +121,20 @@ run: $(EXE)
 	@$(EXE)
 
 hot:
+ifeq ($(OS),Windows_NT)
+	@watchexec -c -r -e c,h --shell=none -- $(MAKE) run
+else
 	@find . -type f \( -name '*.c' -o -name '*.h' \) \
 		-not -path './$(OBJ)/*' -not -path './$(BIN)/*' \
-		-not -path './$(LIBDIR)/*' | entr -c make run
+		-not -path './$(LIBDIR)/*' | entr -c $(MAKE) run
+endif
 
 clean:
 	@rm -rf $(BIN) $(OBJ) $(LIBDIR)
 
+# Generate compile_commands.json via Bear for clangd/clang-tidy.
+# Windows: without CMake, run this target inside an MSYS2 (UCRT64) shell
+# (launch with `ucrt64` from PowerShell), e.g. `make cdb CC=gcc AR=ar`.
 cdb:
 	@bear -- $(MAKE) -B all bench $(TEST_BINS)
 
