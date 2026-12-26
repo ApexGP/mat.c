@@ -1,21 +1,25 @@
-// Mat3 elementwise benchmark: add, in-place add, axpy, and batch=1 broadcast.
+// Mat3 elementwise benchmark: add, in-place add, axpy, batch=1 broadcast,
+// constant fill, and sequential/parallel callback initialization.
 //
 // Usage: bin/benchmark/mat3/bench_elementwise [batch] [n] [iters]
 #include "elementwise.h"
 #include "rng.h"
 #include "timer.h"
+#include "utils.h"
 #include <stdio.h>
 #include <stdlib.h>
 
-static void fill3(Mat3 *m, Rng *rng) {
-  for (uint32_t b = 0; b < m->batch; ++b) {
-    float *slice = m->data + (size_t)b * m->batch_stride;
-    for (uint32_t i = 0; i < m->rows; ++i) {
-      float *row = slice + (size_t)i * m->row_stride;
-      for (uint32_t j = 0; j < m->cols; ++j)
-        row[(size_t)j * m->col_stride] = rng_f(rng);
-    }
-  }
+static float rng_init3(uint32_t batch, uint32_t row, uint32_t col, void *ctx) {
+  (void)batch;
+  (void)row;
+  (void)col;
+  return rng_f((Rng *)ctx);
+}
+
+static float coord_init3(uint32_t batch, uint32_t row, uint32_t col,
+                         void *ctx) {
+  (void)ctx;
+  return (float)((batch * 131u + row * 31u + col) & 255u) * 0x1p-8f;
 }
 
 int main(int argc, char **argv) {
@@ -36,9 +40,9 @@ int main(int argc, char **argv) {
   Mat3 Bm = {B, n, n, n * n, n, 1, b};
   Mat3 B1 = {1, n, n, n * n, n, 1, b1};
   Mat3 C = {B, n, n, n * n, n, 1, c};
-  fill3(&A, &rng);
-  fill3(&Bm, &rng);
-  fill3(&B1, &rng);
+  initMat3(&A, rng_init3, &rng);
+  initMat3(&Bm, rng_init3, &rng);
+  initMat3(&B1, rng_init3, &rng);
 
 #define RUN_EW(name, bytes_per_elem, expr)                                     \
   do {                                                                         \
@@ -61,6 +65,9 @@ int main(int argc, char **argv) {
   RUN_EW("add inplace", 12, addMat3InPlace(&A, &Bm));
   RUN_EW("axpy", 12, axpyMat3(&A, 1.25f, &Bm));
   RUN_EW("add bcast B[1]", 8, addMat3(&C, &A, &B1));
+  RUN_EW("fill", 4, fillMat3(&C, 1.0f));
+  RUN_EW("init", 4, initMat3(&C, coord_init3, NULL));
+  RUN_EW("init parallel", 4, initMat3Parallel(&C, coord_init3, NULL));
 
 #undef RUN_EW
 

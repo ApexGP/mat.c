@@ -27,6 +27,26 @@ void printMat2(const Mat2 *m);
 // Transposed view: shares `data` with m (no copy); swaps dims and both strides.
 Mat2 transposeMat2(const Mat2 *m);
 
+// Elementwise initializer callback for Mat2.
+typedef float (*Mat2InitFn)(uint32_t row, uint32_t col, void *ctx);
+
+// Fill every element of `m` with constant `value` (supports arbitrary positive
+// strides; uses SIMD and the shared thread pool for large views). Output view
+// `m` must not have overlapping elements.
+void fillMat2(Mat2 *m, float value);
+
+// Initialize every element of `m` sequentially in row-major order
+// (row 0..rows-1, col 0..cols-1) via `fn(row, col, ctx)`. Safe for stateful
+// callbacks (e.g. an RNG passed through `ctx`). Output view `m` must not have
+// overlapping elements.
+void initMat2(Mat2 *m, Mat2InitFn fn, void *ctx);
+
+// Parallel counterpart of initMat2 over disjoint row chunks on the shared
+// thread pool (falls back inline for small views). `fn` must be thread-safe
+// with respect to `ctx` (e.g. stateless coordinate formula or read-only `ctx`).
+// Output view `m` must not have overlapping elements.
+void initMat2Parallel(Mat2 *m, Mat2InitFn fn, void *ctx);
+
 // =================================== Mat3 ===================================
 
 // 3-D view (rank-3 tensor / batched 2-D matrix).
@@ -54,6 +74,25 @@ Mat3 transposeMat3(const Mat3 *m);
 // Zero-copy axis permutation. (d0, d1, d2) must be a permutation of {0, 1, 2},
 // where 0 = batch, 1 = rows, 2 = cols.
 Mat3 permuteMat3(const Mat3 *m, uint32_t d0, uint32_t d1, uint32_t d2);
+
+// Elementwise initializer callback for Mat3.
+typedef float (*Mat3InitFn)(uint32_t batch, uint32_t row, uint32_t col,
+                            void *ctx);
+
+// Fill every element of `m` with constant `value` (supports arbitrary positive
+// strides; uses SIMD and the shared thread pool for large views). Output view
+// `m` must not have overlapping elements.
+void fillMat3(Mat3 *m, float value);
+
+// Initialize every element of `m` sequentially in (batch, row, col) order via
+// `fn(batch, row, col, ctx)`. Safe for stateful callbacks (e.g. an RNG passed
+// through `ctx`). Output view `m` must not have overlapping elements.
+void initMat3(Mat3 *m, Mat3InitFn fn, void *ctx);
+
+// Parallel counterpart of initMat3 over disjoint (batch, row) chunks on the
+// shared thread pool. `fn` must be thread-safe with respect to `ctx`.
+// Output view `m` must not have overlapping elements.
+void initMat3Parallel(Mat3 *m, Mat3InitFn fn, void *ctx);
 
 // ================================= Runtime ==================================
 

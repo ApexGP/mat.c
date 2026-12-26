@@ -63,6 +63,16 @@ static void ewScaleInPlaceScalar(float *c, float beta, uint32_t N, uint32_t m0,
   }
 }
 
+MAT2_SIMD
+static void ewFillScalar(float *c, float value, uint32_t N, uint32_t m0,
+                         uint32_t m1, uint32_t c_row_stride) {
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *cr = c + (size_t)i * c_row_stride;
+    for (uint32_t j = 0; j < N; ++j)
+      cr[j] = value;
+  }
+}
+
 void mat2EwAddContiguous(float *restrict c, const float *restrict a,
                          const float *restrict b, uint32_t N, uint32_t m0,
                          uint32_t m1, uint32_t c_row_stride,
@@ -121,6 +131,17 @@ void mat2EwScaleInPlaceContiguous(float *c, float beta, uint32_t N, uint32_t m0,
   }
 #endif
   ewScaleInPlaceScalar(c, beta, N, m0, m1, c_row_stride);
+}
+
+void mat2EwFillContiguous(float *c, float value, uint32_t N, uint32_t m0,
+                          uint32_t m1, uint32_t c_row_stride) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwFillAvx2(c, value, N, m0, m1, c_row_stride);
+    return;
+  }
+#endif
+  ewFillScalar(c, value, N, m0, m1, c_row_stride);
 }
 
 #else

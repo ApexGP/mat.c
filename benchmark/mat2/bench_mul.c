@@ -5,15 +5,14 @@
 #include "mul.h"
 #include "rng.h"
 #include "timer.h"
+#include "utils.h"
 #include <stdio.h>
 #include <stdlib.h>
 
-static void fill(Mat2 *m, Rng *rng) {
-  for (uint32_t i = 0; i < m->rows; ++i) {
-    float *row = m->data + (size_t)i * m->row_stride;
-    for (uint32_t j = 0; j < m->cols; ++j)
-      row[(size_t)j * m->col_stride] = rng_f(rng);
-  }
+static float rng_init2(uint32_t row, uint32_t col, void *ctx) {
+  (void)row;
+  (void)col;
+  return rng_f((Rng *)ctx);
 }
 
 int main(int argc, char **argv) {
@@ -37,11 +36,11 @@ int main(int argc, char **argv) {
   Mat2 AtStore = {n, n, n, 1, at_store};
   Mat2 C = {n, n, n, 1, c};
   Mat2 D = {n, n, n, 1, d};
-  fill(&A, &rng);
-  fill(&B, &rng);
-  fill(&BtStore, &rng);
-  fill(&AtStore, &rng);
-  fill(&D, &rng);
+  initMat2(&A, rng_init2, &rng);
+  initMat2(&B, rng_init2, &rng);
+  initMat2(&BtStore, rng_init2, &rng);
+  initMat2(&AtStore, rng_init2, &rng);
+  initMat2(&D, rng_init2, &rng);
   Mat2 BT = transposeMat2(&BtStore);
   Mat2 AT = transposeMat2(&AtStore);
 

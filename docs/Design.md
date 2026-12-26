@@ -9,7 +9,7 @@ owned by the caller; the library only provides views and operations.
 ## Modules
 
 ``` bash
-mat/include/utils.h                        # Mat2/Mat3 views, slice/transpose/permute, thread config
+mat/include/utils.h                        # Mat2/Mat3 views, slice/transpose/permute, fill/init, thread config
 mat/include/mul.h                          # mulMat2/gemmMat2, mulMat3/gemmMat3
 mat/include/elementwise.h                  # add/addInPlace/axpy for Mat2 and Mat3
 mat/src/internal.h                         # architecture detection, runtime AVX2 probe, aligned alloc, safe ceil-div
@@ -153,7 +153,8 @@ ranges on a single shared thread pool:
 | `MAT3_INTRA_SLICE_MIN_WORK` | 2^27 | per-slice MACs (~512³) above which Mat3 switches from batch-parallel to intra-slice parallel |
 | `MATMUL_PACKB_THREAD_MIN_WORK` | 2^16 | elements before parallelizing `packB` |
 | `MATMUL_EPILOGUE_THREAD_MIN_WORK` | 2^19 | elements before threading standalone epilogue |
-| `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | 2^19 | elements before threading elementwise ops |
+| `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | 2^19 | elements before threading elementwise ops and `fillMat{2,3}` |
+| `MAT2_INIT_THREAD_MIN_WORK` | 2^16 | elements before threading `initMat{2,3}Parallel` |
 | `MAT2_MAX_THREADS` | 16 | upper cap on pool concurrency |
 | `MAT2_POOL_SPIN_ITERS` | 4096 | spin iterations before condvar sleep |
 

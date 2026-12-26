@@ -1,20 +1,23 @@
-// Elementwise benchmark: add, in-place add, and axpy. All three move about
-// 12 bytes per element (two reads + one write), so the reported throughput is
-// a practical DRAM-bandwidth check.
+// Elementwise benchmark: add, in-place add, axpy (12 B/elem), constant fill,
+// and sequential/parallel callback initialization (4 B/elem write traffic).
 //
 // Usage: bin/benchmark/mat2/bench_elementwise [n] [iters]
 #include "elementwise.h"
 #include "rng.h"
 #include "timer.h"
+#include "utils.h"
 #include <stdio.h>
 #include <stdlib.h>
 
-static void fill(Mat2 *m, Rng *rng) {
-  for (uint32_t i = 0; i < m->rows; ++i) {
-    float *row = m->data + (size_t)i * m->row_stride;
-    for (uint32_t j = 0; j < m->cols; ++j)
-      row[(size_t)j * m->col_stride] = rng_f(rng);
-  }
+static float rng_init2(uint32_t row, uint32_t col, void *ctx) {
+  (void)row;
+  (void)col;
+  return rng_f((Rng *)ctx);
+}
+
+static float coord_init2(uint32_t row, uint32_t col, void *ctx) {
+  (void)ctx;
+  return (float)((row * 31u + col) & 255u) * 0x1p-8f;
 }
 
 int main(int argc, char **argv) {
@@ -32,11 +35,11 @@ int main(int argc, char **argv) {
   Mat2 A = {n, n, n, 1, a};
   Mat2 B = {n, n, n, 1, b};
   Mat2 C = {n, n, n, 1, c};
-  fill(&A, &rng);
-  fill(&B, &rng);
-  fill(&C, &rng);
+  initMat2(&A, rng_init2, &rng);
+  initMat2(&B, rng_init2, &rng);
+  initMat2(&C, rng_init2, &rng);
 
-#define RUN(name, expr)                                                        \
+#define RUN_EW(name, bytes_per_elem, expr)                                     \
   do {                                                                         \
     expr; /* warmup */                                                         \
     double best = 1e30;                                                        \
@@ -47,16 +50,20 @@ int main(int argc, char **argv) {
       if (dt < best)                                                           \
         best = dt;                                                             \
     }                                                                          \
-    printf("%-12s %9.3f ms %7.2f GB/s\n", name, best,                          \
-           12.0 * elems / best / 1e6);                                         \
+    printf("%-18s %8.3f ms %7.2f GB/s\n", name, best,                          \
+           (double)(bytes_per_elem) * elems / best / 1e6);                     \
   } while (0)
 
-  printf("libmat elementwise n=%u iters=%d\n", n, iters);
-  RUN("add", addMat2(&C, &A, &B));
-  RUN("add inplace", addMat2InPlace(&A, &B));
-  RUN("axpy", axpyMat2(&A, 1.25f, &B));
+  printf("libmat elementwise n=%u iters=%d threads=%u\n", n, iters,
+         mat2GetNumThreads());
+  RUN_EW("add", 12, addMat2(&C, &A, &B));
+  RUN_EW("add inplace", 12, addMat2InPlace(&A, &B));
+  RUN_EW("axpy", 12, axpyMat2(&A, 1.25f, &B));
+  RUN_EW("fill", 4, fillMat2(&C, 1.0f));
+  RUN_EW("init", 4, initMat2(&C, coord_init2, NULL));
+  RUN_EW("init parallel", 4, initMat2Parallel(&C, coord_init2, NULL));
 
-#undef RUN
+#undef RUN_EW
 
   free(a);
   free(b);

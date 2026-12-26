@@ -71,6 +71,53 @@ Mat2 p = {2, 3, 10, 1, padded};
 Mat2 sub = {2, 2, 10, 1, padded + 1 * 10 + 2};
 ```
 
+## Initialization and constant fill
+
+Memory allocation remains the caller's responsibility; the helpers below write
+elements into any valid `Mat2` or `Mat3` view (including padded, transposed, and
+permuted views) without touching memory outside the view:
+
+```c
+typedef float (*Mat2InitFn)(uint32_t row, uint32_t col, void *ctx);
+void fillMat2(Mat2 *m, float value);
+void initMat2(Mat2 *m, Mat2InitFn fn, void *ctx);
+void initMat2Parallel(Mat2 *m, Mat2InitFn fn, void *ctx);
+
+typedef float (*Mat3InitFn)(uint32_t batch, uint32_t row, uint32_t col,
+                            void *ctx);
+void fillMat3(Mat3 *m, float value);
+void initMat3(Mat3 *m, Mat3InitFn fn, void *ctx);
+void initMat3Parallel(Mat3 *m, Mat3InitFn fn, void *ctx);
+```
+
+- `fillMat2` / `fillMat3`: constant fill using SIMD and the shared thread pool
+  for large views (preserves exact float bit patterns such as `-0.0f` and
+  `NAN`).
+- `initMat2` / `initMat3`: sequential deterministic row-major traversal
+  (`row -> col` / `batch -> row -> col`). Safe for stateful callbacks such as
+  an `Rng *` passed via `ctx` (pass `NULL` when no context is needed).
+- `initMat2Parallel` / `initMat3Parallel`: runs over disjoint row chunks on the
+  shared thread pool when the view exceeds `MAT2_INIT_THREAD_MIN_WORK` (default
+  64K elements). The callback `fn` must be thread-safe with respect to `ctx`
+  (e.g., stateless coordinate formulas or read-only `ctx`).
+
+```c
+static float rng_init2(uint32_t row, uint32_t col, void *ctx) {
+  (void)row;
+  (void)col;
+  return rng_f((Rng *)ctx);
+}
+
+static float eye_init2(uint32_t row, uint32_t col, void *ctx) {
+  (void)ctx;
+  return row == col ? 1.0f : 0.0f;
+}
+
+fillMat2(&C, 0.0f);                    // SIMD + multi-threaded constant fill
+initMat2(&A, rng_init2, &rng);         // sequential stateful RNG fill
+initMat2Parallel(&I, eye_init2, NULL); // parallel stateless coordinate fill
+```
+
 ## Multiplication
 
 ```c

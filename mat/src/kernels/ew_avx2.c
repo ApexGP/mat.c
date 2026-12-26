@@ -15,6 +15,7 @@
 #define MAT2_EW_AXPY_NAME mat2EwAxpyAvx2
 #define MAT2_EW_SCALE_NAME mat2EwScaleAvx2
 #define MAT2_EW_SCALE_IP_NAME mat2EwScaleInPlaceAvx2
+#define MAT2_EW_FILL_NAME mat2EwFillAvx2
 #else
 #define MAT2_AVX2_ATTR
 #define MAT2_EW_ADD_NAME mat2EwAddContiguous
@@ -22,6 +23,7 @@
 #define MAT2_EW_AXPY_NAME mat2EwAxpyContiguous
 #define MAT2_EW_SCALE_NAME mat2EwScaleContiguous
 #define MAT2_EW_SCALE_IP_NAME mat2EwScaleInPlaceContiguous
+#define MAT2_EW_FILL_NAME mat2EwFillContiguous
 #endif
 
 #if MAT2_HAVE_AVX2_RUNTIME && defined(_MSC_VER) && !defined(__clang__)
@@ -173,6 +175,27 @@ void MAT2_EW_SCALE_IP_NAME(float *c, float beta, uint32_t N, uint32_t m0,
       _mm256_storeu_ps(cr + j, _mm256_mul_ps(_mm256_loadu_ps(cr + j), vb));
     for (; j < N; ++j)
       cr[j] *= beta;
+  }
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_FILL_NAME(float *c, float value, uint32_t N, uint32_t m0,
+                       uint32_t m1, uint32_t c_row_stride) {
+  __m256 vv = _mm256_set1_ps(value);
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *cr = c + (size_t)i * c_row_stride;
+    uint32_t j = 0;
+    for (; j + 32 <= N; j += 32) {
+      _mm256_storeu_ps(cr + j + 0, vv);
+      _mm256_storeu_ps(cr + j + 8, vv);
+      _mm256_storeu_ps(cr + j + 16, vv);
+      _mm256_storeu_ps(cr + j + 24, vv);
+    }
+    for (; j + 8 <= N; j += 8)
+      _mm256_storeu_ps(cr + j, vv);
+    for (; j < N; ++j)
+      cr[j] = value;
   }
   MAT2_AVX2_EXIT();
 }

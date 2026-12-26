@@ -12,20 +12,18 @@
 
 #define RUNS 32
 
-// App-level adapter: the mat library stays independent of vendor/rng.
-static void rngMat2(Mat2 *m, Rng *rng) {
-  for (uint32_t i = 0; i < m->rows; ++i) {
-    float *row = m->data + (size_t)i * m->row_stride;
-    for (uint32_t j = 0; j < m->cols; ++j)
-      row[(size_t)j * m->col_stride] = rng_f(rng);
-  }
+// App-level adapters: the mat library stays independent of vendor/rng.
+static float rng_init2(uint32_t row, uint32_t col, void *ctx) {
+  (void)row;
+  (void)col;
+  return rng_f((Rng *)ctx);
 }
 
-static void rngMat3(Mat3 *m, Rng *rng) {
-  for (uint32_t b = 0; b < m->batch; ++b) {
-    Mat2 slice = sliceMat3(m, b);
-    rngMat2(&slice, rng);
-  }
+static float rng_init3(uint32_t batch, uint32_t row, uint32_t col, void *ctx) {
+  (void)batch;
+  (void)row;
+  (void)col;
+  return rng_f((Rng *)ctx);
 }
 
 int main(void) {
@@ -60,8 +58,8 @@ int main(void) {
   };
 
   Rng rng = {0};
-  rngMat2(&A, &rng);
-  rngMat2(&B, &rng);
+  initMat2(&A, rng_init2, &rng);
+  initMat2(&B, rng_init2, &rng);
 
   double best = UINT32_MAX;
   for (int b = 0; b < RUNS; ++b) {
@@ -113,8 +111,8 @@ int main(void) {
       .data = mat3 + 2 * mat3_elems,
   };
 
-  rngMat3(&A3, &rng);
-  rngMat3(&B3, &rng);
+  initMat3(&A3, rng_init3, &rng);
+  initMat3(&B3, rng_init3, &rng);
 
   double best3 = UINT32_MAX;
   for (int b = 0; b < RUNS; ++b) {

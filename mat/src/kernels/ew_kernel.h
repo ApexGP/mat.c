@@ -13,6 +13,12 @@
 #define MAT2_ELEMENTWISE_THREAD_MIN_WORK (1u << 19)
 #endif
 
+// Callback-based matrix initialization incurs per-element indirect call cost,
+// so threading pays off earlier than pure memory-bound elementwise ops.
+#ifndef MAT2_INIT_THREAD_MIN_WORK
+#define MAT2_INIT_THREAD_MIN_WORK (1u << 16)
+#endif
+
 // Contiguous 1D SIMD row kernels shared across Mat2, Mat3, and MatN.
 void mat2EwAddContiguous(float *restrict c, const float *restrict a,
                          const float *restrict b, uint32_t N, uint32_t m0,
@@ -34,6 +40,9 @@ void mat2EwScaleContiguous(float *restrict c, const float *restrict d,
 void mat2EwScaleInPlaceContiguous(float *c, float beta, uint32_t N, uint32_t m0,
                                   uint32_t m1, uint32_t c_row_stride);
 
+void mat2EwFillContiguous(float *c, float value, uint32_t N, uint32_t m0,
+                          uint32_t m1, uint32_t c_row_stride);
+
 #if MAT2_HAVE_AVX2_RUNTIME
 void mat2EwAddAvx2(float *restrict c, const float *restrict a,
                    const float *restrict b, uint32_t N, uint32_t m0,
@@ -50,6 +59,8 @@ void mat2EwScaleAvx2(float *restrict c, const float *restrict d, float beta,
                      uint32_t c_row_stride, uint32_t d_row_stride);
 void mat2EwScaleInPlaceAvx2(float *c, float beta, uint32_t N, uint32_t m0,
                             uint32_t m1, uint32_t c_row_stride);
+void mat2EwFillAvx2(float *c, float value, uint32_t N, uint32_t m0, uint32_t m1,
+                    uint32_t c_row_stride);
 #endif
 
 // Generic strided / clear row helpers shared across Mat2, Mat3, and MatN.
@@ -135,6 +146,17 @@ static inline void mat2EwClearStrided(float *c, uint32_t N, uint32_t m0,
     float *cr = c + (size_t)i * c_row_stride;
     for (uint32_t j = 0; j < N; ++j)
       cr[(size_t)j * c_col_stride] = 0.0f;
+  }
+}
+
+static inline void mat2EwFillStrided(float *c, float value, uint32_t N,
+                                     uint32_t m0, uint32_t m1,
+                                     uint32_t c_row_stride,
+                                     uint32_t c_col_stride) {
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *cr = c + (size_t)i * c_row_stride;
+    for (uint32_t j = 0; j < N; ++j)
+      cr[(size_t)j * c_col_stride] = value;
   }
 }
 

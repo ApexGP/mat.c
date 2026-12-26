@@ -6,18 +6,15 @@
 #include "mul.h"
 #include "rng.h"
 #include "timer.h"
+#include "utils.h"
 #include <stdio.h>
 #include <stdlib.h>
 
-static void fill3(Mat3 *m, Rng *rng) {
-  for (uint32_t b = 0; b < m->batch; ++b) {
-    float *slice = m->data + (size_t)b * m->batch_stride;
-    for (uint32_t i = 0; i < m->rows; ++i) {
-      float *row = slice + (size_t)i * m->row_stride;
-      for (uint32_t j = 0; j < m->cols; ++j)
-        row[(size_t)j * m->col_stride] = rng_f(rng);
-    }
-  }
+static float rng_init3(uint32_t batch, uint32_t row, uint32_t col, void *ctx) {
+  (void)batch;
+  (void)row;
+  (void)col;
+  return rng_f((Rng *)ctx);
 }
 
 static void bench_bmm(const char *label, uint32_t B, uint32_t M, uint32_t N,
@@ -32,8 +29,8 @@ static void bench_bmm(const char *label, uint32_t B, uint32_t M, uint32_t N,
   Mat3 A = {B, M, K, M * K, K, 1, a};
   Mat3 Bm = {bb, K, N, K * N, N, 1, b};
   Mat3 C = {B, M, N, M * N, N, 1, c};
-  fill3(&A, rng);
-  fill3(&Bm, rng);
+  initMat3(&A, rng_init3, rng);
+  initMat3(&Bm, rng_init3, rng);
 
   // Warmup
   mulMat3(&C, &A, &Bm);

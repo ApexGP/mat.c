@@ -10,6 +10,7 @@
 - [x] `make hot` 按平台分支：Windows 使用 `watchexec -c -r -e c,h --shell=none -- $(MAKE) run`（清屏并绕过默认 PowerShell shell），POSIX 保留 `find ... | entr -c $(MAKE) run`
 - [x] `mat` 编译为静态库 `lib/libmat.a`（`make lib`），无 rng 依赖（现含 `mul.o`/`utils.o`/`elementwise.o`/`parallel.o`）
 - [x] `MAT2_SIMD` 的 `target_clones` 仅限 ELF 目标启用，规避 MinGW PE/COFF 不支持 ifunc 的编译失败
+- [x] Windows MinGW 实机完整构建、测试与性能验证通过（性能达到预期）
 
 ### 正确性
 - [x] 修复 `mat/src/mul.c` 缺失 `<stddef.h>` 的编译错误
@@ -24,6 +25,11 @@
 - [x] `mulMat2`/`printMat2` 改为指针传参（输出 `Mat2 *`，输入 `const Mat2 *`）
 - [x] `Mat2` 双 stride（`row_stride`/`col_stride`）：支持 padding、子矩阵与零拷贝 `transposeMat2`
 - [x] 视图契约：任意正步长均支持（含 `permuteMat3` 切片），输出视图不得存在元素重叠，单位步长走 SIMD 快路径
+- [x] 统一矩阵元素初始化与常数填充接口（`utils.h` + `ew_{neon,avx2,scalar}.c` + `mat{2,3}/utils.c`）：
+  - `fillMat{2,3}(m, value)`：SIMD（NEON/AVX2/scalar）+ 共享线程池常数填充（保留 `-0.0f`/`NAN` 精确位模式，宽短视图自适应 `min_chunk`），实测 Apple M5 上 `Mat2 4096²` 达 **88.8 GB/s**、`Mat3 [64,512,512]` 达 **99.1 GB/s**；
+  - `initMat{2,3}(m, fn, ctx)`：严格单线程行优先确定性回调初始化（安全透传 `Rng *` 等有状态上下文，`libmat.a` 保持零 `vendor/rng` 依赖）；
+  - `initMat{2,3}Parallel(m, fn, ctx)`：面向无状态/线程安全回调的并行版本（阈值 `MAT2_INIT_THREAD_MIN_WORK = 2¹⁶`），实测 `Mat2 4096²` 提速 **4.8×**（41.7 GB/s）、`Mat3 [64,512,512]` 提速 **7.7×**（44.4 GB/s）；
+  - `main.c`、全部 `benchmark/{mat2,mat3}/*.c` 与 `tests/test_mat{,3}.c` 已统一迁至新接口（`bench_elementwise` 同步纳入 `fill`/`init`/`init parallel` 吞吐测量）。
 
 ### 性能
 - [x] `-O2` + i-k-j + `restrict` 行指针（512² 约 5.3x）
@@ -72,6 +78,7 @@
 - [x] 独立验证通过：ASan/TSan（克隆关闭绕过 IFUNC 限制）、malloc 失败回退、超大面板拆分、零维边界、转置 C 边界、25 次线程结果按位一致
 - [x] elementwise 测试：连续/padding、转置 C、转置 A、原地加、axpy（FMA 容差）、1536² 多线程，全部通过
 - [x] gemm/流式/线程池测试：α/β 组合、D==C、D^T、C^T、超大 Bᵀ（36 MB）流式、池复用计数、并发重入，全部通过
+- [x] 大数值与多块累加精度测试（`tests/test_mat.c`、`tests/test_mat3.c`）：引入 Higham 逐元素后向误差界，覆盖 `±1e3`/`±1e5` 大数值、全正 `[500,1500]` 线性累加、大幅正负抵消、跨量级混合、`1e-18` 极小数、可精确表示大整数按位零误差校验，以及原未覆盖的多 `pc` 块（`K > 384` / `K > 256`）、多 `jc` 流式分块（`N = 2800` / `N = 400`）、全秩 `1024³` 与 `Mat3` Mode 3 `slice_saturates >= 2²⁷`（`[3,512,512]`）路径，连同 `fillMat*`/`initMat*`/`initMat*Parallel` 单元测试与 6 线程并发重入测试已全量通过 `-O3`/`-Wpedantic`、ASan+UBSan、TSan、`x86_64` 交叉编译与 C++17 链接校验
 
 ## 待办
 
@@ -83,5 +90,5 @@
 - [ ] 多并发外层调用者高竞争场景下，可将内联回退扩展为共享工作队列
 
 ### 工程
-- [ ] 在 Windows MSVC/MinGW 环境实机跑一次完整构建与测试（源码已实现 `_WIN32` 原生线程与对齐分配适配）
+- [ ] 在 Windows MSVC 环境实机跑一次完整构建与测试（源码已实现 `_WIN32` / MSVC 原生线程、原子与运行时 AVX2+FMA 适配；MinGW 已验证通过）
 - 注：POSIX 平台静态库使用者链接时需加 `-pthread`；全局共享线程池通过 `atexit` 释放

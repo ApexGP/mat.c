@@ -119,6 +119,25 @@ void mat2EwScaleInPlaceContiguous(float *c, float beta, uint32_t N, uint32_t m0,
   }
 }
 
+void mat2EwFillContiguous(float *c, float value, uint32_t N, uint32_t m0,
+                          uint32_t m1, uint32_t c_row_stride) {
+  float32x4_t vv = vdupq_n_f32(value);
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *cr = c + (size_t)i * c_row_stride;
+    uint32_t j = 0;
+    for (; j + 16 <= N; j += 16) {
+      vst1q_f32(cr + j + 0, vv);
+      vst1q_f32(cr + j + 4, vv);
+      vst1q_f32(cr + j + 8, vv);
+      vst1q_f32(cr + j + 12, vv);
+    }
+    for (; j + 4 <= N; j += 4)
+      vst1q_f32(cr + j, vv);
+    for (; j < N; ++j)
+      cr[j] = value;
+  }
+}
+
 #else
 typedef int mat2_ew_neon_unused_tu;
 #endif
