@@ -315,7 +315,7 @@ make tsan
 clang-format --dry-run --Werror \
   main.c mat/include/*.h mat/src/*.h mat/src/*/*.h mat/src/*/*.c \
   vendor/rng/*.h vendor/rng/*.c vendor/timer/*.h \
-  tests/*.c benchmark/*/*.c
+  tests/*.c tests/*.cpp benchmark/*/*.c
 ```
 
 #### `x86_64` AVX2 cross-compilation checks (from macOS arm64)
@@ -361,29 +361,49 @@ rm -f /tmp/test_mat_x86_rt /tmp/test_mat_x86_static /tmp/test_mat_x86_forced \
 #### C++17 `extern "C"` linkage check
 
 Verify that all public headers in `mat/include/` compile cleanly as C++17 and
-link against `lib/libmat.a`:
+link against `lib/libmat.a` using `tests/test_cpp17.cpp`:
 
 ```sh
 make lib
-c++ -std=c++17 -Wall -Wextra -Wpedantic -Imat/include -x c++ - \
-  -Llib -lmat -pthread -o /tmp/cpp17_check <<'EOF'
-#include "elementwise.h"
-#include "mul.h"
-#include "utils.h"
-#include <cassert>
-
-int main() {
-  float a[4] = {1, 2, 3, 4}, b[4] = {5, 6, 7, 8}, c[4] = {};
-  Mat2 A{2, 2, 2, 1, a}, B{2, 2, 2, 1, b}, C{2, 2, 2, 1, c};
-  mulMat2(&C, &A, &B);
-  assert(c[0] == 19.0f && c[1] == 22.0f && c[2] == 43.0f && c[3] == 50.0f);
-  addMat2InPlace(&C, &A);
-  assert(c[0] == 20.0f && c[3] == 54.0f);
-  return 0;
-}
-EOF
+c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Imat/include \
+  tests/test_cpp17.cpp lib/libmat.a -pthread -o /tmp/cpp17_check
 /tmp/cpp17_check && rm -f /tmp/cpp17_check
 ```
+
+### Continuous Integration (GitHub Actions)
+
+Two workflows under `.github/workflows/` automate multi-platform verification
+and observational benchmarking:
+
+- **`.github/workflows/ci.yml`** *(blocking correctness gate; triggers on push
+  to `main`, pull requests, and manual `workflow_dispatch`)*:
+  - **Formatting**: `clang-format` check pinned to `23.x` (matching the local
+    Homebrew toolchain).
+  - **Linux x86-64** (GCC & Clang): runtime AVX2/FMA dispatch, static
+    `-mavx2 -mfma`, forced-runtime per-TU `MAT2_FORCE_RUNTIME_AVX2`, ASan+UBSan
+    (`make sanitize`), and TSan (`make tsan` under `setarch -R`).
+  - **Linux ARM64** (`ubuntu-24.04-arm`): GCC NEON tests plus ASan+UBSan and
+    TSan.
+  - **macOS ARM64**: Apple Clang NEON tests, ASan+UBSan and TSan, and `x86_64`
+    cross-compilation checks across all AVX2 dispatch modes.
+  - **Windows MSVC x64**: runtime AVX2/FMA dispatch, static `/arch:AVX2`,
+    per-TU forced-runtime (`MAT2_FORCE_RUNTIME_AVX2`), and C++17 `extern "C"`
+    linkage checks.
+  - **Windows MinGW-w64 UCRT64**: native `Makefile` build and test suite.
+  - **Benchmark smoke runs**: lightweight executions verifying benchmark
+    binaries compile and complete cleanly without asserting throughput bounds.
+- **`.github/workflows/bench.yml`** *(non-blocking observational benchmark
+  report; triggers on push to `main` and manual `workflow_dispatch` with
+  configurable `mat2_gemm_n`, `mat2_ew_n`, `mat3_ew_batch`, `mat3_ew_n`, and
+  `iters`)*:
+  - Runs across Linux x86-64, Linux ARM64, macOS ARM64, and Windows MSVC,
+    captures CPU and compiler metadata, renders results into
+    `$GITHUB_STEP_SUMMARY`, and uploads 30-day artifacts.
+  - Intentionally observational rather than a hard throughput gate:
+    GitHub-hosted shared VMs experience noisy-neighbor contention, varying host
+    CPUs, hypervisor scheduling jitter, and fluctuating boost clocks, so strict
+    throughput assertions would produce false failures; use dedicated-hardware
+    alternating A/B runs (Section 2) for regression gating.
 
 ---
 

@@ -81,6 +81,7 @@ cc -std=c11 -O3 -Imat/include app.c -Llib -lmat -pthread -o app
 | `make cdb` | Generate `compile_commands.json` via Bear (`bear -- make -B all bench ...`) for `clangd`/`clang-tidy`. |
 | `make clean` | Remove `bin/`, `obj/`, and `lib/`. |
 | `JOBS=N` | Set parallel build jobs (defaults to `nproc` / `sysctl -n hw.ncpu`; skipped when `clean` is in the same invocation; `-jN` also works). |
+| `EXTRA_CFLAGS="..."` | Append extra compiler flags without overriding default `CFLAGS` (for example, `make test EXTRA_CFLAGS="-mavx2 -mfma"` or `-D` tuning macros). |
 
 ```sh
 make test JOBS=4
@@ -96,15 +97,33 @@ across processor groups via `GetLogicalProcessorInformationEx` (avoiding SMT
 contention on FMA units), and can always be overridden with
 `mat2SetNumThreads()` or `MAT2_NUM_THREADS`.
 
+> **Object-directory layout:** `mat\src\mat2\` and `mat\src\mat3\` both contain
+> `utils.c`, `mul.c`, and `elementwise.c`. Compile each source directory into
+> its own `/Fo:` subdirectory (`obj\runtime\`, `obj\kernels\`, `obj\mat2\`,
+> `obj\mat3\`) before archiving `lib\mat.lib` so `mat3` objects do not
+> overwrite `mat2` objects; `/D_CRT_SECURE_NO_WARNINGS` silences MSVC `C4996`
+> warnings from `getenv`.
+
 #### 1. MSVC x64 — Default (runtime AVX2/FMA dispatch)
 
 Compiles with baseline SSE2 codegen and selects the hand-written AVX2+FMA
 microkernels at runtime via `__cpuid`/`__cpuidex` + `_xgetbv`:
 
 ```bat
-cl /std:c11 /O2 /Imat\include /Imat\src /Ivendor\rng /Ivendor\timer ^
-   mat\src\runtime\*.c mat\src\kernels\*.c mat\src\mat2\*.c mat\src\mat3\*.c ^
-   vendor\rng\rng.c main.c /Fe:main.exe
+mkdir obj\runtime obj\kernels obj\mat2 obj\mat3 lib
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c /Imat\include /Imat\src ^
+   mat\src\runtime\*.c /Fo:obj\runtime\
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c /Imat\include /Imat\src ^
+   mat\src\kernels\*.c /Fo:obj\kernels\
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c /Imat\include /Imat\src ^
+   mat\src\mat2\*.c /Fo:obj\mat2\
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c /Imat\include /Imat\src ^
+   mat\src\mat3\*.c /Fo:obj\mat3\
+lib /nologo /OUT:lib\mat.lib obj\runtime\*.obj obj\kernels\*.obj ^
+    obj\mat2\*.obj obj\mat3\*.obj
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS ^
+   /Imat\include /Ivendor\rng /Ivendor\timer ^
+   vendor\rng\rng.c main.c lib\mat.lib /Fo:obj\ /Fe:main.exe
 ```
 
 #### 2. MSVC x64 — Static AVX2+FMA
@@ -113,9 +132,20 @@ When deploying exclusively to AVX2+FMA machines, `/arch:AVX2` enables both AVX2
 and FMA3 statically across all translation units:
 
 ```bat
-cl /std:c11 /O2 /arch:AVX2 /Imat\include /Imat\src /Ivendor\rng /Ivendor\timer ^
-   mat\src\runtime\*.c mat\src\kernels\*.c mat\src\mat2\*.c mat\src\mat3\*.c ^
-   vendor\rng\rng.c main.c /Fe:main.exe
+mkdir obj\runtime obj\kernels obj\mat2 obj\mat3 lib
+cl /nologo /std:c11 /O2 /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /c ^
+   /Imat\include /Imat\src mat\src\runtime\*.c /Fo:obj\runtime\
+cl /nologo /std:c11 /O2 /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /c ^
+   /Imat\include /Imat\src mat\src\kernels\*.c /Fo:obj\kernels\
+cl /nologo /std:c11 /O2 /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /c ^
+   /Imat\include /Imat\src mat\src\mat2\*.c /Fo:obj\mat2\
+cl /nologo /std:c11 /O2 /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS /c ^
+   /Imat\include /Imat\src mat\src\mat3\*.c /Fo:obj\mat3\
+lib /nologo /OUT:lib\mat.lib obj\runtime\*.obj obj\kernels\*.obj ^
+    obj\mat2\*.obj obj\mat3\*.obj
+cl /nologo /std:c11 /O2 /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS ^
+   /Imat\include /Ivendor\rng /Ivendor\timer ^
+   vendor\rng\rng.c main.c lib\mat.lib /Fo:obj\ /Fe:main.exe
 ```
 
 #### 3. MSVC x64 — Per-TU `/arch:AVX2` with runtime dispatch
@@ -127,24 +157,46 @@ names distinct from `gemm_scalar.c`/`ew_scalar.c`), and compile every other TU
 without `/arch:AVX2`:
 
 ```bat
-mkdir obj lib
-cl /std:c11 /O2 /c /arch:AVX2 /DMAT2_FORCE_RUNTIME_AVX2 /Imat\include /Imat\src ^
-   mat\src\kernels\gemm_avx2.c mat\src\kernels\ew_avx2.c /Fo:obj\
-cl /std:c11 /O2 /c /Imat\include /Imat\src ^
-   mat\src\runtime\*.c mat\src\kernels\gemm_scalar.c mat\src\kernels\ew_scalar.c ^
-   mat\src\mat2\*.c mat\src\mat3\*.c /Fo:obj\
-lib /OUT:lib\mat.lib obj\*.obj
+mkdir obj\runtime obj\kernels obj\mat2 obj\mat3 lib
+cl /nologo /std:c11 /O2 /arch:AVX2 /DMAT2_FORCE_RUNTIME_AVX2 ^
+   /D_CRT_SECURE_NO_WARNINGS /c /Imat\include /Imat\src ^
+   mat\src\kernels\gemm_avx2.c mat\src\kernels\ew_avx2.c /Fo:obj\kernels\
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c /Imat\include /Imat\src ^
+   mat\src\kernels\gemm_scalar.c mat\src\kernels\ew_scalar.c /Fo:obj\kernels\
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c /Imat\include /Imat\src ^
+   mat\src\runtime\*.c /Fo:obj\runtime\
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c /Imat\include /Imat\src ^
+   mat\src\mat2\*.c /Fo:obj\mat2\
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c /Imat\include /Imat\src ^
+   mat\src\mat3\*.c /Fo:obj\mat3\
+lib /nologo /OUT:lib\mat.lib obj\runtime\*.obj obj\kernels\*.obj ^
+    obj\mat2\*.obj obj\mat3\*.obj
+cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS ^
+   /Imat\include /Ivendor\rng /Ivendor\timer ^
+   vendor\rng\rng.c main.c lib\mat.lib /Fo:obj\ /Fe:main.exe
 ```
 
 #### 4. `clang-cl`
 
-`clang-cl` accepts the same source list and MSVC-style flags directly (default
-runtime AVX2/FMA dispatch, or pass `/arch:AVX2` for static AVX2+FMA):
+`clang-cl` accepts the same per-directory object layout and MSVC-style flags
+(default runtime AVX2/FMA dispatch, or pass `/arch:AVX2` for static AVX2+FMA).
+Archive `lib\mat.lib` with `llvm-lib` (or MSVC `lib`):
 
 ```bat
-clang-cl /std:c11 /O2 /Imat\include /Imat\src /Ivendor\rng /Ivendor\timer ^
-   mat\src\runtime\*.c mat\src\kernels\*.c mat\src\mat2\*.c mat\src\mat3\*.c ^
-   vendor\rng\rng.c main.c /Fe:main.exe
+mkdir obj\runtime obj\kernels obj\mat2 obj\mat3 lib
+clang-cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c ^
+         /Imat\include /Imat\src mat\src\runtime\*.c /Fo:obj\runtime\
+clang-cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c ^
+         /Imat\include /Imat\src mat\src\kernels\*.c /Fo:obj\kernels\
+clang-cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c ^
+         /Imat\include /Imat\src mat\src\mat2\*.c /Fo:obj\mat2\
+clang-cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS /c ^
+         /Imat\include /Imat\src mat\src\mat3\*.c /Fo:obj\mat3\
+llvm-lib /nologo /OUT:lib\mat.lib obj\runtime\*.obj obj\kernels\*.obj ^
+         obj\mat2\*.obj obj\mat3\*.obj
+clang-cl /nologo /std:c11 /O2 /D_CRT_SECURE_NO_WARNINGS ^
+         /Imat\include /Ivendor\rng /Ivendor\timer ^
+         vendor\rng\rng.c main.c lib\mat.lib /Fo:obj\ /Fe:main.exe
 ```
 
 #### 5. MinGW-w64 / MSYS2 UCRT64

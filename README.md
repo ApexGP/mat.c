@@ -1,5 +1,8 @@
 # mat.c
 
+[![CI](https://github.com/ApexGP/mat.c/actions/workflows/ci.yml/badge.svg)](https://github.com/ApexGP/mat.c/actions/workflows/ci.yml)
+[![Benchmarks](https://github.com/ApexGP/mat.c/actions/workflows/bench.yml/badge.svg)](https://github.com/ApexGP/mat.c/actions/workflows/bench.yml)
+
 A small, self-contained 2-D and 3-D (batched) matrix library in C with
 hand-written SIMD microkernels for ARM64 (NEON) and x86-64 (AVX2+FMA).
 
@@ -94,6 +97,7 @@ tests/                # correctness and concurrency test suite (`make test`)
 benchmark/mat2/       # Mat2 benchmarks (`make bench`)
 benchmark/mat3/       # Mat3 benchmarks (`make bench`)
 docs/                 # usage examples and design notes
+.github/workflows/    # multi-platform CI and observational benchmark workflows
 main.c                # small benchmark / smoke test
 ```
 
@@ -115,3 +119,15 @@ main.c                # small benchmark / smoke test
 - FMA, blocking, and multithreading can change the last bits of a result
   compared with a naive triple loop.
 - Formatting is enforced by `.clang-format`.
+
+## TODO
+
+- [ ] Add arbitrary-rank `MatN` support under `mat/src/matn/`, reusing
+      `mat/src/runtime/` and `mat/src/kernels/`.
+- [ ] Explore Apple Silicon AMX/SME or ARMv8.2+ dot/matrix extensions to push
+      past standard NEON throughput.
+- [ ] Replace inline fallback with a shared work queue under high multi-caller
+      contention.
+- [ ] Run full build and test verification on native Windows MSVC (`_WIN32` /
+      MSVC threads, atomics, and runtime AVX2+FMA dispatch are implemented;
+      MinGW-w64 is already verified).

@@ -31,8 +31,10 @@
 #endif
 
 // Multi-version fallback for auto-vectorized kernels on GCC x86 builds.
-// target_clones depends on ELF ifunc; MinGW PE/COFF and Mach-O reject it.
+// target_clones depends on ELF ifunc; MinGW PE/COFF, Mach-O, and GCC
+// sanitizers (ASan/TSan IFUNC resolver restrictions) reject or break on it.
 #if defined(__GNUC__) && !defined(__clang__) && defined(__ELF__) &&            \
+    !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) &&         \
     (defined(__x86_64__) || defined(__i386__))
 #define MAT2_SIMD __attribute__((target_clones("arch=x86-64-v3", "default")))
 #else

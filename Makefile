@@ -22,6 +22,7 @@ MAKEFLAGS += -j$(JOBS)
 endif
 endif
 
+EXTRA_CFLAGS ?=
 CFLAGS = -std=c11 -O3 -Wall -Wextra -Wpedantic -pthread \
          -Imat/include -Imat/src -Ivendor/rng -Ivendor/timer
 # Linux glibc hides POSIX APIs (clock_gettime, setenv) under strict -std=c11;
@@ -30,6 +31,7 @@ CFLAGS = -std=c11 -O3 -Wall -Wextra -Wpedantic -pthread \
 ifeq ($(shell uname -s),Linux)
 CFLAGS += -D_POSIX_C_SOURCE=200809L
 endif
+CFLAGS += $(EXTRA_CFLAGS)
 LDFLAGS =
 LDLIBS = -pthread
 ARFLAGS = rcs

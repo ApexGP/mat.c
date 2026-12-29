@@ -1,0 +1,326 @@
+name: Benchmarks
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mat2_gemm_n:
+        description: "Mat2 GEMM square dimension N"
+        required: false
+        type: string
+        default: "1024"
+      mat2_ew_n:
+        description: "Mat2 elementwise square dimension N"
+        required: false
+        type: string
+        default: "2048"
+      mat3_ew_batch:
+        description: "Mat3 elementwise batch size"
+        required: false
+        type: string
+        default: "64"
+      mat3_ew_n:
+        description: "Mat3 elementwise square dimension N"
+        required: false
+        type: string
+        default: "512"
+      iters:
+        description: "Timed iterations per benchmark"
+        required: false
+        type: string
+        default: "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-latest
+            os: linux
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            os: linux
+          - name: macos-arm64
+            runner: macos-latest
+            os: macos
+          - name: windows-msvc
+            runner: windows-latest
+            os: windows
+    env:
+      MAT2_GEMM_N: ${{ inputs.mat2_gemm_n || '1024' }}
+      MAT2_EW_N: ${{ inputs.mat2_ew_n || '2048' }}
+      MAT3_EW_BATCH: ${{ inputs.mat3_ew_batch || '64' }}
+      MAT3_EW_N: ${{ inputs.mat3_ew_n || '512' }}
+      ITERS: ${{ inputs.iters || '5' }}
+      MATRIX_NAME: ${{ matrix.name }}
+      MATRIX_RUNNER: ${{ matrix.runner }}
+      MATRIX_OS: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC developer environment
+        if: matrix.os == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build and run benchmarks (POSIX)
+        if: matrix.os != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for var in MAT2_GEMM_N MAT2_EW_N MAT3_EW_BATCH MAT3_EW_N ITERS; do
+            val="${!var}"
+            if [[ ! "$val" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Invalid positive integer for ${var}: '${val}'"
+              exit 1
+            fi
+          done
+
+          make bench
+
+          ARCH="$(uname -srm)"
+          if [[ "$MATRIX_OS" == "macos" ]]; then
+            CPU_MODEL="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+            CORES="$(sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
+          else
+            CPU_MODEL="$(LC_ALL=C lscpu 2>/dev/null | awk '!found && /^Model name:/ { sub(/^Model name:[ \t]*/, ""); sub(/[ \t]+$/, ""); print; found=1 }' || true)"
+            if [[ -z "$CPU_MODEL" || "$CPU_MODEL" == "-" ]]; then
+              CPU_MODEL="$(LC_ALL=C lscpu 2>/dev/null | awk '!found && /^Architecture:/ { sub(/^Architecture:[ \t]*/, ""); sub(/[ \t]+$/, ""); print; found=1 }' || true)"
+            fi
+            CPU_MODEL="${CPU_MODEL:-unknown}"
+            CORES="$(nproc 2>/dev/null || echo unknown)"
+          fi
+          COMPILER_OUT="$(cc --version)"
+          COMPILER="${COMPILER_OUT%%$'\n'*}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          PARAMS="mat2_gemm_n=${MAT2_GEMM_N}, mat2_ew_n=${MAT2_EW_N}, mat3_ew_batch=${MAT3_EW_BATCH}, mat3_ew_n=${MAT3_EW_N}, iters=${ITERS}"
+
+          escape_md() {
+            printf '%s' "$1" | sed 's/|/\\|/g'
+          }
+
+          echo "=== mat2/bench_mul ==="
+          MAT2_MUL_OUT="$(bin/benchmark/mat2/bench_mul "$MAT2_GEMM_N" "$ITERS")"
+          printf '%s\n' "$MAT2_MUL_OUT"
+
+          echo "=== mat2/bench_elementwise ==="
+          MAT2_EW_OUT="$(bin/benchmark/mat2/bench_elementwise "$MAT2_EW_N" "$ITERS")"
+          printf '%s\n' "$MAT2_EW_OUT"
+
+          echo "=== mat3/bench_mul ==="
+          MAT3_MUL_OUT="$(bin/benchmark/mat3/bench_mul "$ITERS")"
+          printf '%s\n' "$MAT3_MUL_OUT"
+
+          echo "=== mat3/bench_elementwise ==="
+          MAT3_EW_OUT="$(bin/benchmark/mat3/bench_elementwise "$MAT3_EW_BATCH" "$MAT3_EW_N" "$ITERS")"
+          printf '%s\n' "$MAT3_EW_OUT"
+
+          REPORT="bench-${MATRIX_NAME}.md"
+          {
+            printf '## Benchmarks — %s\n\n' "$MATRIX_NAME"
+            printf '> **Note:** Observational benchmark run on GitHub-hosted shared VMs. Shared virtualized runners exhibit run-to-run jitter; use these results for trend tracking rather than hard CI gating.\n\n'
+            printf '| Field | Value |\n'
+            printf '| --- | --- |\n'
+            printf '| Runner | `%s` |\n' "$(escape_md "$MATRIX_RUNNER")"
+            printf '| Arch | `%s` |\n' "$(escape_md "$ARCH")"
+            printf '| CPU | `%s` |\n' "$(escape_md "$CPU_MODEL")"
+            printf '| Cores | `%s` |\n' "$(escape_md "$CORES")"
+            printf '| Compiler | `%s` |\n' "$(escape_md "$COMPILER")"
+            printf '| Commit | `%s` |\n' "$(escape_md "$COMMIT")"
+            printf '| Params | `%s` |\n\n' "$PARAMS"
+            printf '### `mat2/bench_mul`\n\n```text\n%s\n```\n\n' "$MAT2_MUL_OUT"
+            printf '### `mat2/bench_elementwise`\n\n```text\n%s\n```\n\n' "$MAT2_EW_OUT"
+            printf '### `mat3/bench_mul`\n\n```text\n%s\n```\n\n' "$MAT3_MUL_OUT"
+            printf '### `mat3/bench_elementwise`\n\n```text\n%s\n```\n' "$MAT3_EW_OUT"
+          } > "$REPORT"
+
+          cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and run benchmarks (Windows MSVC)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          foreach ($varName in @('MAT2_GEMM_N', 'MAT2_EW_N', 'MAT3_EW_BATCH', 'MAT3_EW_N', 'ITERS')) {
+            $val = [System.Environment]::GetEnvironmentVariable($varName)
+            if ([string]::IsNullOrEmpty($val) -or $val.Contains("`n") -or $val.Contains("`r") -or ($val -notmatch '^[1-9][0-9]*$')) {
+              Write-Host "::error::Invalid positive integer for ${varName}: '${val}'"
+              exit 1
+            }
+          }
+
+          $dirs = @(
+            'obj\runtime',
+            'obj\kernels',
+            'obj\mat2',
+            'obj\mat3',
+            'obj\vendor',
+            'obj\bench_mat2',
+            'obj\bench_mat3',
+            'lib',
+            'bin\benchmark\mat2',
+            'bin\benchmark\mat3'
+          )
+          foreach ($d in $dirs) {
+            New-Item -ItemType Directory -Force -Path $d | Out-Null
+          }
+
+          $commonFlags = @('/nologo', '/std:c11', '/O2', '/D_CRT_SECURE_NO_WARNINGS', '/c', '/Imat\include', '/Imat\src', '/Ivendor\rng', '/Ivendor\timer')
+
+          $runtimeSrcs = @(Get-ChildItem -Path 'mat\src\runtime' -Filter '*.c' | ForEach-Object { $_.FullName })
+          $avx2KernelSrcs = @(Get-ChildItem -Path 'mat\src\kernels' -Filter '*_avx2.c' | ForEach-Object { $_.FullName })
+          $otherKernelSrcs = @(Get-ChildItem -Path 'mat\src\kernels' -Filter '*.c' | Where-Object { $_.Name -notlike '*_avx2.c' } | ForEach-Object { $_.FullName })
+          $mat2Srcs = @(Get-ChildItem -Path 'mat\src\mat2' -Filter '*.c' | ForEach-Object { $_.FullName })
+          $mat3Srcs = @(Get-ChildItem -Path 'mat\src\mat3' -Filter '*.c' | ForEach-Object { $_.FullName })
+          $vendorSrcs = @(Get-ChildItem -Path 'vendor\rng' -Filter '*.c' | ForEach-Object { $_.FullName })
+          $benchMat2Srcs = @(Get-ChildItem -Path 'benchmark\mat2' -Filter '*.c' | ForEach-Object { $_.FullName })
+          $benchMat3Srcs = @(Get-ChildItem -Path 'benchmark\mat3' -Filter '*.c' | ForEach-Object { $_.FullName })
+
+          cl $commonFlags '/Fo:obj\runtime\' $runtimeSrcs
+          if ($avx2KernelSrcs.Count -gt 0) {
+            cl $commonFlags '/arch:AVX2' '/DMAT2_FORCE_RUNTIME_AVX2' '/Fo:obj\kernels\' $avx2KernelSrcs
+          }
+          if ($otherKernelSrcs.Count -gt 0) {
+            cl $commonFlags '/Fo:obj\kernels\' $otherKernelSrcs
+          }
+          cl $commonFlags '/Fo:obj\mat2\' $mat2Srcs
+          cl $commonFlags '/Fo:obj\mat3\' $mat3Srcs
+          cl $commonFlags '/Fo:obj\vendor\' $vendorSrcs
+          cl $commonFlags '/Fo:obj\bench_mat2\' $benchMat2Srcs
+          cl $commonFlags '/Fo:obj\bench_mat3\' $benchMat3Srcs
+
+          $libObjs = @(
+            Get-ChildItem -Path 'obj\runtime', 'obj\kernels', 'obj\mat2', 'obj\mat3' -Filter '*.obj' |
+              ForEach-Object { $_.FullName }
+          )
+          lib /nologo /OUT:lib\mat.lib $libObjs
+
+          $vendorObjs = @(Get-ChildItem -Path 'obj\vendor' -Filter '*.obj' | ForEach-Object { $_.FullName })
+
+          cl /nologo 'obj\bench_mat2\bench_mul.obj' $vendorObjs 'lib\mat.lib' '/Fe:bin\benchmark\mat2\bench_mul.exe'
+          cl /nologo 'obj\bench_mat2\bench_elementwise.obj' $vendorObjs 'lib\mat.lib' '/Fe:bin\benchmark\mat2\bench_elementwise.exe'
+          cl /nologo 'obj\bench_mat3\bench_mul.obj' $vendorObjs 'lib\mat.lib' '/Fe:bin\benchmark\mat3\bench_mul.exe'
+          cl /nologo 'obj\bench_mat3\bench_elementwise.obj' $vendorObjs 'lib\mat.lib' '/Fe:bin\benchmark\mat3\bench_elementwise.exe'
+
+          $arch = "$([System.Runtime.InteropServices.RuntimeInformation]::OSDescription.Trim()) $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+          $cpus = @(Get-CimInstance Win32_Processor)
+          $cpuModel = if ($cpus.Count -gt 0 -and $cpus[0].Name) { ($cpus[0].Name -replace '\s+', ' ').Trim() } else { 'unknown' }
+          $logicalCores = [int](($cpus | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum)
+          $physicalCores = [int](($cpus | Measure-Object -Property NumberOfCores -Sum).Sum)
+          if ($physicalCores -gt 0 -and $logicalCores -gt 0 -and ($physicalCores -ne $logicalCores)) {
+            $cores = "$logicalCores logical ($physicalCores physical)"
+          } elseif ($logicalCores -gt 0) {
+            $cores = "$logicalCores"
+          } elseif ($physicalCores -gt 0) {
+            $cores = "$physicalCores"
+          } else {
+            $cores = 'unknown'
+          }
+          $compilerLine = (& cmd /c 'cl 2>&1 & exit /b 0') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+          $compiler = if ($compilerLine) { $compilerLine.Trim() } else { 'unknown' }
+          $commit = (& git rev-parse --short HEAD).Trim()
+          $params = "mat2_gemm_n=$($env:MAT2_GEMM_N), mat2_ew_n=$($env:MAT2_EW_N), mat3_ew_batch=$($env:MAT3_EW_BATCH), mat3_ew_n=$($env:MAT3_EW_N), iters=$($env:ITERS)"
+
+          function Escape-Md([string]$s) {
+            return $s.Replace('|', '\|')
+          }
+
+          Write-Host '=== mat2/bench_mul ==='
+          $mat2MulOut = (& '.\bin\benchmark\mat2\bench_mul.exe' $env:MAT2_GEMM_N $env:ITERS) -join "`n"
+          Write-Host $mat2MulOut
+
+          Write-Host '=== mat2/bench_elementwise ==='
+          $mat2EwOut = (& '.\bin\benchmark\mat2\bench_elementwise.exe' $env:MAT2_EW_N $env:ITERS) -join "`n"
+          Write-Host $mat2EwOut
+
+          Write-Host '=== mat3/bench_mul ==='
+          $mat3MulOut = (& '.\bin\benchmark\mat3\bench_mul.exe' $env:ITERS) -join "`n"
+          Write-Host $mat3MulOut
+
+          Write-Host '=== mat3/bench_elementwise ==='
+          $mat3EwOut = (& '.\bin\benchmark\mat3\bench_elementwise.exe' $env:MAT3_EW_BATCH $env:MAT3_EW_N $env:ITERS) -join "`n"
+          Write-Host $mat3EwOut
+
+          $template = @'
+          ## Benchmarks — {0}
+
+          > **Note:** Observational benchmark run on GitHub-hosted shared VMs. Shared virtualized runners exhibit run-to-run jitter; use these results for trend tracking rather than hard CI gating.
+
+          | Field | Value |
+          | --- | --- |
+          | Runner | `{1}` |
+          | Arch | `{2}` |
+          | CPU | `{3}` |
+          | Cores | `{4}` |
+          | Compiler | `{5}` |
+          | Commit | `{6}` |
+          | Params | `{7}` |
+
+          ### `mat2/bench_mul`
+
+          ```text
+          {8}
+          ```
+
+          ### `mat2/bench_elementwise`
+
+          ```text
+          {9}
+          ```
+
+          ### `mat3/bench_mul`
+
+          ```text
+          {10}
+          ```
+
+          ### `mat3/bench_elementwise`
+
+          ```text
+          {11}
+          ```
+          '@
+
+          $report = $template -f @(
+            $env:MATRIX_NAME,
+            (Escape-Md $env:MATRIX_RUNNER),
+            (Escape-Md $arch),
+            (Escape-Md $cpuModel),
+            (Escape-Md $cores),
+            (Escape-Md $compiler),
+            (Escape-Md $commit),
+            $params,
+            $mat2MulOut,
+            $mat2EwOut,
+            $mat3MulOut,
+            $mat3EwOut
+          )
+
+          $reportPath = "bench-$($env:MATRIX_NAME).md"
+          Set-Content -Path $reportPath -Value $report -Encoding utf8
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $report -Encoding utf8
+
+      - name: Upload benchmark report
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.name }}
+          path: bench-${{ matrix.name }}.md
+          retention-days: 30
+          if-no-files-found: error
