@@ -198,12 +198,12 @@ Mat2GemmArch mat2GemmSelectArch(void) {
                        mat2GemmUkernelNeon8x12};
   return arch;
 #elif MAT2_HAVE_AVX2_STATIC
-  Mat2GemmArch arch = {6u, 16u, mat2GemmPackAGeneric, mat2GemmPackBGeneric,
+  Mat2GemmArch arch = {6u, 16u, mat2GemmPackAAvx2_6, mat2GemmPackBAvx2_16,
                        mat2GemmUkernelAvx2_6x16};
   return arch;
 #elif MAT2_HAVE_AVX2_RUNTIME
   if (mat2_cpu_has_avx2_fma()) {
-    Mat2GemmArch arch = {6u, 16u, mat2GemmPackAGeneric, mat2GemmPackBGeneric,
+    Mat2GemmArch arch = {6u, 16u, mat2GemmPackAAvx2_6, mat2GemmPackBAvx2_16,
                          mat2GemmUkernelAvx2_6x16};
     return arch;
   }

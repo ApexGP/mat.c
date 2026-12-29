@@ -68,7 +68,7 @@ void mat2GemmStoreTileGeneric(const float *tmp, uint32_t tmp_stride, float *c,
                               uint32_t d_col_stride, uint32_t mr, uint32_t nr,
                               float beta, int has_d, int accumulate);
 
-// Generic packing helpers (used by AVX2 and scalar backends).
+// Generic packing helpers (used by scalar fallback).
 void mat2GemmPackAGeneric(const float *a, uint32_t mr, uint32_t kc,
                           uint32_t a_row_stride, uint32_t a_col_stride,
                           float alpha, uint32_t MR, float *restrict dst);
@@ -129,6 +129,12 @@ void mat2GemmUkernelNeon8x12(uint32_t kc, const float *restrict pa,
 #endif
 
 #if MAT2_HAVE_AVX2_STATIC || MAT2_HAVE_AVX2_RUNTIME
+void mat2GemmPackAAvx2_6(const float *a, uint32_t mr, uint32_t kc,
+                         uint32_t a_row_stride, uint32_t a_col_stride,
+                         float alpha, uint32_t MR, float *restrict dst);
+void mat2GemmPackBAvx2_16(const float *b, uint32_t kc, uint32_t nr,
+                          uint32_t b_row_stride, uint32_t b_col_stride,
+                          uint32_t NR, float *restrict dst);
 void mat2GemmUkernelAvx2_6x16(uint32_t kc, const float *restrict pa,
                               const float *restrict pb, float *c,
                               uint32_t c_row_stride, uint32_t c_col_stride,

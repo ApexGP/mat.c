@@ -3016,6 +3016,195 @@ static void test_gemm3_precision(Rng *rng) {
   }
 }
 
+static void verify_gemm3_tight_case(const char *name, uint32_t batch,
+                                    uint32_t M, uint32_t N, uint32_t K,
+                                    uint32_t ba, uint32_t bb, uint32_t bd,
+                                    int transA, int transB, int transC,
+                                    int transD, int d_mode, float alpha,
+                                    float beta, Rng *rng) {
+  uint32_t a_rows = transA ? K : M;
+  uint32_t a_cols = transA ? M : K;
+  size_t a_n = (size_t)ba * a_rows * a_cols;
+  float *a_buf = (float *)malloc(a_n * sizeof(float));
+
+  uint32_t b_rows = transB ? N : K;
+  uint32_t b_cols = transB ? K : N;
+  size_t b_n = (size_t)bb * b_rows * b_cols;
+  float *b_buf = (float *)malloc(b_n * sizeof(float));
+
+  uint32_t c_rows = transC ? N : M;
+  uint32_t c_cols = transC ? M : N;
+  size_t c_n = (size_t)batch * c_rows * c_cols;
+  float *c_buf = (float *)malloc(c_n * sizeof(float));
+
+  uint32_t d_rows = transD ? N : M;
+  uint32_t d_cols = transD ? M : N;
+  size_t d_n = (d_mode == 1) ? (size_t)bd * d_rows * d_cols : 0u;
+  float *d_buf = (d_mode == 1) ? (float *)malloc(d_n * sizeof(float)) : NULL;
+  float *c_init = (d_mode == 2) ? (float *)malloc(c_n * sizeof(float)) : NULL;
+
+  Mat3 A_base = {ba, a_rows, a_cols, a_rows * a_cols, a_cols, 1u, a_buf};
+  Mat3 B_base = {bb, b_rows, b_cols, b_rows * b_cols, b_cols, 1u, b_buf};
+  Mat3 C_base = {batch, c_rows, c_cols, c_rows * c_cols, c_cols, 1u, c_buf};
+  Mat3 D_base = {bd, d_rows, d_cols, d_rows * d_cols, d_cols, 1u, d_buf};
+
+  fill_rand3(&A_base, rng);
+  fill_rand3(&B_base, rng);
+  if (d_mode == 1)
+    fill_rand3(&D_base, rng);
+
+  Mat3 A = transA ? transposeMat3(&A_base) : A_base;
+  Mat3 B = transB ? transposeMat3(&B_base) : B_base;
+  Mat3 C = transC ? transposeMat3(&C_base) : C_base;
+  Mat3 D = transD ? transposeMat3(&D_base) : D_base;
+  Mat3 C_init_base = {batch,  c_rows, c_cols, c_rows * c_cols,
+                      c_cols, 1u,     c_init};
+  Mat3 C_init = transC ? transposeMat3(&C_init_base) : C_init_base;
+
+  if (d_mode == 2) {
+    fill_rand3(&C, rng);
+    memcpy(c_init, c_buf, c_n * sizeof(float));
+  } else if (beta == 0.0f) {
+    fillMat3(&C, NAN);
+  }
+
+  const Mat3 *D_ptr = (d_mode == 0) ? NULL : (d_mode == 2 ? &C : &D);
+  const Mat3 *D_ref = (d_mode == 0) ? NULL : (d_mode == 2 ? &C_init : &D);
+
+  if (alpha == 1.0f && d_mode == 0 && beta == 0.0f)
+    mulMat3(&C, &A, &B);
+  else
+    gemmMat3(&C, &A, &B, alpha, D_ptr, beta);
+
+  verify_gemm3_all_higham(name, &C, &A, &B, alpha, D_ref, beta, batch, M, N, K);
+
+  free(a_buf);
+  free(b_buf);
+  free(c_buf);
+  free(d_buf);
+  free(c_init);
+}
+
+static void test_gemm3_tight_boundaries(Rng *rng) {
+  const int trans_combos[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+  const char *trans_names[4] = {"NN", "NT", "TN", "TT"};
+
+  // 1. Mode 1 (broadcast B[1]): pad=0 tight allocations hugging AVX2 6x16 and
+  //    K 4/8-step unroll boundaries across NN/NT/TN/TT, C^T, and alpha != 1.
+  const uint32_t m1_shapes[][4] = {
+      {6u, 5u, 15u, 3u},  {8u, 6u, 16u, 4u},   {8u, 7u, 17u, 5u},
+      {8u, 12u, 32u, 8u}, {10u, 13u, 33u, 9u}, {6u, 18u, 33u, 17u},
+  };
+  for (size_t s = 0; s < sizeof(m1_shapes) / sizeof(m1_shapes[0]); ++s) {
+    uint32_t B = m1_shapes[s][0], M = m1_shapes[s][1], N = m1_shapes[s][2],
+             K = m1_shapes[s][3];
+    for (int t = 0; t < 4; ++t) {
+      int tA = trans_combos[t][0];
+      int tB = trans_combos[t][1];
+      char tag[96];
+
+      snprintf(tag, sizeof(tag), "tight_m1_%ux%ux%ux%u_%s_mul", B, M, N, K,
+               trans_names[t]);
+      verify_gemm3_tight_case(tag, B, M, N, K, B, 1u, 1u, tA, tB, 0, 0, 0, 1.0f,
+                              0.0f, rng);
+
+      snprintf(tag, sizeof(tag), "tight_m1_%ux%ux%ux%u_%s_transC_bcastD", B, M,
+               N, K, trans_names[t]);
+      verify_gemm3_tight_case(tag, B, M, N, K, B, 1u, 1u, tA, tB, 1, tA ^ tB, 1,
+                              -1.75f, 0.5f, rng);
+
+      snprintf(tag, sizeof(tag), "tight_m1_%ux%ux%ux%u_%s_inplace_DC", B, M, N,
+               K, trans_names[t]);
+      verify_gemm3_tight_case(tag, B, M, N, K, B, 1u, B, tA, tB, tA ^ tB,
+                              tA ^ tB, 2, -1.75f, 0.5f, rng);
+    }
+  }
+  // Mode 1 multi-pc (K = 389 > MATMUL_KC = 384) tight pad=0 edge tiles.
+  verify_gemm3_tight_case("tight_m1_6x7x17x389_NT_bcastD", 6u, 7u, 17u, 389u,
+                          6u, 1u, 1u, 0, 1, 0, 0, 1, -1.75f, 0.5f, rng);
+  verify_gemm3_tight_case("tight_m1_6x7x17x389_TT_transC_inplace", 6u, 7u, 17u,
+                          389u, 6u, 1u, 6u, 1, 1, 1, 1, 2, 1.25f, -0.5f, rng);
+
+  // 2. Mode 2 (BMM multi-batch): [12, 13, 33, 17] and [10, 7, 17, 9] full
+  //    NN/NT/TN/TT + C^T + alpha != 1 + broadcast D + in-place D==C matrix.
+  const uint32_t m2_full[][4] = {
+      {12u, 13u, 33u, 17u},
+      {10u, 7u, 17u, 9u},
+  };
+  for (size_t s = 0; s < sizeof(m2_full) / sizeof(m2_full[0]); ++s) {
+    uint32_t B = m2_full[s][0], M = m2_full[s][1], N = m2_full[s][2],
+             K = m2_full[s][3];
+    for (int t = 0; t < 4; ++t) {
+      int tA = trans_combos[t][0];
+      int tB = trans_combos[t][1];
+      char tag[96];
+
+      snprintf(tag, sizeof(tag), "tight_m2_%ux%ux%ux%u_%s_mul", B, M, N, K,
+               trans_names[t]);
+      verify_gemm3_tight_case(tag, B, M, N, K, B, B, B, tA, tB, 0, 0, 0, 1.0f,
+                              0.0f, rng);
+
+      snprintf(tag, sizeof(tag), "tight_m2_%ux%ux%ux%u_%s_transC_alpha", B, M,
+               N, K, trans_names[t]);
+      verify_gemm3_tight_case(tag, B, M, N, K, B, B, B, tA, tB, 1, 0, 0, -1.75f,
+                              0.0f, rng);
+
+      snprintf(tag, sizeof(tag), "tight_m2_%ux%ux%ux%u_%s_bcastDT", B, M, N, K,
+               trans_names[t]);
+      verify_gemm3_tight_case(tag, B, M, N, K, B, B, 1u, tA, tB, 0, 1, 1,
+                              -1.75f, 0.5f, rng);
+
+      snprintf(tag, sizeof(tag), "tight_m2_%ux%ux%ux%u_%s_transC_inplace", B, M,
+               N, K, trans_names[t]);
+      verify_gemm3_tight_case(tag, B, M, N, K, B, B, B, tA, tB, 1, 1, 2, -1.75f,
+                              0.5f, rng);
+    }
+  }
+
+  // Additional Mode 2 AVX2 6x16 & K-unroll boundary shapes (pad=0 tight).
+  const uint32_t m2_edge[][4] = {
+      {10u, 5u, 15u, 3u}, {10u, 6u, 16u, 1u},  {10u, 6u, 16u, 2u},
+      {10u, 6u, 16u, 6u}, {10u, 11u, 31u, 7u}, {10u, 12u, 32u, 8u},
+  };
+  for (size_t s = 0; s < sizeof(m2_edge) / sizeof(m2_edge[0]); ++s) {
+    uint32_t B = m2_edge[s][0], M = m2_edge[s][1], N = m2_edge[s][2],
+             K = m2_edge[s][3];
+    char tag[96];
+
+    snprintf(tag, sizeof(tag), "tight_m2e_%ux%ux%ux%u_NN_mul", B, M, N, K);
+    verify_gemm3_tight_case(tag, B, M, N, K, B, B, B, 0, 0, 0, 0, 0, 1.0f, 0.0f,
+                            rng);
+
+    snprintf(tag, sizeof(tag), "tight_m2e_%ux%ux%ux%u_NT_transC_inplace", B, M,
+             N, K);
+    verify_gemm3_tight_case(tag, B, M, N, K, B, B, B, 0, 1, 1, 1, 2, -1.75f,
+                            0.5f, rng);
+
+    snprintf(tag, sizeof(tag), "tight_m2e_%ux%ux%ux%u_TN_fusedD", B, M, N, K);
+    verify_gemm3_tight_case(tag, B, M, N, K, B, B, B, 1, 0, 0, 0, 1, -1.75f,
+                            0.5f, rng);
+
+    snprintf(tag, sizeof(tag), "tight_m2e_%ux%ux%ux%u_TT_transC_mul", B, M, N,
+             K);
+    verify_gemm3_tight_case(tag, B, M, N, K, B, B, B, 1, 1, 1, 0, 0, 1.0f, 0.0f,
+                            rng);
+  }
+
+  // Multi-threaded Mode 2 (total_work = 1.34M > 512K) + multi-pc (K = 261 >
+  // MAT3_BATCH_KC = 256) with pad=0 tight allocations across NN/NT/TN/TT.
+  verify_gemm3_tight_case("tight_m2_mt_12x13x33x261_NN_mul", 12u, 13u, 33u,
+                          261u, 12u, 12u, 12u, 0, 0, 0, 0, 0, 1.0f, 0.0f, rng);
+  verify_gemm3_tight_case("tight_m2_mt_12x13x33x261_NT_transC_bcastD", 12u, 13u,
+                          33u, 261u, 12u, 12u, 1u, 0, 1, 1, 0, 1, -1.75f, 0.5f,
+                          rng);
+  verify_gemm3_tight_case("tight_m2_mt_12x13x33x261_TN_inplace", 12u, 13u, 33u,
+                          261u, 12u, 12u, 12u, 1, 0, 0, 0, 2, -1.75f, 0.5f,
+                          rng);
+  verify_gemm3_tight_case("tight_m2_mt_12x13x33x261_TT_transC_inplace", 12u,
+                          13u, 33u, 261u, 12u, 12u, 12u, 1, 1, 1, 1, 2, 1.25f,
+                          -0.5f, rng);
+}
+
 typedef struct {
   int tid;
   int errors;
@@ -3238,6 +3427,9 @@ int main(void) {
 
   // 12. Large-magnitude & multi-block Mat3 GEMM precision
   test_gemm3_precision(&rng);
+
+  // 12b. Tight pad=0 Mode 1 / Mode 2 AVX2 6x16 & K-unroll boundary GEMM
+  test_gemm3_tight_boundaries(&rng);
 
   // 13. Concurrent multi-caller reentrancy
   test_thread_t tids[6];

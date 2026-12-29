@@ -3277,6 +3277,287 @@ static void verify_gemm_1024_sampled(const char *name, int use_fused_d,
   free(d_buf);
 }
 
+static void verify_gemm_large_sampled(const char *name, uint32_t M, uint32_t N,
+                                      uint32_t K, int transA, int transB,
+                                      int transC, int transD, int d_mode,
+                                      float alpha, float beta, HashInitCtx ctxA,
+                                      HashInitCtx ctxB, HashInitCtx ctxD,
+                                      uint32_t pad) {
+  const float SENTINEL = 12345.625f;
+
+  uint32_t a_s_rows = transA ? K : M;
+  uint32_t a_s_cols = transA ? M : K;
+  uint32_t a_stride = a_s_cols + pad;
+  size_t a_total = (pad == 0u) ? (size_t)a_s_rows * a_s_cols
+                               : (size_t)(a_s_rows + 1u) * a_stride + 1u;
+
+  uint32_t b_s_rows = transB ? N : K;
+  uint32_t b_s_cols = transB ? K : N;
+  uint32_t b_stride = b_s_cols + pad;
+  size_t b_total = (pad == 0u) ? (size_t)b_s_rows * b_s_cols
+                               : (size_t)(b_s_rows + 1u) * b_stride + 1u;
+
+  uint32_t c_s_rows = transC ? N : M;
+  uint32_t c_s_cols = transC ? M : N;
+  uint32_t c_stride = c_s_cols + pad;
+  size_t c_total = (pad == 0u) ? (size_t)c_s_rows * c_s_cols
+                               : (size_t)(c_s_rows + 1u) * c_stride + 1u;
+
+  uint32_t d_s_rows = transD ? N : M;
+  uint32_t d_s_cols = transD ? M : N;
+  uint32_t d_stride = d_s_cols + pad;
+  size_t d_total = (d_mode == 1)
+                       ? ((pad == 0u) ? (size_t)d_s_rows * d_s_cols
+                                      : (size_t)(d_s_rows + 1u) * d_stride + 1u)
+                       : 0u;
+
+  float *a_buf = (float *)malloc(a_total * sizeof(float));
+  float *b_buf = (float *)malloc(b_total * sizeof(float));
+  float *c_buf = (float *)malloc(c_total * sizeof(float));
+  float *d_buf =
+      (d_mode == 1) ? (float *)malloc(d_total * sizeof(float)) : NULL;
+
+  if (pad > 0u) {
+    for (size_t idx = 0; idx < c_total; ++idx)
+      c_buf[idx] = SENTINEL;
+  }
+
+  Mat2 A_base = {a_s_rows, a_s_cols, a_stride, 1u, a_buf};
+  Mat2 B_base = {b_s_rows, b_s_cols, b_stride, 1u, b_buf};
+  Mat2 C_base = {c_s_rows, c_s_cols, c_stride, 1u, c_buf};
+  Mat2 D_base = {d_s_rows, d_s_cols, d_stride, 1u, d_buf};
+
+  Mat2 A = transA ? transposeMat2(&A_base) : A_base;
+  Mat2 B = transB ? transposeMat2(&B_base) : B_base;
+  Mat2 C = transC ? transposeMat2(&C_base) : C_base;
+  Mat2 D = transD ? transposeMat2(&D_base) : D_base;
+
+  initMat2Parallel(&A, hash_coord_init, &ctxA);
+  initMat2Parallel(&B, hash_coord_init, &ctxB);
+  if (d_mode == 2) {
+    initMat2Parallel(&C, hash_coord_init, &ctxD);
+  } else {
+    if (d_mode == 1)
+      initMat2Parallel(&D, hash_coord_init, &ctxD);
+    if (beta == 0.0f)
+      fillMat2(&C, NAN);
+  }
+
+  const Mat2 *D_ptr = (d_mode == 0) ? NULL : (d_mode == 2 ? &C : &D);
+  if (alpha == 1.0f && d_mode == 0 && beta == 0.0f)
+    mulMat2(&C, &A, &B);
+  else
+    gemmMat2(&C, &A, &B, alpha, D_ptr, beta);
+
+  // 15 x 15 strategic boundary grid covering 6x16 / 8x12 / 4x8 head & tail
+  // microkernel boundaries plus 64 deterministic interior points = 289 checks.
+  const uint32_t r_idx[15] = {
+      0u,      1u,     5u,     6u,     7u,     8u,     11u,    12u,
+      M - 12u, M - 8u, M - 7u, M - 6u, M - 5u, M - 2u, M - 1u,
+  };
+  const uint32_t c_idx[15] = {
+      0u,      1u,      7u,      8u,      11u,    12u,    15u,    16u,
+      N - 16u, N - 15u, N - 12u, N - 11u, N - 8u, N - 2u, N - 1u,
+  };
+  uint32_t pts[289][2];
+  size_t n_pts = 0;
+  for (size_t r = 0; r < 15u; ++r) {
+    for (size_t c = 0; c < 15u; ++c) {
+      pts[n_pts][0] = r_idx[r];
+      pts[n_pts][1] = c_idx[c];
+      ++n_pts;
+    }
+  }
+  Rng pt_rng;
+  rng_seed(&pt_rng, ctxA.seed ^ ((uint64_t)M << 16) ^ (uint64_t)N);
+  for (size_t s = 0; s < 64u; ++s) {
+    pts[n_pts][0] = (uint32_t)(rng_u(&pt_rng) % M);
+    pts[n_pts][1] = (uint32_t)(rng_u(&pt_rng) % N);
+    ++n_pts;
+  }
+
+  int local_err = 0;
+  for (size_t p = 0; p < n_pts && local_err < 3; ++p) {
+    uint32_t i = pts[p][0];
+    uint32_t j = pts[p][1];
+    double dot = 0.0;
+    double abs_dot = 0.0;
+    for (uint32_t k = 0; k < K; ++k) {
+      double av = (double)get_elem(&A, i, k);
+      double bv = (double)get_elem(&B, k, j);
+      dot += av * bv;
+      abs_dot += fabs(av) * fabs(bv);
+    }
+    double ref = (double)alpha * dot;
+    double abs_bound = fabs((double)alpha) * abs_dot;
+    if (D_ptr && beta != 0.0f) {
+      double dv = (d_mode == 2) ? (double)hash_coord_init(i, j, &ctxD)
+                                : (double)get_elem(&D, i, j);
+      ref += (double)beta * dv;
+      abs_bound += fabs((double)beta) * fabs(dv);
+    }
+    double tol = (double)(K + 4u) * (double)FLT_EPSILON * abs_bound +
+                 4.0 * (double)FLT_MIN;
+    float got = get_elem(&C, i, j);
+    if (isnan(got) || isinf(got) || fabs((double)got - ref) > tol) {
+      check_fail_tol(name, got, ref, tol, i, j);
+      ++local_err;
+    }
+  }
+
+  if (pad > 0u) {
+    check_padded_sentinels(name, c_buf, c_s_rows, c_s_cols, c_stride, c_total,
+                           SENTINEL);
+  }
+
+  free(a_buf);
+  free(b_buf);
+  free(c_buf);
+  free(d_buf);
+}
+
+static void verify_gemm_tight_case(const char *name, uint32_t M, uint32_t N,
+                                   uint32_t K, int transA, int transB,
+                                   int transC, int transD, int d_mode,
+                                   float alpha, float beta, Rng *rng) {
+  uint32_t a_s_rows = transA ? K : M;
+  uint32_t a_s_cols = transA ? M : K;
+  uint32_t b_s_rows = transB ? N : K;
+  uint32_t b_s_cols = transB ? K : N;
+  uint32_t c_s_rows = transC ? N : M;
+  uint32_t c_s_cols = transC ? M : N;
+  uint32_t d_s_rows = transD ? N : M;
+  uint32_t d_s_cols = transD ? M : N;
+
+  // Exact pad=0 tight malloc() allocations with zero trailing guard floats so
+  // ASan immediately traps any 1-float SIMD over-read or over-write.
+  float *a_buf = (float *)malloc((size_t)M * K * sizeof(float));
+  float *b_buf = (float *)malloc((size_t)K * N * sizeof(float));
+  float *c_buf = (float *)malloc((size_t)M * N * sizeof(float));
+  float *d_buf =
+      (d_mode == 1) ? (float *)malloc((size_t)M * N * sizeof(float)) : NULL;
+
+  Mat2 A_base = {a_s_rows, a_s_cols, a_s_cols, 1u, a_buf};
+  Mat2 B_base = {b_s_rows, b_s_cols, b_s_cols, 1u, b_buf};
+  Mat2 C_base = {c_s_rows, c_s_cols, c_s_cols, 1u, c_buf};
+  Mat2 D_base = {d_s_rows, d_s_cols, d_s_cols, 1u, d_buf};
+
+  fill_rand(&A_base, rng);
+  fill_rand(&B_base, rng);
+  if (d_mode == 1)
+    fill_rand(&D_base, rng);
+
+  Mat2 A = transA ? transposeMat2(&A_base) : A_base;
+  Mat2 B = transB ? transposeMat2(&B_base) : B_base;
+  Mat2 C = transC ? transposeMat2(&C_base) : C_base;
+  Mat2 D = transD ? transposeMat2(&D_base) : D_base;
+
+  if (d_mode == 2) {
+    fill_rand(&C, rng);
+  } else if (beta == 0.0f) {
+    fillMat2(&C, NAN);
+  }
+
+  const Mat2 *D_ptr = (d_mode == 0) ? NULL : (d_mode == 2 ? &C : &D);
+
+  size_t mn = (size_t)M * N;
+  double *ref = (double *)malloc(mn * sizeof(double));
+  double *abs_bound = (double *)malloc(mn * sizeof(double));
+  ref_gemm_bounds(ref, abs_bound, &A, &B, alpha, D_ptr, beta, M, N, K);
+
+  if (alpha == 1.0f && d_mode == 0 && beta == 0.0f)
+    mulMat2(&C, &A, &B);
+  else
+    gemmMat2(&C, &A, &B, alpha, D_ptr, beta);
+
+  int local_err = 0;
+  for (uint32_t i = 0; i < M && local_err < 3; ++i) {
+    for (uint32_t j = 0; j < N && local_err < 3; ++j) {
+      float got = get_elem(&C, i, j);
+      double ref_v = ref[(size_t)i * N + j];
+      double tol = (double)(K + 4u) * (double)FLT_EPSILON *
+                       abs_bound[(size_t)i * N + j] +
+                   4.0 * (double)FLT_MIN;
+      if (isnan(got) || isinf(got) || fabs((double)got - ref_v) > tol) {
+        check_fail_tol(name, got, ref_v, tol, i, j);
+        ++local_err;
+      }
+    }
+  }
+
+  free(a_buf);
+  free(b_buf);
+  free(c_buf);
+  free(d_buf);
+  free(ref);
+  free(abs_bound);
+}
+
+static void test_gemm_tight_boundaries(Rng *rng) {
+  // Tight pad=0 boundaries hugging AVX2 MR=6 / NR=16 and K 4/8-step unroll
+  // remainders (as well as NEON 8x12 and scalar 4x8 tails).
+  const uint32_t shapes[][3] = {
+      {5u, 15u, 3u},  {6u, 16u, 4u},   {7u, 17u, 5u},   {11u, 31u, 7u},
+      {12u, 32u, 8u}, {13u, 33u, 9u},  {6u, 16u, 1u},   {6u, 16u, 2u},
+      {6u, 16u, 6u},  {13u, 17u, 15u}, {18u, 33u, 17u},
+  };
+  const int trans_combos[4][2] = {{0, 0}, {0, 1}, {1, 0}, {1, 1}};
+  const char *trans_names[4] = {"NN", "NT", "TN", "TT"};
+
+  for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); ++s) {
+    uint32_t M = shapes[s][0], N = shapes[s][1], K = shapes[s][2];
+    for (int t = 0; t < 4; ++t) {
+      int tA = trans_combos[t][0];
+      int tB = trans_combos[t][1];
+      char tag[96];
+
+      snprintf(tag, sizeof(tag), "tight_%ux%ux%u_%s_mul", M, N, K,
+               trans_names[t]);
+      verify_gemm_tight_case(tag, M, N, K, tA, tB, 0, 0, 0, 1.0f, 0.0f, rng);
+
+      snprintf(tag, sizeof(tag), "tight_%ux%ux%u_%s_alpha_D", M, N, K,
+               trans_names[t]);
+      verify_gemm_tight_case(tag, M, N, K, tA, tB, 0, tA ^ tB, 1, -1.75f, 0.5f,
+                             rng);
+
+      snprintf(tag, sizeof(tag), "tight_%ux%ux%u_%s_inplace_DC", M, N, K,
+               trans_names[t]);
+      verify_gemm_tight_case(tag, M, N, K, tA, tB, 0, 0, 2, -1.75f, 0.5f, rng);
+
+      // Transposed output C^T exercises strided edge write-back (e.g.
+      // gemmUkernelAvx2_6x16Edge).
+      snprintf(tag, sizeof(tag), "tight_%ux%ux%u_%s_transC_mul", M, N, K,
+               trans_names[t]);
+      verify_gemm_tight_case(tag, M, N, K, tA, tB, 1, 0, 0, 1.0f, 0.0f, rng);
+
+      snprintf(tag, sizeof(tag), "tight_%ux%ux%u_%s_transC_fusedD", M, N, K,
+               trans_names[t]);
+      verify_gemm_tight_case(tag, M, N, K, tA, tB, 1, 0, 1, -1.75f, 0.5f, rng);
+
+      snprintf(tag, sizeof(tag), "tight_%ux%ux%u_%s_transC_inplace_DC", M, N, K,
+               trans_names[t]);
+      verify_gemm_tight_case(tag, M, N, K, tA, tB, 1, 1, 2, -1.75f, 0.5f, rng);
+    }
+  }
+
+  // Tight pad=0 multi-pc (K = 389 > MATMUL_KC = 384 -> accumulate == 1) on
+  // exact 6x16 full and 6x16+1 edge tiles across NN/NT/TN/TT and C^T.
+  for (int t = 0; t < 4; ++t) {
+    int tA = trans_combos[t][0];
+    int tB = trans_combos[t][1];
+    char tag[96];
+
+    snprintf(tag, sizeof(tag), "tight_6x16x389_%s_accum", trans_names[t]);
+    verify_gemm_tight_case(tag, 6u, 16u, 389u, tA, tB, 0, 0, 2, -1.75f, 0.5f,
+                           rng);
+
+    snprintf(tag, sizeof(tag), "tight_7x17x389_%s_transC_accum",
+             trans_names[t]);
+    verify_gemm_tight_case(tag, 7u, 17u, 389u, tA, tB, 1, 0, 1, -1.75f, 0.5f,
+                           rng);
+  }
+}
+
 static void test_gemm_precision(Rng *rng) {
   // 1) Multi-K-block (pc > 0, K > MATMUL_KC = 384): K = 405 (2 pc passes) and
   //    K = 805 (3 pc passes) across NN, NT, TN, TT, transposed C, fused D, and
@@ -3421,6 +3702,21 @@ static void test_gemm_precision(Rng *rng) {
     HashInitCtx dB = {0ULL, 0.0f, 0.0f};
     verify_gemm_1024_sampled("prec_1024_pos_mul", 0, 1.0f, 0.0f, aB, bB, dB,
                              0u);
+  }
+
+  // 10) Unaligned large NT/TN/TT GEMM precision (521 x 527 x 519: multi-pc
+  //     K > 384, unaligned 6x16 / 8x12 tails, pad=0 tight & padded views).
+  {
+    HashInitCtx aL = {0xA521ULL, -100.0f, 100.0f};
+    HashInitCtx bL = {0xB527ULL, -100.0f, 100.0f};
+    HashInitCtx dL = {0xD519ULL, -1e5f, 1e5f};
+    verify_gemm_large_sampled("prec_521x527x519_NT_tight", 521u, 527u, 519u, 0,
+                              1, 0, 0, 0, 1.0f, 0.0f, aL, bL, dL, 0u);
+    verify_gemm_large_sampled("prec_521x527x519_TN_fusedD", 521u, 527u, 519u, 1,
+                              0, 0, 1, 1, -1.25f, 0.75f, aL, bL, dL, 7u);
+    verify_gemm_large_sampled("prec_521x527x519_TT_transC_inplace_tight", 521u,
+                              527u, 519u, 1, 1, 1, 1, 2, 1.5f, -0.5f, aL, bL,
+                              dL, 0u);
   }
 }
 
@@ -3615,6 +3911,7 @@ int main(void) {
   test_copy_sub2(&rng);
   test_map2(&rng);
   test_submat2_composition(&rng);
+  test_gemm_tight_boundaries(&rng);
   test_gemm_precision(&rng);
 
   // Arbitrary double-non-1 strides (both inline and multi-threaded paths).
