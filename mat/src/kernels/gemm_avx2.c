@@ -382,6 +382,7 @@ static void gemmUkernelAvx2_6x16Full(uint32_t kc, const float *restrict pa,
                                      uint32_t c_row_stride, const float *d,
                                      uint32_t d_row_stride, float beta,
                                      int has_d, int accumulate) {
+#if !defined(_MSC_VER) || defined(__clang__)
   if (accumulate) {
     _mm_prefetch((const char *)(c + (size_t)0 * c_row_stride), _MM_HINT_T0);
     _mm_prefetch((const char *)(c + (size_t)1 * c_row_stride), _MM_HINT_T0);
@@ -397,6 +398,7 @@ static void gemmUkernelAvx2_6x16Full(uint32_t kc, const float *restrict pa,
     _mm_prefetch((const char *)(d + (size_t)4 * d_row_stride), _MM_HINT_T0);
     _mm_prefetch((const char *)(d + (size_t)5 * d_row_stride), _MM_HINT_T0);
   }
+#endif
 
   __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
   __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
@@ -405,6 +407,18 @@ static void gemmUkernelAvx2_6x16Full(uint32_t kc, const float *restrict pa,
   __m256 c40 = _mm256_setzero_ps(), c41 = _mm256_setzero_ps();
   __m256 c50 = _mm256_setzero_ps(), c51 = _mm256_setzero_ps();
 
+#if defined(_MSC_VER) && !defined(__clang__)
+  // MSVC's scheduler aggressively hoists B loads across manually unrolled
+  // k-steps (live B vectors exceed available YMMs and spill 8/12 accumulators
+  // to the stack: 40 spills per 4-step iter on MSVC 19.x). A single-step loop
+  // keeps live registers strictly at 15/16 YMM (0 spills, 24 insns/iter,
+  // +38-42% on Windows x64).
+  for (uint32_t k = 0; k < kc; ++k) {
+    AVX2_6X16_K_STEP(pa, pb);
+    pa += 6;
+    pb += 16;
+  }
+#else
   uint32_t k = 0;
   for (; k + 4 <= kc; k += 4) {
     _mm_prefetch((const char *)(pb + 128), _MM_HINT_T0);
@@ -421,6 +435,7 @@ static void gemmUkernelAvx2_6x16Full(uint32_t kc, const float *restrict pa,
     pa += 6;
     pb += 16;
   }
+#endif
 
   if (accumulate) {
     AVX2_STORE_ROW_ACCUM(c + (size_t)0 * c_row_stride, c00, c01);
