@@ -100,3 +100,58 @@ void axpyMat2(Mat2 *Y, float alpha, const Mat2 *X) {
   mat2ParallelRowsChunked(Y->rows, 16, (uint64_t)Y->rows * Y->cols,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, axpyRows, &ctx);
 }
+
+// =========================== dst = fn(src, ctx) =============================
+
+typedef struct {
+  Mat2 *dst;
+  const Mat2 *src;
+  MatMapFn fn;
+  void *ctx;
+} MapMat2Context;
+
+static void mapMat2Rows(void *context, uint32_t m0, uint32_t m1) {
+  const MapMat2Context *c = (const MapMat2Context *)context;
+  const Mat2 *dst = c->dst;
+  const Mat2 *src = c->src;
+  const MatMapFn fn = c->fn;
+  void *user_ctx = c->ctx;
+  const uint32_t cols = dst->cols;
+  if (dst->col_stride == 1 && src->col_stride == 1) {
+    for (uint32_t i = m0; i < m1; ++i) {
+      float *dr = dst->data + (size_t)i * dst->row_stride;
+      const float *sr = src->data + (size_t)i * src->row_stride;
+      for (uint32_t j = 0; j < cols; ++j)
+        dr[j] = fn(sr[j], user_ctx);
+    }
+  } else {
+    const uint32_t dst_cs = dst->col_stride;
+    const uint32_t src_cs = src->col_stride;
+    for (uint32_t i = m0; i < m1; ++i) {
+      float *dr = dst->data + (size_t)i * dst->row_stride;
+      const float *sr = src->data + (size_t)i * src->row_stride;
+      for (uint32_t j = 0; j < cols; ++j)
+        dr[(size_t)j * dst_cs] = fn(sr[(size_t)j * src_cs], user_ctx);
+    }
+  }
+}
+
+void mapMat2(Mat2 *dst, const Mat2 *src, MatMapFn fn, void *ctx) {
+  assert(dst != NULL && src != NULL && fn != NULL);
+  assert(src->rows == dst->rows && src->cols == dst->cols);
+  if (dst->rows == 0 || dst->cols == 0)
+    return;
+  MapMat2Context mc = {dst, src, fn, ctx};
+  mapMat2Rows(&mc, 0, dst->rows);
+}
+
+void mapMat2Parallel(Mat2 *dst, const Mat2 *src, MatMapFn fn, void *ctx) {
+  assert(dst != NULL && src != NULL && fn != NULL);
+  assert(src->rows == dst->rows && src->cols == dst->cols);
+  if (dst->rows == 0 || dst->cols == 0)
+    return;
+  MapMat2Context mc = {dst, src, fn, ctx};
+  uint32_t min_chunk = dst->cols >= 128u ? 1u : 16u;
+  mat2ParallelRowsChunked(dst->rows, min_chunk, (uint64_t)dst->rows * dst->cols,
+                          MAT2_MAP_THREAD_MIN_WORK, mapMat2Rows, &mc);
+}

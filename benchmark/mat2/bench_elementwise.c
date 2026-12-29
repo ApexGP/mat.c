@@ -1,11 +1,13 @@
 // Elementwise benchmark: add, in-place add, axpy (12 B/elem), constant fill,
-// and sequential/parallel callback initialization (4 B/elem write traffic).
+// sequential/parallel callback initialization (4 B/elem), contiguous/transposed
+// copy, and sequential/parallel map (8 B/elem).
 //
 // Usage: bin/benchmark/mat2/bench_elementwise [n] [iters]
 #include "elementwise.h"
 #include "rng.h"
 #include "timer.h"
 #include "utils.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -18,6 +20,11 @@ static float rng_init2(uint32_t row, uint32_t col, void *ctx) {
 static float coord_init2(uint32_t row, uint32_t col, void *ctx) {
   (void)ctx;
   return (float)((row * 31u + col) & 255u) * 0x1p-8f;
+}
+
+static float sigmoid_fn(float x, void *ctx) {
+  (void)ctx;
+  return 1.0f / (1.0f + expf(-x));
 }
 
 int main(int argc, char **argv) {
@@ -35,6 +42,7 @@ int main(int argc, char **argv) {
   Mat2 A = {n, n, n, 1, a};
   Mat2 B = {n, n, n, 1, b};
   Mat2 C = {n, n, n, 1, c};
+  Mat2 AT = transposeMat2(&A);
   initMat2(&A, rng_init2, &rng);
   initMat2(&B, rng_init2, &rng);
   initMat2(&C, rng_init2, &rng);
@@ -62,6 +70,10 @@ int main(int argc, char **argv) {
   RUN_EW("fill", 4, fillMat2(&C, 1.0f));
   RUN_EW("init", 4, initMat2(&C, coord_init2, NULL));
   RUN_EW("init parallel", 4, initMat2Parallel(&C, coord_init2, NULL));
+  RUN_EW("copy", 8, copyMat2(&C, &A));
+  RUN_EW("copy transpose", 8, copyMat2(&C, &AT));
+  RUN_EW("map sigmoid", 8, mapMat2(&C, &A, sigmoid_fn, NULL));
+  RUN_EW("map sigmoid par", 8, mapMat2Parallel(&C, &A, sigmoid_fn, NULL));
 
 #undef RUN_EW
 

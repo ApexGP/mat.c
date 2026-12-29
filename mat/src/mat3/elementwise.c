@@ -195,3 +195,89 @@ void axpyMat3(Mat3 *Y, float alpha, const Mat3 *X) {
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, axpy3FlatRows,
                           &ctx);
 }
+
+// =========================== dst = fn(src, ctx) =============================
+
+static inline void mapMat3BatchRows(const Mat3 *dst, const Mat3 *src,
+                                    MatMapFn fn, void *user_ctx, uint32_t b,
+                                    uint32_t i0, uint32_t i1) {
+  float *d_base = dst->data + (size_t)b * dst->batch_stride;
+  const float *s_base =
+      src->data + (src->batch == 1 ? 0 : (size_t)b * src->batch_stride);
+  const uint32_t cols = dst->cols;
+  if (dst->col_stride == 1 && src->col_stride == 1) {
+    for (uint32_t i = i0; i < i1; ++i) {
+      float *dr = d_base + (size_t)i * dst->row_stride;
+      const float *sr = s_base + (size_t)i * src->row_stride;
+      for (uint32_t j = 0; j < cols; ++j)
+        dr[j] = fn(sr[j], user_ctx);
+    }
+  } else {
+    const uint32_t dst_cs = dst->col_stride;
+    const uint32_t src_cs = src->col_stride;
+    for (uint32_t i = i0; i < i1; ++i) {
+      float *dr = d_base + (size_t)i * dst->row_stride;
+      const float *sr = s_base + (size_t)i * src->row_stride;
+      for (uint32_t j = 0; j < cols; ++j)
+        dr[(size_t)j * dst_cs] = fn(sr[(size_t)j * src_cs], user_ctx);
+    }
+  }
+}
+
+void mapMat3(Mat3 *dst, const Mat3 *src, MatMapFn fn, void *ctx) {
+  assert(dst != NULL && src != NULL && fn != NULL);
+  assert(src->rows == dst->rows && src->cols == dst->cols);
+  assert(src->batch == dst->batch || src->batch == 1u);
+  if (dst->batch == 0 || dst->rows == 0 || dst->cols == 0)
+    return;
+  for (uint32_t b = 0; b < dst->batch; ++b)
+    mapMat3BatchRows(dst, src, fn, ctx, b, 0, dst->rows);
+}
+
+typedef struct {
+  Mat3 *dst;
+  const Mat3 *src;
+  MatMapFn fn;
+  void *ctx;
+  uint32_t M;
+} MapMat3Context;
+
+static void mapMat3FlatRows(void *context, uint32_t r0, uint32_t r1) {
+  const MapMat3Context *c = (const MapMat3Context *)context;
+  const Mat3 *dst = c->dst;
+  const Mat3 *src = c->src;
+  const uint32_t M = c->M;
+
+  uint32_t r = r0;
+  while (r < r1) {
+    uint32_t b = r / M;
+    uint32_t i0 = r % M;
+    uint32_t rem = r1 - r;
+    uint32_t step = rem < (M - i0) ? rem : (M - i0);
+    uint32_t i1 = i0 + step;
+    mapMat3BatchRows(dst, src, c->fn, c->ctx, b, i0, i1);
+    r += step;
+  }
+}
+
+void mapMat3Parallel(Mat3 *dst, const Mat3 *src, MatMapFn fn, void *ctx) {
+  assert(dst != NULL && src != NULL && fn != NULL);
+  assert(src->rows == dst->rows && src->cols == dst->cols);
+  assert(src->batch == dst->batch || src->batch == 1u);
+  if (dst->batch == 0 || dst->rows == 0 || dst->cols == 0)
+    return;
+  uint64_t total_rows = (uint64_t)dst->batch * dst->rows;
+  if (total_rows > UINT32_MAX) {
+    for (uint32_t b = 0; b < dst->batch; ++b) {
+      Mat2 ds = sliceMat3(dst, b);
+      Mat2 ss = sliceMat3(src, src->batch == 1 ? 0 : b);
+      mapMat2Parallel(&ds, &ss, fn, ctx);
+    }
+    return;
+  }
+  uint32_t min_chunk = dst->cols >= 128u ? 1u : 16u;
+  MapMat3Context mc = {dst, src, fn, ctx, dst->rows};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk,
+                          total_rows * dst->cols, MAT2_MAP_THREAD_MIN_WORK,
+                          mapMat3FlatRows, &mc);
+}

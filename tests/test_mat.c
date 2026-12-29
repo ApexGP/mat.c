@@ -690,6 +690,2118 @@ static void test_init_fill2(Rng *rng) {
   }
 }
 
+static void check_copy2_disjoint_case(const char *name, uint32_t dst_rows,
+                                      uint32_t dst_cols, uint32_t src_rows,
+                                      uint32_t src_cols, uint32_t dst_pad,
+                                      uint32_t src_pad, int dst_trans,
+                                      int src_trans, uint64_t seed) {
+  const float SENTINEL = 12345.625f;
+
+  uint32_t s_br = src_trans ? src_cols : src_rows;
+  uint32_t s_bc = src_trans ? src_rows : src_cols;
+  uint32_t s_stride = s_bc + src_pad;
+  size_t s_total = (size_t)(s_br + 1u) * s_stride + 1u;
+
+  uint32_t d_br = dst_trans ? dst_cols : dst_rows;
+  uint32_t d_bc = dst_trans ? dst_rows : dst_cols;
+  uint32_t d_stride = d_bc + dst_pad;
+  size_t d_total = (size_t)(d_br + 1u) * d_stride + 1u;
+
+  float *s_buf = (float *)malloc(s_total * sizeof(float));
+  float *s_bak = (float *)malloc(s_total * sizeof(float));
+  float *d_buf = (float *)malloc(d_total * sizeof(float));
+  float *d_bak = (float *)malloc(d_total * sizeof(float));
+  for (size_t idx = 0; idx < s_total; ++idx)
+    s_buf[idx] = SENTINEL;
+  for (size_t idx = 0; idx < d_total; ++idx)
+    d_buf[idx] = SENTINEL;
+
+  Mat2 s_base = {s_br, s_bc, s_stride, 1u, s_buf};
+  Mat2 d_base = {d_br, d_bc, d_stride, 1u, d_buf};
+  Mat2 db_base = {d_br, d_bc, d_stride, 1u, d_bak};
+  Mat2 S = src_trans ? transposeMat2(&s_base) : s_base;
+  Mat2 D = dst_trans ? transposeMat2(&d_base) : d_base;
+  Mat2 D_bak = dst_trans ? transposeMat2(&db_base) : db_base;
+
+  HashInitCtx hc_s = {seed ^ 0xA5A5A5A5ULL, -10.0f, 10.0f};
+  HashInitCtx hc_d = {seed ^ 0x5A5A5A5AULL, 20.0f, 40.0f};
+  initMat2Parallel(&S, hash_coord_init, &hc_s);
+  initMat2Parallel(&D, hash_coord_init, &hc_d);
+  memcpy(s_bak, s_buf, s_total * sizeof(float));
+  memcpy(d_bak, d_buf, d_total * sizeof(float));
+
+  copyMat2(&D, &S);
+
+  if (memcmp(s_buf, s_bak, s_total * sizeof(float)) != 0) {
+    fprintf(stderr, "FAIL [%s]: src modified by copyMat2\n", name);
+    ++g_failures;
+  }
+
+  int errs = 0;
+  for (uint32_t i = 0; i < dst_rows && errs < 3; ++i) {
+    for (uint32_t j = 0; j < dst_cols && errs < 3; ++j) {
+      float got = get_elem(&D, i, j);
+      float exp = (i < src_rows && j < src_cols) ? get_elem(&S, i, j)
+                                                 : get_elem(&D_bak, i, j);
+      if (!float_bits_eq(got, exp)) {
+        check_fail(name, got, exp, i, j);
+        ++errs;
+      }
+    }
+  }
+
+  check_padded_sentinels(name, d_buf, d_br, d_bc, d_stride, d_total, SENTINEL);
+
+  free(s_buf);
+  free(s_bak);
+  free(d_buf);
+  free(d_bak);
+}
+
+static float special_float_pattern(uint32_t i, uint32_t j) {
+  switch ((i * 7u + j) % 9u) {
+  case 0:
+    return -0.0f;
+  case 1:
+    return NAN;
+  case 2:
+    return 1e-40f;
+  case 3:
+    return -1e-40f;
+  case 4:
+    return FLT_TRUE_MIN;
+  case 5:
+    return 0.0f;
+  case 6:
+    return INFINITY;
+  case 7:
+    return -INFINITY;
+  default:
+    return (float)i * 3.25f - (float)j * 0.5f + 1.125f;
+  }
+}
+
+static void verify_special_copy2_elem(const char *name, float got, float exp,
+                                      uint32_t i, uint32_t j, int *errs) {
+  int ok;
+  if (isnan(exp)) {
+    ok = (isnan(got) != 0);
+  } else if (exp == 0.0f && signbit(exp) != 0) {
+    ok = (signbit(got) != 0 && got == 0.0f);
+  } else {
+    ok = float_bits_eq(got, exp);
+  }
+  if (!ok) {
+    check_fail(name, got, exp, i, j);
+    ++(*errs);
+  }
+}
+
+static void check_square_inplace_transpose_padded(const char *name, uint32_t N,
+                                                  uint32_t pad,
+                                                  int dst_is_trans,
+                                                  uint64_t seed) {
+  const float SENTINEL = 12345.625f;
+  uint32_t stride = N + pad;
+  size_t total = (size_t)(N + 1u) * stride + 1u;
+  float *buf = (float *)malloc(total * sizeof(float));
+  float *orig = (float *)malloc((size_t)N * N * sizeof(float));
+  for (size_t idx = 0; idx < total; ++idx)
+    buf[idx] = SENTINEL;
+
+  Mat2 A = {N, N, stride, 1u, buf};
+  HashInitCtx hc = {seed, -50.0f, 50.0f};
+  initMat2(&A, hash_coord_init, &hc);
+  for (uint32_t i = 0; i < N; ++i)
+    for (uint32_t j = 0; j < N; ++j)
+      orig[(size_t)i * N + j] = get_elem(&A, i, j);
+
+  Mat2 AT = transposeMat2(&A);
+  if (dst_is_trans)
+    copyMat2(&AT, &A);
+  else
+    copyMat2(&A, &AT);
+
+  int errs = 0;
+  for (uint32_t i = 0; i < N && errs < 3; ++i) {
+    for (uint32_t j = 0; j < N && errs < 3; ++j) {
+      float got = get_elem(&A, i, j);
+      float exp = orig[(size_t)j * N + i];
+      if (!float_bits_eq(got, exp)) {
+        check_fail(name, got, exp, i, j);
+        ++errs;
+      }
+    }
+  }
+  check_padded_sentinels(name, buf, N, N, stride, total, SENTINEL);
+
+  free(buf);
+  free(orig);
+}
+
+static void check_square_inplace_transpose_arb(const char *name, uint32_t N,
+                                               uint32_t rs, uint32_t cs,
+                                               int dst_is_trans,
+                                               uint64_t seed) {
+  const float SENTINEL = 12345.625f;
+  size_t cap = (size_t)N * rs + (size_t)N * cs + 8u;
+  float *buf = (float *)malloc(cap * sizeof(float));
+  unsigned char *in_view = (unsigned char *)calloc(cap, 1);
+  float *orig = (float *)malloc((size_t)N * N * sizeof(float));
+  for (size_t idx = 0; idx < cap; ++idx)
+    buf[idx] = SENTINEL;
+  for (uint32_t i = 0; i < N; ++i)
+    for (uint32_t j = 0; j < N; ++j)
+      in_view[(size_t)i * rs + (size_t)j * cs] = 1;
+
+  Mat2 A = {N, N, rs, cs, buf};
+  HashInitCtx hc = {seed, -50.0f, 50.0f};
+  initMat2(&A, hash_coord_init, &hc);
+  for (uint32_t i = 0; i < N; ++i)
+    for (uint32_t j = 0; j < N; ++j)
+      orig[(size_t)i * N + j] = get_elem(&A, i, j);
+
+  Mat2 AT = transposeMat2(&A);
+  if (dst_is_trans)
+    copyMat2(&AT, &A);
+  else
+    copyMat2(&A, &AT);
+
+  int errs = 0;
+  for (uint32_t i = 0; i < N && errs < 3; ++i) {
+    for (uint32_t j = 0; j < N && errs < 3; ++j) {
+      float got = get_elem(&A, i, j);
+      float exp = orig[(size_t)j * N + i];
+      if (!float_bits_eq(got, exp)) {
+        check_fail(name, got, exp, i, j);
+        ++errs;
+      }
+    }
+  }
+  for (size_t idx = 0; idx < cap; ++idx) {
+    if (!in_view[idx] && !float_bits_eq(buf[idx], SENTINEL)) {
+      check_fail(name, buf[idx], SENTINEL, (uint32_t)idx, 0);
+      break;
+    }
+  }
+
+  free(buf);
+  free(in_view);
+  free(orig);
+}
+
+static void check_rect_inplace_transpose(const char *name, uint32_t src_base_r,
+                                         uint32_t src_base_c, uint32_t src_pad,
+                                         uint32_t dst_pad, uint32_t dst_off,
+                                         uint64_t seed) {
+  const float SENTINEL = 12345.625f;
+  uint32_t s_stride = src_base_c + src_pad;
+  uint32_t d_rows = src_base_c;
+  uint32_t d_cols = src_base_r;
+  uint32_t d_stride = d_cols + dst_pad;
+
+  size_t s_need = (size_t)src_base_r * s_stride;
+  size_t d_need = (size_t)dst_off + (size_t)d_rows * d_stride;
+  size_t used = s_need > d_need ? s_need : d_need;
+  size_t guard_tail = 16u;
+  size_t cap = used + guard_tail;
+
+  float *buf = (float *)malloc(cap * sizeof(float));
+  float *orig_src = (float *)malloc((size_t)d_rows * d_cols * sizeof(float));
+  for (size_t idx = 0; idx < cap; ++idx)
+    buf[idx] = SENTINEL;
+
+  Mat2 s_base = {src_base_r, src_base_c, s_stride, 1u, buf};
+  HashInitCtx hc = {seed, -100.0f, 100.0f};
+  initMat2(&s_base, hash_coord_init, &hc);
+  Mat2 src = transposeMat2(&s_base);
+  for (uint32_t i = 0; i < d_rows; ++i)
+    for (uint32_t j = 0; j < d_cols; ++j)
+      orig_src[(size_t)i * d_cols + j] = get_elem(&src, i, j);
+
+  Mat2 dst = {d_rows, d_cols, d_stride, 1u, buf + dst_off};
+  copyMat2(&dst, &src);
+
+  int errs = 0;
+  for (uint32_t i = 0; i < d_rows && errs < 3; ++i) {
+    for (uint32_t j = 0; j < d_cols && errs < 3; ++j) {
+      float got = get_elem(&dst, i, j);
+      float exp = orig_src[(size_t)i * d_cols + j];
+      if (!float_bits_eq(got, exp)) {
+        check_fail(name, got, exp, i, j);
+        ++errs;
+      }
+    }
+  }
+  for (size_t idx = used; idx < cap; ++idx) {
+    if (!float_bits_eq(buf[idx], SENTINEL)) {
+      check_fail(name, buf[idx], SENTINEL, (uint32_t)idx, 0);
+      break;
+    }
+  }
+
+  free(buf);
+  free(orig_src);
+}
+
+static void test_copy_sub2(Rng *rng) {
+  const float SENTINEL = 12345.625f;
+
+  // 1) Zero dimensions & NULL data: subMat2 / copyMat2 / copySubMat2 must no-op
+  //    without touching guard buffers or triggering UBSan.
+  {
+    uint32_t zdims[][2] = {{0, 0}, {0, 5}, {5, 0}};
+    float guard[16];
+    float dst_guard[64];
+    for (size_t i = 0; i < 16; ++i)
+      guard[i] = SENTINEL;
+    for (size_t i = 0; i < 64; ++i)
+      dst_guard[i] = SENTINEL;
+    Mat2 non_empty = {5, 6, 9, 1u, dst_guard};
+
+    // Edge-offset zero sub-views on non-empty matrix (row_off == rows,
+    // col_off == cols).
+    Mat2 e1 = subMat2(&non_empty, 5, 0, 0, 6);
+    Mat2 e2 = subMat2(&non_empty, 0, 6, 5, 0);
+    Mat2 e3 = subMat2(&non_empty, 5, 6, 0, 0);
+    if (e1.rows != 0 || e1.cols != 6 || e1.row_stride != 9 ||
+        e1.col_stride != 1 || e2.rows != 5 || e2.cols != 0 ||
+        e2.row_stride != 9 || e2.col_stride != 1 || e3.rows != 0 ||
+        e3.cols != 0 || e3.row_stride != 9 || e3.col_stride != 1) {
+      fprintf(stderr, "FAIL [subMat2_edge_zero]: unexpected dims/strides\n");
+      ++g_failures;
+    }
+    copySubMat2(&non_empty, 5, 0, &non_empty, 5, 0, 0, 6);
+    copySubMat2(&non_empty, 0, 6, &non_empty, 0, 6, 5, 0);
+    copySubMat2(&non_empty, 5, 6, &non_empty, 5, 6, 0, 0);
+
+    for (size_t t = 0; t < sizeof(zdims) / sizeof(zdims[0]); ++t) {
+      uint32_t r = zdims[t][0], c = zdims[t][1];
+      Mat2 z = {r, c, c + 3u, 1u, guard};
+      Mat2 z_null = {r, c, c + 2u, 1u, NULL};
+
+      Mat2 zs1 = subMat2(&z, r, c, 0, 0);
+      Mat2 zs2 = subMat2(&z, r, 0, 0, c);
+      Mat2 zs3 = subMat2(&z, 0, c, r, 0);
+      Mat2 zn1 = subMat2(&z_null, r, c, 0, 0);
+      Mat2 zn2 = subMat2(&z_null, r, 0, 0, c);
+      Mat2 zn3 = subMat2(&z_null, 0, c, r, 0);
+      if (zs1.rows != 0 || zs1.cols != 0 || zs2.rows != 0 || zs2.cols != c ||
+          zs3.rows != r || zs3.cols != 0 || zn1.data != NULL ||
+          zn2.data != NULL || zn3.data != NULL || zn1.rows != 0 ||
+          zn1.cols != 0 || zn2.cols != c || zn3.rows != r) {
+        fprintf(stderr, "FAIL [subMat2_zero (%u,%u)]: bad view\n", r, c);
+        ++g_failures;
+      }
+
+      copyMat2(&z, &z);
+      copyMat2(&z_null, &z_null);
+      copyMat2(&z, &z_null);
+      copyMat2(&z_null, &z);
+      copyMat2(&non_empty, &z);
+      copyMat2(&non_empty, &z_null);
+
+      copySubMat2(&z, r, c, &z, r, c, 0, 0);
+      copySubMat2(&z_null, r, c, &z_null, r, c, 0, 0);
+      copySubMat2(&non_empty, 2, 3, &z_null, r, c, 0, 0);
+      copySubMat2(&z_null, r, c, &non_empty, 2, 3, 0, 0);
+      copySubMat2(&non_empty, 5, 0, &z_null, r, 0, 0, c);
+      copySubMat2(&non_empty, 0, 6, &z_null, 0, c, r, 0);
+    }
+
+    for (size_t i = 0; i < 16; ++i) {
+      if (!float_bits_eq(guard[i], SENTINEL)) {
+        check_fail("copy_zero_guard", guard[i], SENTINEL, (uint32_t)i, 0);
+        break;
+      }
+    }
+    for (size_t i = 0; i < 64; ++i) {
+      if (!float_bits_eq(dst_guard[i], SENTINEL)) {
+        check_fail("copy_zero_dst_guard", dst_guard[i], SENTINEL, (uint32_t)i,
+                   0);
+        break;
+      }
+    }
+  }
+
+  // 2) subMat2 view verification: padded row-major, transposed, nested, and
+  //    arbitrary double-non-1 strides.
+  {
+    const uint32_t R = 19, C = 23, pad = 7, stride = C + pad;
+    float *buf = (float *)malloc((size_t)(R + 1u) * stride * sizeof(float));
+    Mat2 base = {R, C, stride, 1u, buf};
+    fill_rand(&base, rng);
+
+    Mat2 s = subMat2(&base, 3, 5, 11, 13);
+    if (s.rows != 11 || s.cols != 13 || s.row_stride != stride ||
+        s.col_stride != 1u || s.data != buf + (size_t)3 * stride + 5) {
+      fprintf(stderr, "FAIL [subMat2_padded]: wrong metadata\n");
+      ++g_failures;
+    }
+    for (uint32_t i = 0; i < s.rows; ++i) {
+      for (uint32_t j = 0; j < s.cols; ++j) {
+        if (!float_bits_eq(get_elem(&s, i, j), get_elem(&base, i + 3, j + 5))) {
+          check_fail("subMat2_padded", get_elem(&s, i, j),
+                     get_elem(&base, i + 3, j + 5), i, j);
+          break;
+        }
+      }
+    }
+
+    Mat2 nested = subMat2(&s, 2, 4, 5, 6);
+    if (nested.rows != 5 || nested.cols != 6 || nested.row_stride != stride ||
+        nested.col_stride != 1u) {
+      fprintf(stderr, "FAIL [subMat2_nested]: wrong metadata\n");
+      ++g_failures;
+    }
+    for (uint32_t i = 0; i < nested.rows; ++i) {
+      for (uint32_t j = 0; j < nested.cols; ++j) {
+        if (!float_bits_eq(get_elem(&nested, i, j),
+                           get_elem(&base, i + 5, j + 9))) {
+          check_fail("subMat2_nested", get_elem(&nested, i, j),
+                     get_elem(&base, i + 5, j + 9), i, j);
+          break;
+        }
+      }
+    }
+
+    Mat2 trans = transposeMat2(&base);
+    Mat2 ts = subMat2(&trans, 4, 2, 9, 11);
+    if (ts.rows != 9 || ts.cols != 11 || ts.row_stride != 1u ||
+        ts.col_stride != stride) {
+      fprintf(stderr, "FAIL [subMat2_trans]: wrong metadata\n");
+      ++g_failures;
+    }
+    for (uint32_t i = 0; i < ts.rows; ++i) {
+      for (uint32_t j = 0; j < ts.cols; ++j) {
+        if (!float_bits_eq(get_elem(&ts, i, j),
+                           get_elem(&trans, i + 4, j + 2))) {
+          check_fail("subMat2_trans", get_elem(&ts, i, j),
+                     get_elem(&trans, i + 4, j + 2), i, j);
+          break;
+        }
+      }
+    }
+    free(buf);
+
+    // Arbitrary double-non-1 strides.
+    const uint32_t AR = 13, AC = 17, rs = 3, cs = AR * rs + 5;
+    size_t cap = (size_t)AR * rs + (size_t)AC * cs + 8u;
+    float *abuf = (float *)calloc(cap, sizeof(float));
+    Mat2 arb = {AR, AC, rs, cs, abuf};
+    fill_rand(&arb, rng);
+    Mat2 asub = subMat2(&arb, 2, 3, 7, 9);
+    if (asub.rows != 7 || asub.cols != 9 || asub.row_stride != rs ||
+        asub.col_stride != cs) {
+      fprintf(stderr, "FAIL [subMat2_arb]: wrong metadata\n");
+      ++g_failures;
+    }
+    for (uint32_t i = 0; i < asub.rows; ++i) {
+      for (uint32_t j = 0; j < asub.cols; ++j) {
+        if (!float_bits_eq(get_elem(&asub, i, j),
+                           get_elem(&arb, i + 2, j + 3))) {
+          check_fail("subMat2_arb", get_elem(&asub, i, j),
+                     get_elem(&arb, i + 2, j + 3), i, j);
+          break;
+        }
+      }
+    }
+    free(abuf);
+  }
+
+  // 3) Disjoint copyMat2: src == dst shape AND src < dst top-left copy across
+  //    all layouts (packed, padded, col-major, transposed, degenerate 1xN/Mx1).
+  check_copy2_disjoint_case("copy2_packed_eq", 19, 29, 19, 29, 0, 0, 0, 0,
+                            rng_u(rng));
+  check_copy2_disjoint_case("copy2_padded_eq", 19, 29, 19, 29, 7, 5, 0, 0,
+                            rng_u(rng));
+  check_copy2_disjoint_case("copy2_colmajor_packed_eq", 19, 29, 19, 29, 0, 0, 1,
+                            1, rng_u(rng));
+  check_copy2_disjoint_case("copy2_colmajor_padded_eq", 19, 29, 19, 29, 7, 5, 1,
+                            1, rng_u(rng));
+  check_copy2_disjoint_case("copy2_row_from_col", 37, 43, 37, 43, 7, 5, 0, 1,
+                            rng_u(rng));
+  check_copy2_disjoint_case("copy2_col_from_row", 37, 43, 37, 43, 7, 5, 1, 0,
+                            rng_u(rng));
+  check_copy2_disjoint_case("copy2_1x1", 1, 1, 1, 1, 3, 5, 0, 0, rng_u(rng));
+  check_copy2_disjoint_case("copy2_1x37_trans", 1, 37, 1, 37, 5, 3, 0, 1,
+                            rng_u(rng));
+  check_copy2_disjoint_case("copy2_37x1_trans", 37, 1, 37, 1, 5, 3, 1, 0,
+                            rng_u(rng));
+
+  // Strictly smaller src < dst top-left copies: remaining dst + sentinels
+  // must stay bit-exact untouched.
+  check_copy2_disjoint_case("copy2_small_into_large_row", 23, 29, 13, 17, 7, 5,
+                            0, 0, rng_u(rng));
+  check_copy2_disjoint_case("copy2_small_into_large_col", 23, 29, 13, 17, 7, 5,
+                            1, 1, rng_u(rng));
+  check_copy2_disjoint_case("copy2_small_into_large_r_from_c", 23, 29, 13, 17,
+                            7, 5, 0, 1, rng_u(rng));
+  check_copy2_disjoint_case("copy2_small_into_large_c_from_r", 23, 29, 13, 17,
+                            7, 5, 1, 0, rng_u(rng));
+
+  // Arbitrary double-non-1 strides (same shape, mixed, and src < dst).
+  {
+    const uint32_t DR = 15, DC = 19, SR = 9, SC = 11;
+    const uint32_t drs = 3, dcs = DR * drs + 5;
+    const uint32_t srs = 2, scs = SR * srs + 4;
+    size_t dcap = (size_t)DR * drs + (size_t)DC * dcs + 8u;
+    size_t scap = (size_t)SR * srs + (size_t)SC * scs + 8u;
+    float *dbuf = (float *)malloc(dcap * sizeof(float));
+    float *dbak = (float *)malloc(dcap * sizeof(float));
+    float *sbuf = (float *)malloc(scap * sizeof(float));
+    unsigned char *in_d = (unsigned char *)calloc(dcap, 1);
+    for (size_t idx = 0; idx < dcap; ++idx)
+      dbuf[idx] = SENTINEL;
+    for (size_t idx = 0; idx < scap; ++idx)
+      sbuf[idx] = SENTINEL;
+    for (uint32_t i = 0; i < DR; ++i)
+      for (uint32_t j = 0; j < DC; ++j)
+        in_d[(size_t)i * drs + (size_t)j * dcs] = 1;
+
+    Mat2 D = {DR, DC, drs, dcs, dbuf};
+    Mat2 D_bak = {DR, DC, drs, dcs, dbak};
+    Mat2 S = {SR, SC, srs, scs, sbuf};
+    fill_rand(&D, rng);
+    fill_rand(&S, rng);
+    memcpy(dbak, dbuf, dcap * sizeof(float));
+
+    copyMat2(&D, &S);
+    int errs = 0;
+    for (uint32_t i = 0; i < DR && errs < 3; ++i) {
+      for (uint32_t j = 0; j < DC && errs < 3; ++j) {
+        float got = get_elem(&D, i, j);
+        float exp =
+            (i < SR && j < SC) ? get_elem(&S, i, j) : get_elem(&D_bak, i, j);
+        if (!float_bits_eq(got, exp)) {
+          check_fail("copy2_arb_small_into_large", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    for (size_t idx = 0; idx < dcap; ++idx) {
+      if (!in_d[idx] && !float_bits_eq(dbuf[idx], SENTINEL)) {
+        check_fail("copy2_arb_sentinel", dbuf[idx], SENTINEL, (uint32_t)idx, 0);
+        break;
+      }
+    }
+
+    // Also arb <- row-major and row-major <- arb.
+    float *rm_buf =
+        (float *)malloc((size_t)(SR + 1u) * (SC + 5u) * sizeof(float));
+    for (size_t idx = 0; idx < (size_t)(SR + 1u) * (SC + 5u); ++idx)
+      rm_buf[idx] = SENTINEL;
+    Mat2 RM = {SR, SC, SC + 5u, 1u, rm_buf};
+    copyMat2(&RM, &S);
+    for (uint32_t i = 0; i < SR; ++i) {
+      for (uint32_t j = 0; j < SC; ++j) {
+        if (!float_bits_eq(get_elem(&RM, i, j), get_elem(&S, i, j))) {
+          check_fail("copy2_rm_from_arb", get_elem(&RM, i, j),
+                     get_elem(&S, i, j), i, j);
+          break;
+        }
+      }
+    }
+    fill_rand(&RM, rng);
+    memcpy(dbak, dbuf, dcap * sizeof(float));
+    copyMat2(&D, &RM);
+    for (uint32_t i = 0; i < DR; ++i) {
+      for (uint32_t j = 0; j < DC; ++j) {
+        float got = get_elem(&D, i, j);
+        float exp =
+            (i < SR && j < SC) ? get_elem(&RM, i, j) : get_elem(&D_bak, i, j);
+        if (!float_bits_eq(got, exp)) {
+          check_fail("copy2_arb_from_rm", got, exp, i, j);
+          break;
+        }
+      }
+    }
+    for (size_t idx = 0; idx < dcap; ++idx) {
+      if (!in_d[idx] && !float_bits_eq(dbuf[idx], SENTINEL)) {
+        check_fail("copy2_arb_from_rm_sentinel", dbuf[idx], SENTINEL,
+                   (uint32_t)idx, 0);
+        break;
+      }
+    }
+
+    free(rm_buf);
+    free(in_d);
+    free(dbuf);
+    free(dbak);
+    free(sbuf);
+  }
+
+  // 4) Special float bit patterns (-0.0f, NAN, subnormals 1e-40f, +-inf)
+  //    across all layouts (packed, padded, col-major, transposed, arb-stride).
+  {
+    const uint32_t R = 37, C = 43;
+    const struct {
+      const char *name;
+      uint32_t d_pad, s_pad;
+      int d_tr, s_tr;
+    } cases[] = {
+        {"copy2_special_packed", 0, 0, 0, 0},
+        {"copy2_special_padded", 7, 5, 0, 0},
+        {"copy2_special_colmajor", 7, 5, 1, 1},
+        {"copy2_special_r_from_c", 7, 5, 0, 1},
+        {"copy2_special_c_from_r", 7, 5, 1, 0},
+    };
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); ++k) {
+      uint32_t s_br = cases[k].s_tr ? C : R;
+      uint32_t s_bc = cases[k].s_tr ? R : C;
+      uint32_t s_st = s_bc + cases[k].s_pad;
+      size_t s_tot = (size_t)(s_br + 1u) * s_st + 1u;
+
+      uint32_t d_br = cases[k].d_tr ? C : R;
+      uint32_t d_bc = cases[k].d_tr ? R : C;
+      uint32_t d_st = d_bc + cases[k].d_pad;
+      size_t d_tot = (size_t)(d_br + 1u) * d_st + 1u;
+
+      float *sb = (float *)malloc(s_tot * sizeof(float));
+      float *db = (float *)malloc(d_tot * sizeof(float));
+      for (size_t idx = 0; idx < s_tot; ++idx)
+        sb[idx] = SENTINEL;
+      for (size_t idx = 0; idx < d_tot; ++idx)
+        db[idx] = SENTINEL;
+
+      Mat2 s_base = {s_br, s_bc, s_st, 1u, sb};
+      Mat2 d_base = {d_br, d_bc, d_st, 1u, db};
+      Mat2 S = cases[k].s_tr ? transposeMat2(&s_base) : s_base;
+      Mat2 D = cases[k].d_tr ? transposeMat2(&d_base) : d_base;
+      for (uint32_t i = 0; i < R; ++i)
+        for (uint32_t j = 0; j < C; ++j)
+          S.data[(size_t)i * S.row_stride + (size_t)j * S.col_stride] =
+              special_float_pattern(i, j);
+
+      copyMat2(&D, &S);
+      int errs = 0;
+      for (uint32_t i = 0; i < R && errs < 3; ++i)
+        for (uint32_t j = 0; j < C && errs < 3; ++j)
+          verify_special_copy2_elem(cases[k].name, get_elem(&D, i, j),
+                                    special_float_pattern(i, j), i, j, &errs);
+      check_padded_sentinels(cases[k].name, db, d_br, d_bc, d_st, d_tot,
+                             SENTINEL);
+      free(sb);
+      free(db);
+    }
+
+    // Special float bit patterns on arbitrary double-non-1 stride.
+    const uint32_t rs = 3, cs = R * rs + 5;
+    size_t cap = (size_t)R * rs + (size_t)C * cs + 8u;
+    float *sb = (float *)malloc(cap * sizeof(float));
+    float *db = (float *)malloc(cap * sizeof(float));
+    for (size_t idx = 0; idx < cap; ++idx) {
+      sb[idx] = SENTINEL;
+      db[idx] = SENTINEL;
+    }
+    Mat2 S = {R, C, rs, cs, sb};
+    Mat2 D = {R, C, rs, cs, db};
+    for (uint32_t i = 0; i < R; ++i)
+      for (uint32_t j = 0; j < C; ++j)
+        sb[(size_t)i * rs + (size_t)j * cs] = special_float_pattern(i, j);
+    copyMat2(&D, &S);
+    int errs = 0;
+    for (uint32_t i = 0; i < R && errs < 3; ++i)
+      for (uint32_t j = 0; j < C && errs < 3; ++j)
+        verify_special_copy2_elem("copy2_special_arb", get_elem(&D, i, j),
+                                  special_float_pattern(i, j), i, j, &errs);
+    free(sb);
+    free(db);
+  }
+
+  // 5) Large multi-threaded disjoint copies (> 512K elements).
+  check_copy2_disjoint_case("copy2_mt_packed_1024x600", 1024, 600, 1024, 600, 0,
+                            0, 0, 0, rng_u(rng));
+  check_copy2_disjoint_case("copy2_mt_padded_1024x600", 1024, 600, 1024, 600, 7,
+                            5, 0, 0, rng_u(rng));
+  check_copy2_disjoint_case("copy2_mt_wide_8x80000", 8, 80000, 8, 80000, 7, 5,
+                            0, 0, rng_u(rng));
+  check_copy2_disjoint_case("copy2_mt_colmajor_packed_600x1024", 600, 1024, 600,
+                            1024, 0, 0, 1, 1, rng_u(rng));
+  check_copy2_disjoint_case("copy2_mt_colmajor_padded_600x1024", 600, 1024, 600,
+                            1024, 7, 5, 1, 1, rng_u(rng));
+  check_copy2_disjoint_case("copy2_trans_r_from_c_520x600", 520, 600, 520, 600,
+                            7, 5, 0, 1, rng_u(rng));
+  check_copy2_disjoint_case("copy2_trans_c_from_r_520x600", 520, 600, 520, 600,
+                            7, 5, 1, 0, rng_u(rng));
+  check_copy2_disjoint_case("copy2_mt_trans_r_from_c_768x720", 768, 720, 768,
+                            720, 7, 5, 0, 1, rng_u(rng));
+  check_copy2_disjoint_case("copy2_mt_trans_c_from_r_768x720", 768, 720, 768,
+                            720, 7, 5, 1, 0, rng_u(rng));
+
+  // Large multi-threaded arbitrary double-non-1 stride (768 x 768 > 512K).
+  {
+    const uint32_t R = 768, C = 768;
+    const uint32_t rs = 2, cs = R * rs + 3;
+    size_t cap = (size_t)R * rs + (size_t)C * cs + 8u;
+    float *sb = (float *)calloc(cap, sizeof(float));
+    float *db = (float *)malloc(cap * sizeof(float));
+    unsigned char *in_view = (unsigned char *)calloc(cap, 1);
+    for (size_t idx = 0; idx < cap; ++idx)
+      db[idx] = SENTINEL;
+    for (uint32_t i = 0; i < R; ++i)
+      for (uint32_t j = 0; j < C; ++j)
+        in_view[(size_t)i * rs + (size_t)j * cs] = 1;
+
+    Mat2 S = {R, C, rs, cs, sb};
+    Mat2 D = {R, C, rs, cs, db};
+    HashInitCtx hc = {rng_u(rng), -10.0f, 10.0f};
+    initMat2Parallel(&S, hash_coord_init, &hc);
+    copyMat2(&D, &S);
+
+    int errs = 0;
+    for (uint32_t i = 0; i < R && errs < 3; ++i) {
+      for (uint32_t j = 0; j < C && errs < 3; ++j) {
+        float got = get_elem(&D, i, j);
+        float exp = get_elem(&S, i, j);
+        if (!float_bits_eq(got, exp)) {
+          check_fail("copy2_mt_arb_768x768", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    for (size_t idx = 0; idx < cap; ++idx) {
+      if (!in_view[idx] && !float_bits_eq(db[idx], SENTINEL)) {
+        check_fail("copy2_mt_arb_768x768_sentinel", db[idx], SENTINEL,
+                   (uint32_t)idx, 0);
+        break;
+      }
+    }
+    free(in_view);
+    free(sb);
+    free(db);
+  }
+
+  // 6) Disjoint copySubMat2 across all 4 transpose combinations.
+  {
+    const uint32_t SR = 29, SC = 35, DR = 37, DC = 43;
+    const uint32_t sr = 5, sc = 7, dr = 9, dc = 11, h = 17, w = 21;
+    for (int d_tr = 0; d_tr <= 1; ++d_tr) {
+      for (int s_tr = 0; s_tr <= 1; ++s_tr) {
+        uint32_t s_br = s_tr ? SC : SR, s_bc = s_tr ? SR : SC;
+        uint32_t d_br = d_tr ? DC : DR, d_bc = d_tr ? DR : DC;
+        uint32_t s_st = s_bc + 5u, d_st = d_bc + 7u;
+        size_t s_tot = (size_t)(s_br + 1u) * s_st + 1u;
+        size_t d_tot = (size_t)(d_br + 1u) * d_st + 1u;
+
+        float *sb = (float *)malloc(s_tot * sizeof(float));
+        float *sbak = (float *)malloc(s_tot * sizeof(float));
+        float *db = (float *)malloc(d_tot * sizeof(float));
+        float *dbak = (float *)malloc(d_tot * sizeof(float));
+        for (size_t idx = 0; idx < s_tot; ++idx)
+          sb[idx] = SENTINEL;
+        for (size_t idx = 0; idx < d_tot; ++idx)
+          db[idx] = SENTINEL;
+
+        Mat2 s_base = {s_br, s_bc, s_st, 1u, sb};
+        Mat2 d_base = {d_br, d_bc, d_st, 1u, db};
+        Mat2 db_base = {d_br, d_bc, d_st, 1u, dbak};
+        Mat2 S = s_tr ? transposeMat2(&s_base) : s_base;
+        Mat2 D = d_tr ? transposeMat2(&d_base) : d_base;
+        Mat2 D_bak = d_tr ? transposeMat2(&db_base) : db_base;
+
+        fill_rand(&S, rng);
+        fill_rand(&D, rng);
+        memcpy(sbak, sb, s_tot * sizeof(float));
+        memcpy(dbak, db, d_tot * sizeof(float));
+
+        copySubMat2(&D, dr, dc, &S, sr, sc, h, w);
+
+        if (memcmp(sb, sbak, s_tot * sizeof(float)) != 0) {
+          fprintf(stderr, "FAIL [copySubMat2 d=%d s=%d]: src modified\n", d_tr,
+                  s_tr);
+          ++g_failures;
+        }
+        int errs = 0;
+        for (uint32_t i = 0; i < DR && errs < 3; ++i) {
+          for (uint32_t j = 0; j < DC && errs < 3; ++j) {
+            float got = get_elem(&D, i, j);
+            float exp = (i >= dr && i < dr + h && j >= dc && j < dc + w)
+                            ? get_elem(&S, sr + (i - dr), sc + (j - dc))
+                            : get_elem(&D_bak, i, j);
+            if (!float_bits_eq(got, exp)) {
+              check_fail("copySubMat2_disjoint", got, exp, i, j);
+              ++errs;
+            }
+          }
+        }
+        check_padded_sentinels("copySubMat2_disjoint_sent", db, d_br, d_bc,
+                               d_st, d_tot, SENTINEL);
+
+        free(sb);
+        free(sbak);
+        free(db);
+        free(dbak);
+      }
+    }
+  }
+
+  // 7) Overlapping copies:
+  // 7a) Exact self-copy (copyMat2(&A, &A) and copySubMat2(&A, r, c, &A, r, c)).
+  {
+    const uint32_t R = 23, C = 29, pad = 7, stride = C + pad;
+    size_t tot = (size_t)(R + 1u) * stride + 1u;
+    float *buf = (float *)malloc(tot * sizeof(float));
+    float *bak = (float *)malloc(tot * sizeof(float));
+    for (size_t idx = 0; idx < tot; ++idx)
+      buf[idx] = SENTINEL;
+    Mat2 A = {R, C, stride, 1u, buf};
+    fill_rand(&A, rng);
+    memcpy(bak, buf, tot * sizeof(float));
+
+    copyMat2(&A, &A);
+    if (memcmp(buf, bak, tot * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [copy2_self_row]: modified\n");
+      ++g_failures;
+    }
+    copySubMat2(&A, 5, 7, &A, 5, 7, 13, 17);
+    if (memcmp(buf, bak, tot * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [copySub2_self_row]: modified\n");
+      ++g_failures;
+    }
+    Mat2 AT = transposeMat2(&A);
+    copyMat2(&AT, &AT);
+    copySubMat2(&AT, 4, 3, &AT, 4, 3, 15, 11);
+    if (memcmp(buf, bak, tot * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [copy2_self_trans]: modified\n");
+      ++g_failures;
+    }
+    Mat2 row1 = subMat2(&A, 3, 0, 1, C);
+    Mat2 col1 = subMat2(&A, 0, 4, R, 1);
+    copyMat2(&row1, &row1);
+    copyMat2(&col1, &col1);
+    if (memcmp(buf, bak, tot * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [copy2_self_1d]: modified\n");
+      ++g_failures;
+    }
+    free(buf);
+    free(bak);
+  }
+
+  // 7b) Same-matrix overlapping copySubMat2 in ALL 8 directions (+ tight
+  //     1-step shifts) on padded 37 x 43 row-major AND transposed (col-major).
+  {
+    const uint32_t R = 37, C = 43;
+    const uint32_t sr = 7, sc = 9, h = 21, w = 25;
+    const int dirs[][2] = {
+        {-5, 0}, {5, 0}, {0, -7}, {0, 7}, {-5, -7}, {-5, 7},
+        {5, -7}, {5, 7}, {-1, 0}, {1, 0}, {0, -1},  {0, 1},
+    };
+    for (int trans = 0; trans <= 1; ++trans) {
+      uint32_t br = trans ? C : R;
+      uint32_t bc = trans ? R : C;
+      uint32_t pad = trans ? 5u : 7u;
+      uint32_t stride = bc + pad;
+      size_t tot = (size_t)(br + 1u) * stride + 1u;
+
+      float *init_buf = (float *)malloc(tot * sizeof(float));
+      float *work_buf = (float *)malloc(tot * sizeof(float));
+      float *ref = (float *)malloc((size_t)R * C * sizeof(float));
+      for (size_t idx = 0; idx < tot; ++idx)
+        init_buf[idx] = SENTINEL;
+
+      Mat2 init_base = {br, bc, stride, 1u, init_buf};
+      Mat2 init_view = trans ? transposeMat2(&init_base) : init_base;
+      fill_rand(&init_view, rng);
+
+      Mat2 work_base = {br, bc, stride, 1u, work_buf};
+      Mat2 work_view = trans ? transposeMat2(&work_base) : work_base;
+
+      for (size_t d = 0; d < sizeof(dirs) / sizeof(dirs[0]); ++d) {
+        uint32_t dr = (uint32_t)((int32_t)sr + dirs[d][0]);
+        uint32_t dc = (uint32_t)((int32_t)sc + dirs[d][1]);
+        memcpy(work_buf, init_buf, tot * sizeof(float));
+
+        for (uint32_t i = 0; i < R; ++i)
+          for (uint32_t j = 0; j < C; ++j)
+            ref[(size_t)i * C + j] = get_elem(&init_view, i, j);
+        for (uint32_t i = 0; i < h; ++i)
+          for (uint32_t j = 0; j < w; ++j)
+            ref[(size_t)(dr + i) * C + (dc + j)] =
+                get_elem(&init_view, sr + i, sc + j);
+
+        copySubMat2(&work_view, dr, dc, &work_view, sr, sc, h, w);
+
+        int errs = 0;
+        for (uint32_t i = 0; i < R && errs < 3; ++i) {
+          for (uint32_t j = 0; j < C && errs < 3; ++j) {
+            float got = get_elem(&work_view, i, j);
+            float exp = ref[(size_t)i * C + j];
+            if (!float_bits_eq(got, exp)) {
+              check_fail(trans ? "copySub2_overlap8_col"
+                               : "copySub2_overlap8_row",
+                         got, exp, i, j);
+              ++errs;
+            }
+          }
+        }
+        check_padded_sentinels(trans ? "copySub2_overlap8_col_sent"
+                                     : "copySub2_overlap8_row_sent",
+                               work_buf, br, bc, stride, tot, SENTINEL);
+      }
+
+      free(init_buf);
+      free(work_buf);
+      free(ref);
+    }
+
+    // Packed contiguous single-memmove shifts (both row-major and col-major,
+    // multi-row/col and 1D row/col).
+    const uint32_t PR = 24, PC = 19;
+    size_t ptot = (size_t)PR * PC + 16u;
+    float *pinit = (float *)malloc(ptot * sizeof(float));
+    float *pwork = (float *)malloc(ptot * sizeof(float));
+    for (size_t idx = 0; idx < ptot; ++idx)
+      pinit[idx] = SENTINEL;
+    Mat2 pm_init = {PR, PC, PC, 1u, pinit};
+    fill_rand(&pm_init, rng);
+    Mat2 pm_work = {PR, PC, PC, 1u, pwork};
+
+    // Row-major packed shift up (-3) and down (+3).
+    const int rshifts[2] = {-3, 3};
+    for (int s = 0; s < 2; ++s) {
+      uint32_t s0 = 5, d0 = (uint32_t)((int32_t)s0 + rshifts[s]), hh = 14;
+      memcpy(pwork, pinit, ptot * sizeof(float));
+      copySubMat2(&pm_work, d0, 0, &pm_work, s0, 0, hh, PC);
+      for (uint32_t i = 0; i < PR; ++i) {
+        for (uint32_t j = 0; j < PC; ++j) {
+          float exp = (i >= d0 && i < d0 + hh)
+                          ? get_elem(&pm_init, s0 + (i - d0), j)
+                          : get_elem(&pm_init, i, j);
+          if (!float_bits_eq(get_elem(&pm_work, i, j), exp)) {
+            check_fail("copy2_packed_row_shift", get_elem(&pm_work, i, j), exp,
+                       i, j);
+            break;
+          }
+        }
+      }
+      for (size_t idx = (size_t)PR * PC; idx < ptot; ++idx)
+        if (!float_bits_eq(pwork[idx], SENTINEL)) {
+          check_fail("copy2_packed_row_shift_sent", pwork[idx], SENTINEL,
+                     (uint32_t)idx, 0);
+          break;
+        }
+    }
+
+    // Col-major packed shift left (-3) and right (+3).
+    Mat2 pcm_init = transposeMat2(&pm_init);
+    Mat2 pcm_work = transposeMat2(&pm_work);
+    for (int s = 0; s < 2; ++s) {
+      uint32_t s0 = 5, d0 = (uint32_t)((int32_t)s0 + rshifts[s]), ww = 14;
+      memcpy(pwork, pinit, ptot * sizeof(float));
+      copySubMat2(&pcm_work, 0, d0, &pcm_work, 0, s0, PC, ww);
+      for (uint32_t i = 0; i < PC; ++i) {
+        for (uint32_t j = 0; j < PR; ++j) {
+          float exp = (j >= d0 && j < d0 + ww)
+                          ? get_elem(&pcm_init, i, s0 + (j - d0))
+                          : get_elem(&pcm_init, i, j);
+          if (!float_bits_eq(get_elem(&pcm_work, i, j), exp)) {
+            check_fail("copy2_packed_col_shift", get_elem(&pcm_work, i, j), exp,
+                       i, j);
+            break;
+          }
+        }
+      }
+      for (size_t idx = (size_t)PR * PC; idx < ptot; ++idx)
+        if (!float_bits_eq(pwork[idx], SENTINEL)) {
+          check_fail("copy2_packed_col_shift_sent", pwork[idx], SENTINEL,
+                     (uint32_t)idx, 0);
+          break;
+        }
+    }
+    free(pinit);
+    free(pwork);
+  }
+
+  // 7c) Larger dst whose unused tail overlaps src, while accessed M x N region
+  //     is disjoint (row-major, col-major, and large >512K MT).
+  {
+    for (int trans = 0; trans <= 1; ++trans) {
+      const uint32_t R = 24, C = 28;
+      uint32_t br = trans ? C : R, bc = trans ? R : C;
+      uint32_t stride = bc + 5u;
+      size_t tot = (size_t)(br + 1u) * stride + 1u;
+      float *buf = (float *)malloc(tot * sizeof(float));
+      float *bak = (float *)malloc(tot * sizeof(float));
+      for (size_t idx = 0; idx < tot; ++idx)
+        buf[idx] = SENTINEL;
+
+      Mat2 base = {br, bc, stride, 1u, buf};
+      Mat2 b_bak = {br, bc, stride, 1u, bak};
+      Mat2 D = trans ? transposeMat2(&base) : base;
+      Mat2 D_bak = trans ? transposeMat2(&b_bak) : b_bak;
+      fill_rand(&D, rng);
+      memcpy(bak, buf, tot * sizeof(float));
+
+      uint32_t sr = trans ? 4u : 12u;
+      uint32_t sc = trans ? 14u : 5u;
+      uint32_t sh = 10u, sw = 12u;
+      Mat2 S = subMat2(&D, sr, sc, sh, sw);
+
+      copyMat2(&D, &S);
+
+      int errs = 0;
+      for (uint32_t i = 0; i < R && errs < 3; ++i) {
+        for (uint32_t j = 0; j < C && errs < 3; ++j) {
+          float got = get_elem(&D, i, j);
+          float exp = (i < sh && j < sw) ? get_elem(&D_bak, sr + i, sc + j)
+                                         : get_elem(&D_bak, i, j);
+          if (!float_bits_eq(got, exp)) {
+            check_fail(trans ? "copy2_tail_overlap_col"
+                             : "copy2_tail_overlap_row",
+                       got, exp, i, j);
+            ++errs;
+          }
+        }
+      }
+      check_padded_sentinels(trans ? "copy2_tail_overlap_col_sent"
+                                   : "copy2_tail_overlap_row_sent",
+                             buf, br, bc, stride, tot, SENTINEL);
+      free(buf);
+      free(bak);
+    }
+
+    // Large > 512K elements tail-overlap disjoint case.
+    const uint32_t LR = 1200, LC = 1024, SH = 520;
+    size_t ltot = (size_t)LR * LC;
+    float *lbuf = (float *)malloc(ltot * sizeof(float));
+    float *lbak = (float *)malloc(ltot * sizeof(float));
+    Mat2 LD = {LR, LC, LC, 1u, lbuf};
+    Mat2 LD_bak = {LR, LC, LC, 1u, lbak};
+    HashInitCtx hc = {rng_u(rng), -5.0f, 5.0f};
+    initMat2Parallel(&LD, hash_coord_init, &hc);
+    memcpy(lbak, lbuf, ltot * sizeof(float));
+
+    Mat2 LS = subMat2(&LD, 600, 0, SH, LC);
+    copyMat2(&LD, &LS);
+
+    int errs = 0;
+    for (uint32_t i = 0; i < LR && errs < 3; ++i) {
+      for (uint32_t j = 0; j < LC && errs < 3; ++j) {
+        float got = get_elem(&LD, i, j);
+        float exp =
+            (i < SH) ? get_elem(&LD_bak, 600u + i, j) : get_elem(&LD_bak, i, j);
+        if (!float_bits_eq(got, exp)) {
+          check_fail("copy2_tail_overlap_mt", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    free(lbuf);
+    free(lbak);
+  }
+
+  // 7d) Square in-place transpose: small (17x17 padded), large (129x129 padded
+  //     > 32x32 tile), and arbitrary double-non-1 stride (19x19 and 35x35).
+  check_square_inplace_transpose_padded("copy2_sq_tr_17_AT_A", 17, 5, 1,
+                                        rng_u(rng));
+  check_square_inplace_transpose_padded("copy2_sq_tr_17_A_AT", 17, 5, 0,
+                                        rng_u(rng));
+  check_square_inplace_transpose_padded("copy2_sq_tr_129_AT_A", 129, 7, 1,
+                                        rng_u(rng));
+  check_square_inplace_transpose_padded("copy2_sq_tr_129_A_AT", 129, 7, 0,
+                                        rng_u(rng));
+  check_square_inplace_transpose_arb("copy2_sq_tr_arb19_AT_A", 19, 3,
+                                     19 * 3 + 5, 1, rng_u(rng));
+  check_square_inplace_transpose_arb("copy2_sq_tr_arb19_A_AT", 19, 3,
+                                     19 * 3 + 5, 0, rng_u(rng));
+  check_square_inplace_transpose_arb("copy2_sq_tr_arb35_AT_A", 35, 2,
+                                     35 * 2 + 3, 1, rng_u(rng));
+
+  // 7e) Complex overlap (temp snapshot path): rectangular in-place transpose
+  //     (<= 1024 stack_tmp AND > 1024 malloc) + mismatched-stride overlaps.
+  check_rect_inplace_transpose("copy2_rect_tr_19x37_stack", 19, 37, 5, 3, 0,
+                               rng_u(rng));
+  check_rect_inplace_transpose("copy2_rect_tr_37x19_stack", 37, 19, 4, 4, 0,
+                               rng_u(rng));
+  check_rect_inplace_transpose("copy2_rect_tr_45x60_heap", 45, 60, 5, 7, 0,
+                               rng_u(rng));
+  check_rect_inplace_transpose("copy2_rect_tr_60x45_heap_off", 60, 45, 5, 3, 3,
+                               rng_u(rng));
+
+  // Overlapping mismatched-stride views inside the same buffer (stack & heap).
+  {
+    const struct {
+      const char *name;
+      uint32_t R, C, s_rs, d_rs, s_off, d_off;
+    } mcases[] = {
+        {"copy2_mismatch_stride_stack", 17, 23, 23, 29, 0, 5},
+        {"copy2_mismatch_stride_heap", 41, 37, 43, 39, 7, 0},
+    };
+    for (size_t k = 0; k < sizeof(mcases) / sizeof(mcases[0]); ++k) {
+      uint32_t R = mcases[k].R, C = mcases[k].C;
+      size_t s_need = (size_t)mcases[k].s_off + (size_t)R * mcases[k].s_rs;
+      size_t d_need = (size_t)mcases[k].d_off + (size_t)R * mcases[k].d_rs;
+      size_t used = s_need > d_need ? s_need : d_need;
+      size_t cap = used + 16u;
+
+      float *buf = (float *)malloc(cap * sizeof(float));
+      float *orig = (float *)malloc((size_t)R * C * sizeof(float));
+      for (size_t idx = 0; idx < cap; ++idx)
+        buf[idx] = SENTINEL;
+
+      Mat2 S = {R, C, mcases[k].s_rs, 1u, buf + mcases[k].s_off};
+      Mat2 D = {R, C, mcases[k].d_rs, 1u, buf + mcases[k].d_off};
+      fill_rand(&S, rng);
+      for (uint32_t i = 0; i < R; ++i)
+        for (uint32_t j = 0; j < C; ++j)
+          orig[(size_t)i * C + j] = get_elem(&S, i, j);
+
+      copyMat2(&D, &S);
+
+      int errs = 0;
+      for (uint32_t i = 0; i < R && errs < 3; ++i) {
+        for (uint32_t j = 0; j < C && errs < 3; ++j) {
+          float got = get_elem(&D, i, j);
+          float exp = orig[(size_t)i * C + j];
+          if (!float_bits_eq(got, exp)) {
+            check_fail(mcases[k].name, got, exp, i, j);
+            ++errs;
+          }
+        }
+      }
+      for (size_t idx = used; idx < cap; ++idx) {
+        if (!float_bits_eq(buf[idx], SENTINEL)) {
+          check_fail(mcases[k].name, buf[idx], SENTINEL, (uint32_t)idx, 0);
+          break;
+        }
+      }
+      free(buf);
+      free(orig);
+    }
+
+    // Overlapping arbitrary double-non-1 stride shift (hits temp snapshot).
+    const uint32_t R = 13, C = 17, rs = 2, cs = R * rs + 3;
+    size_t used = (size_t)R * rs + (size_t)C * cs + 2u;
+    size_t cap = used + 16u;
+    float *buf = (float *)malloc(cap * sizeof(float));
+    float *orig = (float *)malloc((size_t)R * C * sizeof(float));
+    for (size_t idx = 0; idx < cap; ++idx)
+      buf[idx] = SENTINEL;
+    Mat2 S = {R, C, rs, cs, buf};
+    Mat2 D = {R, C, rs, cs, buf + 1};
+    fill_rand(&S, rng);
+    for (uint32_t i = 0; i < R; ++i)
+      for (uint32_t j = 0; j < C; ++j)
+        orig[(size_t)i * C + j] = get_elem(&S, i, j);
+    copyMat2(&D, &S);
+    int errs = 0;
+    for (uint32_t i = 0; i < R && errs < 3; ++i) {
+      for (uint32_t j = 0; j < C && errs < 3; ++j) {
+        float got = get_elem(&D, i, j);
+        float exp = orig[(size_t)i * C + j];
+        if (!float_bits_eq(got, exp)) {
+          check_fail("copy2_overlap_arb_shift", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    for (size_t idx = used; idx < cap; ++idx) {
+      if (!float_bits_eq(buf[idx], SENTINEL)) {
+        check_fail("copy2_overlap_arb_shift_sent", buf[idx], SENTINEL,
+                   (uint32_t)idx, 0);
+        break;
+      }
+    }
+    free(buf);
+    free(orig);
+  }
+}
+
+static float map_count_calls(float x, void *ctx) {
+  uint32_t *cnt = (uint32_t *)ctx;
+  ++(*cnt);
+  return x + 1.0f;
+}
+
+static float map_sigmoid(float x, void *ctx) {
+  (void)ctx;
+  return 1.0f / (1.0f + expf(-x));
+}
+
+typedef struct {
+  float alpha;
+} LeakyReluCtx;
+
+static float map_leaky_relu(float x, void *ctx) {
+  float alpha = ctx ? ((const LeakyReluCtx *)ctx)->alpha : 0.01f;
+  return x >= 0.0f ? x : alpha * x;
+}
+
+typedef struct {
+  float lo;
+  float hi;
+} ClampCtx;
+
+static float map_clamp(float x, void *ctx) {
+  float lo = ctx ? ((const ClampCtx *)ctx)->lo : -1.0f;
+  float hi = ctx ? ((const ClampCtx *)ctx)->hi : 1.0f;
+  if (x < lo)
+    return lo;
+  if (x > hi)
+    return hi;
+  return x;
+}
+
+typedef struct {
+  const float *expected_seq;
+  uint32_t count;
+  uint32_t total;
+  double sum;
+  int order_errors;
+} MapOrderCtx;
+
+static float map_seq_order(float x, void *ctx) {
+  MapOrderCtx *mc = (MapOrderCtx *)ctx;
+  if (mc->count >= mc->total || !float_bits_eq(x, mc->expected_seq[mc->count]))
+    ++mc->order_errors;
+  mc->sum += (double)x;
+  uint32_t idx = mc->count;
+  ++mc->count;
+  return x + (float)idx * 0.125f;
+}
+
+static void check_map2_case(const char *name, uint32_t rows, uint32_t cols,
+                            uint32_t dst_pad, uint32_t src_pad, int dst_trans,
+                            int src_trans, MatMapFn fn, void *ctx,
+                            uint64_t seed) {
+  const float SENTINEL = 12345.625f;
+  uint32_t s_br = src_trans ? cols : rows;
+  uint32_t s_bc = src_trans ? rows : cols;
+  uint32_t s_st = s_bc + src_pad;
+  size_t s_tot = (size_t)(s_br + 1u) * s_st + 1u;
+
+  uint32_t d_br = dst_trans ? cols : rows;
+  uint32_t d_bc = dst_trans ? rows : cols;
+  uint32_t d_st = d_bc + dst_pad;
+  size_t d_tot = (size_t)(d_br + 1u) * d_st + 1u;
+
+  float *s_buf = (float *)malloc(s_tot * sizeof(float));
+  float *s_bak = (float *)malloc(s_tot * sizeof(float));
+  float *seq_buf = (float *)malloc(d_tot * sizeof(float));
+  float *par_buf = (float *)malloc(d_tot * sizeof(float));
+  for (size_t idx = 0; idx < s_tot; ++idx)
+    s_buf[idx] = SENTINEL;
+  for (size_t idx = 0; idx < d_tot; ++idx) {
+    seq_buf[idx] = SENTINEL;
+    par_buf[idx] = SENTINEL;
+  }
+
+  Mat2 s_base = {s_br, s_bc, s_st, 1u, s_buf};
+  Mat2 seq_base = {d_br, d_bc, d_st, 1u, seq_buf};
+  Mat2 par_base = {d_br, d_bc, d_st, 1u, par_buf};
+  Mat2 S = src_trans ? transposeMat2(&s_base) : s_base;
+  Mat2 Z_seq = dst_trans ? transposeMat2(&seq_base) : seq_base;
+  Mat2 Z_par = dst_trans ? transposeMat2(&par_base) : par_base;
+
+  HashInitCtx hc = {seed, -6.0f, 6.0f};
+  initMat2Parallel(&S, hash_coord_init, &hc);
+  memcpy(s_bak, s_buf, s_tot * sizeof(float));
+
+  mapMat2(&Z_seq, &S, fn, ctx);
+  if (memcmp(s_buf, s_bak, s_tot * sizeof(float)) != 0) {
+    fprintf(stderr, "FAIL [%s]: src modified by mapMat2\n", name);
+    ++g_failures;
+  }
+
+  mapMat2Parallel(&Z_par, &S, fn, ctx);
+  if (memcmp(s_buf, s_bak, s_tot * sizeof(float)) != 0) {
+    fprintf(stderr, "FAIL [%s]: src modified by mapMat2Parallel\n", name);
+    ++g_failures;
+  }
+
+  int errs = 0;
+  for (uint32_t i = 0; i < rows && errs < 3; ++i) {
+    for (uint32_t j = 0; j < cols && errs < 3; ++j) {
+      float exp = fn(get_elem(&S, i, j), ctx);
+      float g_seq = get_elem(&Z_seq, i, j);
+      float g_par = get_elem(&Z_par, i, j);
+      if (!float_bits_eq(g_seq, exp)) {
+        check_fail(name, g_seq, exp, i, j);
+        ++errs;
+      } else if (!float_bits_eq(g_par, g_seq)) {
+        check_fail(name, g_par, g_seq, i, j);
+        ++errs;
+      }
+    }
+  }
+
+  check_padded_sentinels(name, seq_buf, d_br, d_bc, d_st, d_tot, SENTINEL);
+  check_padded_sentinels(name, par_buf, d_br, d_bc, d_st, d_tot, SENTINEL);
+
+  free(s_buf);
+  free(s_bak);
+  free(seq_buf);
+  free(par_buf);
+}
+
+static void check_map2_inplace_case(const char *name, uint32_t rows,
+                                    uint32_t cols, uint32_t pad, int trans,
+                                    int parallel, uint64_t seed) {
+  const float SENTINEL = 12345.625f;
+  uint32_t br = trans ? cols : rows;
+  uint32_t bc = trans ? rows : cols;
+  uint32_t st = bc + pad;
+  size_t tot = (size_t)(br + 1u) * st + 1u;
+
+  float *buf = (float *)malloc(tot * sizeof(float));
+  float *bak = (float *)malloc(tot * sizeof(float));
+  for (size_t idx = 0; idx < tot; ++idx)
+    buf[idx] = SENTINEL;
+
+  Mat2 base = {br, bc, st, 1u, buf};
+  Mat2 bak_base = {br, bc, st, 1u, bak};
+  Mat2 A = trans ? transposeMat2(&base) : base;
+  Mat2 A_bak = trans ? transposeMat2(&bak_base) : bak_base;
+
+  HashInitCtx hc = {seed, -6.0f, 6.0f};
+  initMat2Parallel(&A, hash_coord_init, &hc);
+  memcpy(bak, buf, tot * sizeof(float));
+
+  if (parallel)
+    mapMat2Parallel(&A, &A, map_sigmoid, NULL);
+  else
+    mapMat2(&A, &A, map_sigmoid, NULL);
+
+  int errs = 0;
+  for (uint32_t i = 0; i < rows && errs < 3; ++i) {
+    for (uint32_t j = 0; j < cols && errs < 3; ++j) {
+      float got = get_elem(&A, i, j);
+      float exp = map_sigmoid(get_elem(&A_bak, i, j), NULL);
+      if (!float_bits_eq(got, exp)) {
+        check_fail(name, got, exp, i, j);
+        ++errs;
+      }
+    }
+  }
+  check_padded_sentinels(name, buf, br, bc, st, tot, SENTINEL);
+
+  free(buf);
+  free(bak);
+}
+
+static void test_map2(Rng *rng) {
+  const float SENTINEL = 12345.625f;
+
+  // 1) Zero dimensions & NULL data: callback invoked 0 times, guard untouched.
+  {
+    uint32_t zdims[][2] = {{0, 0}, {0, 5}, {5, 0}};
+    float guard[8];
+    for (size_t i = 0; i < 8; ++i)
+      guard[i] = SENTINEL;
+    for (size_t t = 0; t < sizeof(zdims) / sizeof(zdims[0]); ++t) {
+      uint32_t r = zdims[t][0], c = zdims[t][1];
+      Mat2 z = {r, c, c + 3u, 1u, guard};
+      Mat2 z_null = {r, c, 1u, 1u, NULL};
+      uint32_t calls = 0;
+
+      mapMat2(&z, &z, map_count_calls, &calls);
+      mapMat2Parallel(&z, &z, map_count_calls, &calls);
+      mapMat2(&z_null, &z_null, map_count_calls, &calls);
+      mapMat2Parallel(&z_null, &z_null, map_count_calls, &calls);
+      mapMat2(&z, &z_null, map_count_calls, &calls);
+      mapMat2Parallel(&z_null, &z, map_count_calls, &calls);
+
+      if (calls != 0u) {
+        fprintf(stderr, "FAIL [map2_zero_calls (%u,%u)]: got=%u exp=0\n", r, c,
+                calls);
+        ++g_failures;
+      }
+      for (size_t i = 0; i < 8; ++i) {
+        if (!float_bits_eq(guard[i], SENTINEL)) {
+          check_fail("map2_zero_guard", guard[i], SENTINEL, (uint32_t)i, 0);
+          break;
+        }
+      }
+    }
+  }
+
+  // 2) Core use case z0 = sigmoid(a0) + parameterized callbacks (ctx != NULL
+  //    and ctx == NULL) + layout & multi-threaded coverage (mapMat2 vs
+  //    mapMat2Parallel bit-exact equality, src bit-for-bit unchanged via
+  //    memcmp).
+  LeakyReluCtx lrelu = {0.2f};
+  ClampCtx clamp_ctx = {-1.5f, 2.25f};
+
+  check_map2_case("map2_sigmoid_small_padded", 13, 17, 7, 5, 0, 0, map_sigmoid,
+                  NULL, rng_u(rng));
+  check_map2_case("map2_sigmoid_small_trans", 13, 17, 5, 7, 1, 1, map_sigmoid,
+                  NULL, rng_u(rng));
+  check_map2_case("map2_sigmoid_small_mixed_rc", 13, 17, 7, 5, 0, 1,
+                  map_sigmoid, NULL, rng_u(rng));
+  check_map2_case("map2_sigmoid_small_mixed_cr", 13, 17, 5, 7, 1, 0,
+                  map_sigmoid, NULL, rng_u(rng));
+
+  check_map2_case("map2_lrelu_ctx_small", 19, 23, 7, 5, 0, 0, map_leaky_relu,
+                  &lrelu, rng_u(rng));
+  check_map2_case("map2_lrelu_null_ctx", 19, 23, 5, 7, 1, 1, map_leaky_relu,
+                  NULL, rng_u(rng));
+  check_map2_case("map2_clamp_ctx_small", 19, 23, 7, 5, 0, 1, map_clamp,
+                  &clamp_ctx, rng_u(rng));
+  check_map2_case("map2_clamp_null_ctx", 19, 23, 5, 7, 1, 0, map_clamp, NULL,
+                  rng_u(rng));
+
+  // Large MT coverage (> 64K and > 512K elements).
+  check_map2_case("map2_sigmoid_mt_512x512", 512, 512, 7, 5, 0, 0, map_sigmoid,
+                  NULL, rng_u(rng));
+  check_map2_case("map2_lrelu_mt_512x512", 512, 512, 7, 5, 0, 0, map_leaky_relu,
+                  &lrelu, rng_u(rng));
+  check_map2_case("map2_clamp_mt_512x512", 512, 512, 5, 7, 0, 0, map_clamp,
+                  &clamp_ctx, rng_u(rng));
+  check_map2_case("map2_sigmoid_mt_1024x600", 1024, 600, 7, 5, 0, 0,
+                  map_sigmoid, NULL, rng_u(rng));
+  check_map2_case("map2_sigmoid_mt_wide_8x20000", 8, 20000, 7, 5, 0, 0,
+                  map_sigmoid, NULL, rng_u(rng));
+  check_map2_case("map2_sigmoid_mt_trans_256x300", 256, 300, 5, 7, 1, 1,
+                  map_sigmoid, NULL, rng_u(rng));
+  check_map2_case("map2_sigmoid_mt_mixed_256x300", 256, 300, 7, 5, 0, 1,
+                  map_sigmoid, NULL, rng_u(rng));
+
+  // 3) Deterministic sequential order on mapMat2 (padded, transposed, mixed,
+  //    and arbitrary double-non-1 stride).
+  {
+    const uint32_t R = 17, C = 23;
+    const int layouts[3][2] = {{0, 0}, {1, 1}, {0, 1}};
+    for (int k = 0; k < 3; ++k) {
+      int d_tr = layouts[k][0], s_tr = layouts[k][1];
+      uint32_t s_br = s_tr ? C : R, s_bc = s_tr ? R : C, s_st = s_bc + 5u;
+      uint32_t d_br = d_tr ? C : R, d_bc = d_tr ? R : C, d_st = d_bc + 7u;
+      size_t s_tot = (size_t)(s_br + 1u) * s_st + 1u;
+      size_t d_tot = (size_t)(d_br + 1u) * d_st + 1u;
+
+      float *sb = (float *)malloc(s_tot * sizeof(float));
+      float *sbak = (float *)malloc(s_tot * sizeof(float));
+      float *db = (float *)malloc(d_tot * sizeof(float));
+      float *seq_exp = (float *)malloc((size_t)R * C * sizeof(float));
+      for (size_t idx = 0; idx < s_tot; ++idx)
+        sb[idx] = SENTINEL;
+      for (size_t idx = 0; idx < d_tot; ++idx)
+        db[idx] = SENTINEL;
+
+      Mat2 s_base = {s_br, s_bc, s_st, 1u, sb};
+      Mat2 d_base = {d_br, d_bc, d_st, 1u, db};
+      Mat2 S = s_tr ? transposeMat2(&s_base) : s_base;
+      Mat2 D = d_tr ? transposeMat2(&d_base) : d_base;
+      fill_rand(&S, rng);
+      memcpy(sbak, sb, s_tot * sizeof(float));
+
+      double exp_sum = 0.0;
+      for (uint32_t i = 0; i < R; ++i) {
+        for (uint32_t j = 0; j < C; ++j) {
+          float v = get_elem(&S, i, j);
+          seq_exp[(size_t)i * C + j] = v;
+          exp_sum += (double)v;
+        }
+      }
+
+      MapOrderCtx mc = {seq_exp, 0u, R * C, 0.0, 0};
+      mapMat2(&D, &S, map_seq_order, &mc);
+
+      if (mc.order_errors != 0 || mc.count != R * C ||
+          fabs(mc.sum - exp_sum) > 1e-12) {
+        fprintf(stderr,
+                "FAIL [map2_order k=%d]: errs=%d cnt=%u exp=%u sum=%.9g "
+                "exp_sum=%.9g\n",
+                k, mc.order_errors, mc.count, R * C, mc.sum, exp_sum);
+        ++g_failures;
+      }
+      if (memcmp(sb, sbak, s_tot * sizeof(float)) != 0) {
+        fprintf(stderr, "FAIL [map2_order k=%d]: src modified\n", k);
+        ++g_failures;
+      }
+      int errs = 0;
+      for (uint32_t i = 0; i < R && errs < 3; ++i) {
+        for (uint32_t j = 0; j < C && errs < 3; ++j) {
+          float exp = seq_exp[(size_t)i * C + j] + (float)(i * C + j) * 0.125f;
+          float got = get_elem(&D, i, j);
+          if (!float_bits_eq(got, exp)) {
+            check_fail("map2_order_val", got, exp, i, j);
+            ++errs;
+          }
+        }
+      }
+      check_padded_sentinels("map2_order_sent", db, d_br, d_bc, d_st, d_tot,
+                             SENTINEL);
+
+      free(sb);
+      free(sbak);
+      free(db);
+      free(seq_exp);
+    }
+
+    // Sequential order on arbitrary double-non-1 stride.
+    const uint32_t AR = 11, AC = 13, rs = 3, cs = AR * rs + 4;
+    size_t cap = (size_t)AR * rs + (size_t)AC * cs + 8u;
+    float *sb = (float *)malloc(cap * sizeof(float));
+    float *sbak = (float *)malloc(cap * sizeof(float));
+    float *db = (float *)malloc(cap * sizeof(float));
+    unsigned char *in_view = (unsigned char *)calloc(cap, 1);
+    float *seq_exp = (float *)malloc((size_t)AR * AC * sizeof(float));
+    for (size_t idx = 0; idx < cap; ++idx) {
+      sb[idx] = SENTINEL;
+      db[idx] = SENTINEL;
+    }
+    for (uint32_t i = 0; i < AR; ++i)
+      for (uint32_t j = 0; j < AC; ++j)
+        in_view[(size_t)i * rs + (size_t)j * cs] = 1;
+
+    Mat2 S = {AR, AC, rs, cs, sb};
+    Mat2 D = {AR, AC, rs, cs, db};
+    fill_rand(&S, rng);
+    memcpy(sbak, sb, cap * sizeof(float));
+    double exp_sum = 0.0;
+    for (uint32_t i = 0; i < AR; ++i) {
+      for (uint32_t j = 0; j < AC; ++j) {
+        float v = get_elem(&S, i, j);
+        seq_exp[(size_t)i * AC + j] = v;
+        exp_sum += (double)v;
+      }
+    }
+
+    MapOrderCtx mc = {seq_exp, 0u, AR * AC, 0.0, 0};
+    mapMat2(&D, &S, map_seq_order, &mc);
+    if (mc.order_errors != 0 || mc.count != AR * AC ||
+        fabs(mc.sum - exp_sum) > 1e-12) {
+      fprintf(stderr, "FAIL [map2_order_arb]: errs=%d cnt=%u\n",
+              mc.order_errors, mc.count);
+      ++g_failures;
+    }
+    if (memcmp(sb, sbak, cap * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [map2_order_arb]: src modified\n");
+      ++g_failures;
+    }
+    for (uint32_t i = 0; i < AR; ++i) {
+      for (uint32_t j = 0; j < AC; ++j) {
+        float exp = seq_exp[(size_t)i * AC + j] + (float)(i * AC + j) * 0.125f;
+        if (!float_bits_eq(get_elem(&D, i, j), exp)) {
+          check_fail("map2_order_arb_val", get_elem(&D, i, j), exp, i, j);
+          break;
+        }
+      }
+    }
+    for (size_t idx = 0; idx < cap; ++idx) {
+      if (!in_view[idx] && !float_bits_eq(db[idx], SENTINEL)) {
+        check_fail("map2_order_arb_sent", db[idx], SENTINEL, (uint32_t)idx, 0);
+        break;
+      }
+    }
+    free(sb);
+    free(sbak);
+    free(db);
+    free(in_view);
+    free(seq_exp);
+  }
+
+  // 4) In-place transform (dst == src): mapMat2 and mapMat2Parallel on small
+  //    and large (512 x 512, transposed) views.
+  check_map2_inplace_case("map2_inplace_seq_small", 17, 23, 5, 0, 0,
+                          rng_u(rng));
+  check_map2_inplace_case("map2_inplace_par_small", 17, 23, 5, 0, 1,
+                          rng_u(rng));
+  check_map2_inplace_case("map2_inplace_seq_trans", 19, 23, 5, 1, 0,
+                          rng_u(rng));
+  check_map2_inplace_case("map2_inplace_par_trans", 19, 23, 5, 1, 1,
+                          rng_u(rng));
+  check_map2_inplace_case("map2_inplace_seq_512x512", 512, 512, 7, 0, 0,
+                          rng_u(rng));
+  check_map2_inplace_case("map2_inplace_par_512x512", 512, 512, 7, 0, 1,
+                          rng_u(rng));
+  check_map2_inplace_case("map2_inplace_par_trans_mt", 260, 300, 5, 1, 1,
+                          rng_u(rng));
+
+  // 5) Multi-threaded arbitrary double-non-1 strides (260 x 260 > 64K) with
+  //    non-view sentinel checks and in-place check.
+  {
+    const uint32_t R = 260, C = 260, rs = 2, cs = R * rs + 3;
+    size_t cap = (size_t)R * rs + (size_t)C * cs + 8u;
+    float *sb = (float *)malloc(cap * sizeof(float));
+    float *sbak = (float *)malloc(cap * sizeof(float));
+    float *seq_buf = (float *)malloc(cap * sizeof(float));
+    float *par_buf = (float *)malloc(cap * sizeof(float));
+    unsigned char *in_view = (unsigned char *)calloc(cap, 1);
+    for (size_t idx = 0; idx < cap; ++idx) {
+      sb[idx] = SENTINEL;
+      seq_buf[idx] = SENTINEL;
+      par_buf[idx] = SENTINEL;
+    }
+    for (uint32_t i = 0; i < R; ++i)
+      for (uint32_t j = 0; j < C; ++j)
+        in_view[(size_t)i * rs + (size_t)j * cs] = 1;
+
+    Mat2 S = {R, C, rs, cs, sb};
+    Mat2 Z_seq = {R, C, rs, cs, seq_buf};
+    Mat2 Z_par = {R, C, rs, cs, par_buf};
+    HashInitCtx hc = {rng_u(rng), -6.0f, 6.0f};
+    initMat2Parallel(&S, hash_coord_init, &hc);
+    memcpy(sbak, sb, cap * sizeof(float));
+
+    mapMat2(&Z_seq, &S, map_sigmoid, NULL);
+    mapMat2Parallel(&Z_par, &S, map_sigmoid, NULL);
+    if (memcmp(sb, sbak, cap * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [map2_arb_mt]: src modified\n");
+      ++g_failures;
+    }
+
+    int errs = 0;
+    for (uint32_t i = 0; i < R && errs < 3; ++i) {
+      for (uint32_t j = 0; j < C && errs < 3; ++j) {
+        float exp = map_sigmoid(get_elem(&S, i, j), NULL);
+        float g_seq = get_elem(&Z_seq, i, j);
+        float g_par = get_elem(&Z_par, i, j);
+        if (!float_bits_eq(g_seq, exp) || !float_bits_eq(g_par, g_seq)) {
+          check_fail("map2_arb_mt", g_par, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    for (size_t idx = 0; idx < cap; ++idx) {
+      if (!in_view[idx] && (!float_bits_eq(seq_buf[idx], SENTINEL) ||
+                            !float_bits_eq(par_buf[idx], SENTINEL))) {
+        check_fail("map2_arb_mt_sentinel", par_buf[idx], SENTINEL,
+                   (uint32_t)idx, 0);
+        break;
+      }
+    }
+
+    // In-place parallel map on arbitrary stride (> 64K).
+    mapMat2Parallel(&S, &S, map_sigmoid, NULL);
+    errs = 0;
+    for (uint32_t i = 0; i < R && errs < 3; ++i) {
+      for (uint32_t j = 0; j < C && errs < 3; ++j) {
+        float got = get_elem(&S, i, j);
+        float exp = get_elem(&Z_seq, i, j);
+        if (!float_bits_eq(got, exp)) {
+          check_fail("map2_arb_mt_inplace", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    for (size_t idx = 0; idx < cap; ++idx) {
+      if (!in_view[idx] && !float_bits_eq(sb[idx], SENTINEL)) {
+        check_fail("map2_arb_mt_inplace_sentinel", sb[idx], SENTINEL,
+                   (uint32_t)idx, 0);
+        break;
+      }
+    }
+
+    free(in_view);
+    free(sb);
+    free(sbak);
+    free(seq_buf);
+    free(par_buf);
+  }
+}
+
+static void check_submat2_sentinels(const char *name, const float *buf,
+                                    uint32_t p_rows, uint32_t p_stride,
+                                    size_t total, uint32_t r0, uint32_t c0,
+                                    uint32_t h, uint32_t w, float sentinel) {
+  int errs = 0;
+  for (size_t idx = 0; idx < total && errs < 3; ++idx) {
+    int inside = 0;
+    if (idx < (size_t)p_rows * p_stride) {
+      uint32_t r = (uint32_t)(idx / p_stride);
+      uint32_t c = (uint32_t)(idx % p_stride);
+      if (r >= r0 && r < r0 + h && c >= c0 && c < c0 + w)
+        inside = 1;
+    }
+    if (!inside && !float_bits_eq(buf[idx], sentinel)) {
+      check_fail(name, buf[idx], sentinel, (uint32_t)(idx / p_stride),
+                 (uint32_t)(idx % p_stride));
+      ++errs;
+    }
+  }
+}
+
+static void test_submat2_composition(Rng *rng) {
+  const uint32_t P_ROWS = 40u, P_COLS = 44u, P_PAD = 5u;
+  const uint32_t P_STRIDE = P_COLS + P_PAD;
+  const size_t P_TOTAL = (size_t)(P_ROWS + 1u) * P_STRIDE + 1u;
+  const float SENT_A = 11111.125f;
+  const float SENT_B = 22222.25f;
+  const float SENT_C = 33333.375f;
+  const float SENT_D = 44444.5f;
+
+  const uint32_t M = 17u, N = 19u, K = 21u;
+
+  float *a_buf = (float *)malloc(P_TOTAL * sizeof(float));
+  float *b_buf = (float *)malloc(P_TOTAL * sizeof(float));
+  float *c_buf = (float *)malloc(P_TOTAL * sizeof(float));
+  float *d_buf = (float *)malloc(P_TOTAL * sizeof(float));
+  float *d_bak = (float *)malloc(P_TOTAL * sizeof(float));
+  double *ref = (double *)calloc((size_t)M * N, sizeof(double));
+
+  for (size_t idx = 0; idx < P_TOTAL; ++idx) {
+    a_buf[idx] = SENT_A;
+    b_buf[idx] = SENT_B;
+    c_buf[idx] = SENT_C;
+    d_buf[idx] = SENT_D;
+  }
+
+  Mat2 A_parent = {P_ROWS, P_COLS, P_STRIDE, 1u, a_buf};
+  Mat2 B_parent = {P_ROWS, P_COLS, P_STRIDE, 1u, b_buf};
+  Mat2 C_parent = {P_ROWS, P_COLS, P_STRIDE, 1u, c_buf};
+  Mat2 D_parent = {P_ROWS, P_COLS, P_STRIDE, 1u, d_buf};
+
+  Mat2 subA = subMat2(&A_parent, 5u, 7u, M, K);
+  Mat2 subB = subMat2(&B_parent, 3u, 6u, K, N);
+  Mat2 subC = subMat2(&C_parent, 4u, 8u, M, N);
+  Mat2 subD = subMat2(&D_parent, 6u, 5u, M, N);
+
+  // 1) fillMat2 on subC
+  fillMat2(&subC, 2.5f);
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float got = get_elem(&subC, i, j);
+      if (!float_bits_eq(got, 2.5f) ||
+          !float_bits_eq(get_elem(&C_parent, 4u + i, 8u + j), 2.5f)) {
+        check_fail("sub2_fill", got, 2.5f, i, j);
+        break;
+      }
+    }
+  }
+  check_submat2_sentinels("sub2_fill_sent", c_buf, P_ROWS, P_STRIDE, P_TOTAL,
+                          4u, 8u, M, N, SENT_C);
+
+  // 2) initMat2 on subA & subD, initMat2Parallel on subB
+  HashInitCtx hcA = {rng_u(rng), -2.0f, 2.0f};
+  HashInitCtx hcB = {rng_u(rng), -2.0f, 2.0f};
+  HashInitCtx hcD = {rng_u(rng), -2.0f, 2.0f};
+  initMat2(&subA, hash_coord_init, &hcA);
+  initMat2Parallel(&subB, hash_coord_init, &hcB);
+  initMat2(&subD, hash_coord_init, &hcD);
+
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t k = 0; k < K; ++k) {
+      float exp = hash_coord_init(i, k, &hcA);
+      if (!float_bits_eq(get_elem(&subA, i, k), exp)) {
+        check_fail("sub2_initA", get_elem(&subA, i, k), exp, i, k);
+        break;
+      }
+    }
+  }
+  for (uint32_t k = 0; k < K; ++k) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float exp = hash_coord_init(k, j, &hcB);
+      if (!float_bits_eq(get_elem(&subB, k, j), exp)) {
+        check_fail("sub2_initB_par", get_elem(&subB, k, j), exp, k, j);
+        break;
+      }
+    }
+  }
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float exp = hash_coord_init(i, j, &hcD);
+      if (!float_bits_eq(get_elem(&subD, i, j), exp)) {
+        check_fail("sub2_initD", get_elem(&subD, i, j), exp, i, j);
+        break;
+      }
+    }
+  }
+  check_submat2_sentinels("sub2_initA_sent", a_buf, P_ROWS, P_STRIDE, P_TOTAL,
+                          5u, 7u, M, K, SENT_A);
+  check_submat2_sentinels("sub2_initB_sent", b_buf, P_ROWS, P_STRIDE, P_TOTAL,
+                          3u, 6u, K, N, SENT_B);
+  check_submat2_sentinels("sub2_initD_sent", d_buf, P_ROWS, P_STRIDE, P_TOTAL,
+                          6u, 5u, M, N, SENT_D);
+  memcpy(d_bak, d_buf, P_TOTAL * sizeof(float));
+
+  // 3) mulMat2 & gemmMat2 (fused D and in-place D == C) on subMat2 views
+  {
+    const float tol_mul = 1e-4f * (1.0f + sqrtf((float)K) * 2.0f);
+    const float tol_gemm = 1e-4f * (1.0f + sqrtf((float)K) * 2.5f);
+
+    fillMat2(&subC, NAN);
+    ref_gemm(ref, &subA, &subB, 1.0f, NULL, 0.0f, M, N, K);
+    mulMat2(&subC, &subA, &subB);
+    int errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float got = get_elem(&subC, i, j);
+        float exp = (float)ref[(size_t)i * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol_mul) {
+          check_fail("sub2_mul", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_mul_sent", c_buf, P_ROWS, P_STRIDE, P_TOTAL,
+                            4u, 8u, M, N, SENT_C);
+
+    ref_gemm(ref, &subA, &subB, 1.5f, &subD, -0.5f, M, N, K);
+    gemmMat2(&subC, &subA, &subB, 1.5f, &subD, -0.5f);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float got = get_elem(&subC, i, j);
+        float exp = (float)ref[(size_t)i * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+          check_fail("sub2_gemm", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_gemm_sent", c_buf, P_ROWS, P_STRIDE, P_TOTAL,
+                            4u, 8u, M, N, SENT_C);
+    if (memcmp(d_buf, d_bak, P_TOTAL * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [sub2_gemm]: D_parent modified\n");
+      ++g_failures;
+    }
+
+    // In-place accumulate D == C on subC
+    ref_gemm(ref, &subA, &subB, -0.5f, &subC, 0.75f, M, N, K);
+    gemmMat2(&subC, &subA, &subB, -0.5f, &subC, 0.75f);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float got = get_elem(&subC, i, j);
+        float exp = (float)ref[(size_t)i * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+          check_fail("sub2_gemm_inplace", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_gemm_inplace_sent", c_buf, P_ROWS, P_STRIDE,
+                            P_TOTAL, 4u, 8u, M, N, SENT_C);
+  }
+
+  // 4) addMat2, addMat2InPlace, axpyMat2 on subMat2 views
+  {
+    addMat2(&subC, &subD, &subD);
+    int errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float exp = get_elem(&subD, i, j) + get_elem(&subD, i, j);
+        float got = get_elem(&subC, i, j);
+        if (fabsf(got - exp) > 1e-6f) {
+          check_fail("sub2_add", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_add_sent", c_buf, P_ROWS, P_STRIDE, P_TOTAL,
+                            4u, 8u, M, N, SENT_C);
+
+    addMat2InPlace(&subC, &subD);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float exp = 3.0f * get_elem(&subD, i, j);
+        float got = get_elem(&subC, i, j);
+        if (fabsf(got - exp) > 1e-5f) {
+          check_fail("sub2_add_inplace", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_add_inplace_sent", c_buf, P_ROWS, P_STRIDE,
+                            P_TOTAL, 4u, 8u, M, N, SENT_C);
+
+    axpyMat2(&subC, -0.25f, &subD);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float exp = 2.75f * get_elem(&subD, i, j);
+        float got = get_elem(&subC, i, j);
+        if (fabsf(got - exp) > 1e-5f) {
+          check_fail("sub2_axpy", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_axpy_sent", c_buf, P_ROWS, P_STRIDE, P_TOTAL,
+                            4u, 8u, M, N, SENT_C);
+    if (memcmp(d_buf, d_bak, P_TOTAL * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [sub2_ew]: D_parent modified\n");
+      ++g_failures;
+    }
+  }
+
+  // 5) mapMat2 & mapMat2Parallel on subMat2 views (verify subD untouched)
+  {
+    mapMat2(&subC, &subD, map_sigmoid, NULL);
+    int errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float exp = map_sigmoid(get_elem(&subD, i, j), NULL);
+        float got = get_elem(&subC, i, j);
+        if (!float_bits_eq(got, exp)) {
+          check_fail("sub2_map", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    if (memcmp(d_buf, d_bak, P_TOTAL * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [sub2_map]: D_parent modified\n");
+      ++g_failures;
+    }
+    check_submat2_sentinels("sub2_map_sent", c_buf, P_ROWS, P_STRIDE, P_TOTAL,
+                            4u, 8u, M, N, SENT_C);
+
+    fillMat2(&subC, -99.0f);
+    mapMat2Parallel(&subC, &subD, map_sigmoid, NULL);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float exp = map_sigmoid(get_elem(&subD, i, j), NULL);
+        float got = get_elem(&subC, i, j);
+        if (!float_bits_eq(got, exp)) {
+          check_fail("sub2_map_par", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    if (memcmp(d_buf, d_bak, P_TOTAL * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [sub2_map_par]: D_parent modified\n");
+      ++g_failures;
+    }
+    check_submat2_sentinels("sub2_map_par_sent", c_buf, P_ROWS, P_STRIDE,
+                            P_TOTAL, 4u, 8u, M, N, SENT_C);
+  }
+
+  // 6) Chained composition: transposeMat2(subMat2(...)) for both input and
+  //    output, plus commutativity with subMat2(transposeMat2(...)).
+  {
+    for (size_t idx = 0; idx < P_TOTAL; ++idx)
+      a_buf[idx] = SENT_A;
+    Mat2 subA_t_src = subMat2(&A_parent, 2u, 3u, K, M);
+    HashInitCtx hcAT = {rng_u(rng), -2.0f, 2.0f};
+    initMat2(&subA_t_src, hash_coord_init, &hcAT);
+    check_submat2_sentinels("sub2_at_src_sent", a_buf, P_ROWS, P_STRIDE,
+                            P_TOTAL, 2u, 3u, K, M, SENT_A);
+
+    Mat2 subAT = transposeMat2(&subA_t_src);
+    const float tol_mul = 1e-4f * (1.0f + sqrtf((float)K) * 2.0f);
+    const float tol_gemm = 1e-4f * (1.0f + sqrtf((float)K) * 2.5f);
+
+    // Transposed subMat2 input into normal subMat2 output
+    fillMat2(&subC, NAN);
+    ref_gemm(ref, &subAT, &subB, 1.0f, NULL, 0.0f, M, N, K);
+    mulMat2(&subC, &subAT, &subB);
+    int errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float got = get_elem(&subC, i, j);
+        float exp = (float)ref[(size_t)i * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol_mul) {
+          check_fail("sub2_chain_mul_AT", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_chain_mul_AT_sent", c_buf, P_ROWS, P_STRIDE,
+                            P_TOTAL, 4u, 8u, M, N, SENT_C);
+    check_submat2_sentinels("sub2_chain_at_sent", a_buf, P_ROWS, P_STRIDE,
+                            P_TOTAL, 2u, 3u, K, M, SENT_A);
+
+    // Transposed subMat2 output: transposeMat2(subMat2(&C_parent, 5, 6, N, M))
+    for (size_t idx = 0; idx < P_TOTAL; ++idx)
+      c_buf[idx] = SENT_C;
+    Mat2 subC_t_raw = subMat2(&C_parent, 5u, 6u, N, M);
+    Mat2 subCT = transposeMat2(&subC_t_raw);
+
+    // Verify subMat2(transposeMat2(C_parent), 6, 5, M, N) matches subCT
+    Mat2 C_parent_T = transposeMat2(&C_parent);
+    Mat2 sub_of_CT = subMat2(&C_parent_T, 6u, 5u, M, N);
+    if (sub_of_CT.rows != subCT.rows || sub_of_CT.cols != subCT.cols ||
+        sub_of_CT.row_stride != subCT.row_stride ||
+        sub_of_CT.col_stride != subCT.col_stride ||
+        sub_of_CT.data != subCT.data) {
+      fprintf(stderr, "FAIL [sub2_transpose_commute]: view mismatch\n");
+      ++g_failures;
+    }
+
+    // mapMat2 & mapMat2Parallel onto transposed subMat2 output
+    mapMat2(&subCT, &subD, map_sigmoid, NULL);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float exp = map_sigmoid(get_elem(&subD, i, j), NULL);
+        float got = get_elem(&subCT, i, j);
+        if (!float_bits_eq(got, exp) ||
+            !float_bits_eq(get_elem(&C_parent, 5u + j, 6u + i), exp)) {
+          check_fail("sub2_chain_map_subCT", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    if (memcmp(d_buf, d_bak, P_TOTAL * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [sub2_chain_map_subCT]: D_parent modified\n");
+      ++g_failures;
+    }
+    check_submat2_sentinels("sub2_chain_map_subCT_sent", c_buf, P_ROWS,
+                            P_STRIDE, P_TOTAL, 5u, 6u, N, M, SENT_C);
+
+    fillMat2(&subCT, -7.25f);
+    for (uint32_t i = 0; i < M; ++i) {
+      for (uint32_t j = 0; j < N; ++j) {
+        if (!float_bits_eq(get_elem(&subCT, i, j), -7.25f)) {
+          check_fail("sub2_chain_fill_subCT", get_elem(&subCT, i, j), -7.25f, i,
+                     j);
+          break;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_chain_fill_subCT_sent", c_buf, P_ROWS,
+                            P_STRIDE, P_TOTAL, 5u, 6u, N, M, SENT_C);
+
+    mapMat2Parallel(&subCT, &subD, map_sigmoid, NULL);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float exp = map_sigmoid(get_elem(&subD, i, j), NULL);
+        float got = get_elem(&subCT, i, j);
+        if (!float_bits_eq(got, exp)) {
+          check_fail("sub2_chain_map_par_subCT", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_chain_map_par_subCT_sent", c_buf, P_ROWS,
+                            P_STRIDE, P_TOTAL, 5u, 6u, N, M, SENT_C);
+
+    // mulMat2, gemmMat2, addMat2, addMat2InPlace, axpyMat2, initMat2* on subCT
+    ref_gemm(ref, &subAT, &subB, 1.0f, NULL, 0.0f, M, N, K);
+    mulMat2(&subCT, &subAT, &subB);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float got = get_elem(&subCT, i, j);
+        float exp = (float)ref[(size_t)i * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol_mul) {
+          check_fail("sub2_chain_mul_subCT", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_chain_mul_subCT_sent", c_buf, P_ROWS,
+                            P_STRIDE, P_TOTAL, 5u, 6u, N, M, SENT_C);
+
+    ref_gemm(ref, &subAT, &subB, 1.5f, &subD, -0.5f, M, N, K);
+    gemmMat2(&subCT, &subAT, &subB, 1.5f, &subD, -0.5f);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float got = get_elem(&subCT, i, j);
+        float exp = (float)ref[(size_t)i * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+          check_fail("sub2_chain_gemm_subCT", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_chain_gemm_subCT_sent", c_buf, P_ROWS,
+                            P_STRIDE, P_TOTAL, 5u, 6u, N, M, SENT_C);
+
+    addMat2(&subCT, &subD, &subD);
+    addMat2InPlace(&subCT, &subD);
+    axpyMat2(&subCT, -0.25f, &subD);
+    errs = 0;
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float exp = 2.75f * get_elem(&subD, i, j);
+        float got = get_elem(&subCT, i, j);
+        if (fabsf(got - exp) > 1e-5f) {
+          check_fail("sub2_chain_ew_subCT", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_chain_ew_subCT_sent", c_buf, P_ROWS, P_STRIDE,
+                            P_TOTAL, 5u, 6u, N, M, SENT_C);
+
+    initMat2(&subCT, hash_coord_init, &hcA);
+    for (uint32_t i = 0; i < M; ++i) {
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = hash_coord_init(i, j, &hcA);
+        if (!float_bits_eq(get_elem(&subCT, i, j), exp)) {
+          check_fail("sub2_chain_init_subCT", get_elem(&subCT, i, j), exp, i,
+                     j);
+          break;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_chain_init_subCT_sent", c_buf, P_ROWS,
+                            P_STRIDE, P_TOTAL, 5u, 6u, N, M, SENT_C);
+
+    initMat2Parallel(&subCT, hash_coord_init, &hcB);
+    for (uint32_t i = 0; i < M; ++i) {
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = hash_coord_init(i, j, &hcB);
+        if (!float_bits_eq(get_elem(&subCT, i, j), exp)) {
+          check_fail("sub2_chain_init_par_subCT", get_elem(&subCT, i, j), exp,
+                     i, j);
+          break;
+        }
+      }
+    }
+    check_submat2_sentinels("sub2_chain_init_par_subCT_sent", c_buf, P_ROWS,
+                            P_STRIDE, P_TOTAL, 5u, 6u, N, M, SENT_C);
+  }
+
+  // 7) Multi-threaded threshold subMat2 (> 64K elements) for initMat2Parallel
+  //    and mapMat2Parallel with surrounding parent sentinel checks.
+  {
+    const uint32_t MP_R = 280u, MP_C = 284u, MP_PAD = 5u;
+    const uint32_t MP_ST = MP_C + MP_PAD;
+    const size_t MP_TOT = (size_t)(MP_R + 1u) * MP_ST + 1u;
+    const uint32_t SR = 260u, SC = 260u;
+
+    float *ms_buf = (float *)malloc(MP_TOT * sizeof(float));
+    float *ms_bak = (float *)malloc(MP_TOT * sizeof(float));
+    float *md_buf = (float *)malloc(MP_TOT * sizeof(float));
+    for (size_t idx = 0; idx < MP_TOT; ++idx) {
+      ms_buf[idx] = SENT_A;
+      md_buf[idx] = SENT_C;
+    }
+    Mat2 ms_parent = {MP_R, MP_C, MP_ST, 1u, ms_buf};
+    Mat2 md_parent = {MP_R, MP_C, MP_ST, 1u, md_buf};
+    Mat2 mt_src = subMat2(&ms_parent, 9u, 11u, SR, SC);
+    Mat2 mt_dst = subMat2(&md_parent, 7u, 13u, SR, SC);
+
+    HashInitCtx hcMt = {rng_u(rng), -4.0f, 4.0f};
+    initMat2Parallel(&mt_src, hash_coord_init, &hcMt);
+    check_submat2_sentinels("sub2_mt_init_sent", ms_buf, MP_R, MP_ST, MP_TOT,
+                            9u, 11u, SR, SC, SENT_A);
+    memcpy(ms_bak, ms_buf, MP_TOT * sizeof(float));
+
+    fillMat2(&mt_dst, 4.25f);
+    check_submat2_sentinels("sub2_mt_fill_sent", md_buf, MP_R, MP_ST, MP_TOT,
+                            7u, 13u, SR, SC, SENT_C);
+
+    mapMat2Parallel(&mt_dst, &mt_src, map_sigmoid, NULL);
+    int errs = 0;
+    for (uint32_t i = 0; i < SR && errs < 3; ++i) {
+      for (uint32_t j = 0; j < SC && errs < 3; ++j) {
+        float exp = map_sigmoid(hash_coord_init(i, j, &hcMt), NULL);
+        float got = get_elem(&mt_dst, i, j);
+        if (!float_bits_eq(got, exp)) {
+          check_fail("sub2_mt_map_par", got, exp, i, j);
+          ++errs;
+        }
+      }
+    }
+    if (memcmp(ms_buf, ms_bak, MP_TOT * sizeof(float)) != 0) {
+      fprintf(stderr, "FAIL [sub2_mt_map_par]: src parent modified\n");
+      ++g_failures;
+    }
+    check_submat2_sentinels("sub2_mt_map_par_sent", md_buf, MP_R, MP_ST, MP_TOT,
+                            7u, 13u, SR, SC, SENT_C);
+
+    free(ms_buf);
+    free(ms_bak);
+    free(md_buf);
+  }
+
+  free(a_buf);
+  free(b_buf);
+  free(c_buf);
+  free(d_buf);
+  free(d_bak);
+  free(ref);
+}
+
 typedef struct {
   Rng *rng;
   float lo;
@@ -1131,37 +3243,88 @@ typedef struct {
 static TEST_THREAD_RET concurrent_worker(void *arg) {
   ConcurrentArg *ca = (ConcurrentArg *)arg;
   const uint32_t N = 140;
-  const uint32_t PN = 260; // 260 * 260 = 67600 > 64K init parallel threshold
+  const uint32_t PN =
+      260; // 260 * 260 = 67600 > 64K init/map parallel threshold
+  const uint32_t CM = 520, CN = 1024; // 532480 > 512K copy parallel threshold
+  const uint32_t OR = 37, OC = 43, OS = 48;
   float *a = (float *)malloc((size_t)N * N * sizeof(float));
   float *b = (float *)malloc((size_t)N * N * sizeof(float));
   float *c = (float *)malloc((size_t)N * N * sizeof(float));
   float *d = (float *)malloc((size_t)N * N * sizeof(float));
   float *p = (float *)malloc((size_t)PN * PN * sizeof(float));
+  float *p_map = (float *)malloc((size_t)PN * PN * sizeof(float));
+  float *cp_s = (float *)malloc((size_t)CM * CN * sizeof(float));
+  float *cp_d = (float *)malloc((size_t)CM * CN * sizeof(float));
+  float *ov = (float *)malloc((size_t)OR * OS * sizeof(float));
+  float *ov_snap = (float *)malloc((size_t)OR * OC * sizeof(float));
   Mat2 A = {N, N, N, 1, a};
   Mat2 B = {N, N, N, 1, b};
   Mat2 C = {N, N, N, 1, c};
   Mat2 D = {N, N, N, 1, d};
   Mat2 P = {PN, PN, PN, 1, p};
+  Mat2 P_map = {PN, PN, PN, 1, p_map};
+  Mat2 CP_S = {CM, CN, CN, 1, cp_s};
+  Mat2 CP_D = {CM, CN, CN, 1, cp_d};
+  Mat2 OV = {OR, OC, OS, 1, ov};
 
   uint64_t base = 0x12345678ULL + (uint64_t)ca->tid * 997ULL;
   HashInitCtx ctx_a = {base + 1u, -1.0f, 1.0f};
   HashInitCtx ctx_b = {base + 2u, -1.0f, 1.0f};
   HashInitCtx ctx_d = {base + 3u, -1.0f, 1.0f};
+  HashInitCtx ctx_cp = {base + 4u, -5.0f, 5.0f};
   initMat2Parallel(&A, hash_coord_init, &ctx_a);
   initMat2Parallel(&B, hash_coord_init, &ctx_b);
   initMat2Parallel(&D, hash_coord_init, &ctx_d);
+  initMat2Parallel(&CP_S, hash_coord_init, &ctx_cp);
 
   double *ref = (double *)malloc((size_t)N * N * sizeof(double));
   ref_gemm(ref, &A, &B, 1.5f, &D, -0.5f, N, N, N);
 
+  const int ov_dirs[8][2] = {
+      {-5, 0}, {5, 0}, {0, -7}, {0, 7}, {-5, -7}, {-5, 7}, {5, -7}, {5, 7},
+  };
+
   for (int iter = 0; iter < 15; ++iter) {
     HashInitCtx ctx_p = {base + 100u + (uint64_t)iter, -2.0f, 2.0f};
     initMat2Parallel(&P, hash_coord_init, &ctx_p);
+    mapMat2Parallel(&P_map, &P, map_sigmoid, NULL);
     for (uint32_t i = 0; i < PN; i += 13) {
       for (uint32_t j = 0; j < PN; j += 17) {
-        float got = get_elem(&P, i, j);
-        float exp = hash_coord_init(i, j, &ctx_p);
-        if (!float_bits_eq(got, exp))
+        float p_got = get_elem(&P, i, j);
+        float p_exp = hash_coord_init(i, j, &ctx_p);
+        float m_got = get_elem(&P_map, i, j);
+        float m_exp = map_sigmoid(p_exp, NULL);
+        if (!float_bits_eq(p_got, p_exp) || !float_bits_eq(m_got, m_exp))
+          ++ca->errors;
+      }
+    }
+
+    // Disjoint multi-threaded copyMat2 (> 512K elements).
+    copyMat2(&CP_D, &CP_S);
+    for (uint32_t i = 0; i < CM; i += 19) {
+      for (uint32_t j = 0; j < CN; j += 31) {
+        if (!float_bits_eq(get_elem(&CP_D, i, j), get_elem(&CP_S, i, j)))
+          ++ca->errors;
+      }
+    }
+
+    // Overlapping shift via copySubMat2 cycling across all 8 directions.
+    HashInitCtx ctx_ov = {base + 200u + (uint64_t)iter, -3.0f, 3.0f};
+    initMat2(&OV, hash_coord_init, &ctx_ov);
+    for (uint32_t i = 0; i < OR; ++i)
+      for (uint32_t j = 0; j < OC; ++j)
+        ov_snap[(size_t)i * OC + j] = get_elem(&OV, i, j);
+    const uint32_t sr = 7, sc = 9, sh = 21, sw = 25;
+    uint32_t dr = (uint32_t)((int32_t)sr + ov_dirs[iter % 8][0]);
+    uint32_t dc = (uint32_t)((int32_t)sc + ov_dirs[iter % 8][1]);
+    copySubMat2(&OV, dr, dc, &OV, sr, sc, sh, sw);
+    for (uint32_t i = 0; i < OR; ++i) {
+      for (uint32_t j = 0; j < OC; ++j) {
+        float exp =
+            (i >= dr && i < dr + sh && j >= dc && j < dc + sw)
+                ? ov_snap[(size_t)(sr + (i - dr)) * OC + (sc + (j - dc))]
+                : ov_snap[(size_t)i * OC + j];
+        if (!float_bits_eq(get_elem(&OV, i, j), exp))
           ++ca->errors;
       }
     }
@@ -1181,6 +3344,11 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   free(c);
   free(d);
   free(p);
+  free(p_map);
+  free(cp_s);
+  free(cp_d);
+  free(ov);
+  free(ov_snap);
   free(ref);
   TEST_THREAD_RETURN;
 }
@@ -1231,6 +3399,9 @@ int main(void) {
 
   test_elementwise(&rng);
   test_init_fill2(&rng);
+  test_copy_sub2(&rng);
+  test_map2(&rng);
+  test_submat2_composition(&rng);
   test_gemm_precision(&rng);
 
   // Arbitrary double-non-1 strides (both inline and multi-threaded paths).

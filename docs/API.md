@@ -1,0 +1,808 @@
+# API Reference
+
+Authoritative reference for all public types, functions, runtime controls, optional vendor utilities, and compile-time configuration macros in **mat.c** (`libmat.a`).
+
+## Contents
+
+1. [Overview & General Contracts](#1-overview--general-contracts)
+2. [Quick-Lookup API Summary](#2-quick-lookup-api-summary)
+3. [Header: `mat/include/utils.h`](#3-header-matincludeutilsh)
+4. [Header: `mat/include/mul.h`](#4-header-matincludemulh)
+5. [Header: `mat/include/elementwise.h`](#5-header-matincludeelementwiseh)
+6. [Optional Vendor Utilities (`vendor/`)](#6-optional-vendor-utilities-vendor)
+7. [Compile-Time Configuration Macros](#7-compile-time-configuration-macros)
+
+---
+
+## 1. Overview & General Contracts
+
+### 1.1 Non-Owning Views, Memory Management, and Language Compatibility
+
+- **Non-owning views**: `Mat2` and `Mat3` are lightweight descriptors containing dimensions, element strides, and a raw `float *data` pointer. The library never allocates or frees backing matrix buffers; callers own all memory lifetime, alignment, and initialization.
+- **Standard & C++ compatibility**: The library is written in ISO **C11** (`-std=c11`). All three public headers (`mat/include/utils.h`, `mat/include/mul.h`, `mat/include/elementwise.h`) and `vendor/rng/rng.h` wrap declarations in `#ifdef __cplusplus extern "C" { ... } #endif`, so they can be included directly from C++ translation units. `vendor/timer/timer.h` provides a header-only `static inline` function compatible with both C11 and C++.
+- **Header dependencies**: `mul.h` and `elementwise.h` both `#include "utils.h"`. Public headers never include private headers under `mat/src/`.
+- **View interoperability**: Zero-copy view constructors (`transposeMat2`, `subMat2`, `sliceMat3`, `transposeMat3`, `permuteMat3`, `subMat3`) return plain `Mat2` or `Mat3` structs that are first-class inputs and outputs for **every** library function.
+
+### 1.2 Stride Addressing Formulas & Fast Paths
+
+All indices and strides are unsigned 32-bit element counts (`uint32_t`). Internal index arithmetic widens to `size_t` before multiplication to prevent 32-bit overflow on 64-bit platforms.
+
+- **`Mat2`** (rank 2, shape `rows × cols`):
+  ```c
+  // Element (i, j) for 0 <= i < m->rows, 0 <= j < m->cols
+  m->data[(size_t)i * m->row_stride + (size_t)j * m->col_stride]
+  ```
+  - Contiguous row-major: `row_stride = cols`, `col_stride = 1`.
+  - Padded row-major: `row_stride >= cols`, `col_stride = 1`.
+  - Column-major / transposed: `row_stride = 1`, `col_stride >= rows`.
+
+- **`Mat3`** (rank 3, shape `batch × rows × cols`):
+  ```c
+  // Element (b, i, j) for 0 <= b < m->batch, 0 <= i < m->rows, 0 <= j < m->cols
+  m->data[(size_t)b * m->batch_stride + (size_t)i * m->row_stride + (size_t)j * m->col_stride]
+  ```
+  - Contiguous row-major: `col_stride = 1`, `row_stride = cols`, `batch_stride = rows * cols`.
+
+- **Arbitrary strides & fast paths**: Every operation supports arbitrary positive strides (including padded matrices, sub-matrix views, transposed views, and arbitrarily permuted `Mat3` views and their `sliceMat3` 2-D slices).
+  - Unit `col_stride == 1` activates hand-written SIMD fast paths (ARM64 NEON / x86-64 AVX2+FMA / auto-vectorized scalar) in elementwise ops, `fillMat*`, GEMM epilogues, and bulk `memcpy` in `copyMat*`.
+  - Unit `row_stride == 1` (transposed / column-major) takes vectorized packing paths in GEMM and cache-blocked 32×32 tiled transpose or column-`memcpy` paths in `copyMat*`.
+
+### 1.3 Output Non-Self-Overlapping Rule
+
+Every writable output view (`dst`, `m`, `C`, in-place `A`, in-place `Y`) **must map every distinct logical coordinate to a distinct memory address** (no internal self-aliasing, e.g., a stride of `0` along an axis with extent `> 1`, or overlapping row/batch strides where two logical coordinates resolve to the same `float`). Violating this rule is **undefined behavior** (producing corrupted results sequentially and data races under multithreading).
+
+### 1.4 Zero-Dimension Behavior
+
+Any view with at least one zero extent (`rows == 0 || cols == 0` for `Mat2`; `batch == 0 || rows == 0 || cols == 0` for `Mat3`) represents an empty matrix/tensor:
+
+- Data operations (`copyMat*`, `copySubMat*`, `fillMat*`, `initMat*`, `addMat*`, `axpyMat*`, `mapMat*`, and `mulMat*`/`gemmMat*` when output `C` has a zero extent) return immediately as a **safe no-op** without dereferencing `data` (`data == NULL` is safe).
+- Callbacks (`Mat2InitFn`, `Mat3InitFn`, `MatMapFn`) are invoked **0 times**.
+- `subMat2` / `subMat3` skip pointer arithmetic whenever any requested output extent is `0`, preserving `m->data` verbatim (safe even when `m->data == NULL` or offsets equal parent bounds).
+- In `mulMat*` / `gemmMat*`, if output `C` is non-empty (`M > 0 && N > 0`, and `batch > 0` for `Mat3`) while the inner dimension `K == 0`, the call follows the `alpha == 0.0f` path: `A` and `B` are not read, and `C` is set to `beta * D` (or `+0.0f` if `beta == 0.0f || D == NULL`).
+- `printMat2` prints nothing if `rows == 0` (and prints `rows` empty lines if `rows > 0 && cols == 0`); `printMat3` prints nothing if `batch == 0`.
+
+### 1.5 Debug `assert` vs Release (`-DNDEBUG`) Behavior
+
+All preconditions (non-`NULL` struct/callback pointers, matching shapes, valid `batch == 1` broadcast dimensions, in-bounds sub-view coordinates, valid axis permutations) are enforced via standard `<assert.h>` in debug builds (when `NDEBUG` is not defined).
+
+When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two categories:
+
+| Category | Functions | Release (`-DNDEBUG`) Behavior on Invalid Input |
+|---|---|---|
+| **Defensively guarded** | `subMat2`, `subMat3` | Returns an empty zero-dimension view with `data == NULL` (`0` strides if `m == NULL`; preserves `m`'s strides if out-of-bounds). |
+| **Defensively guarded** | `copyMat2`, `copyMat3`, `copySubMat2`, `copySubMat3` | Returns immediately without writing if pointers are `NULL`, ranges/shapes are out-of-bounds, non-empty `data == NULL`, or snapshot temporary allocation fails / overflows `size_t`. |
+| **Defensively guarded** | `permuteMat3` | Returns `*m` unchanged if `(d0, d1, d2)` is not a valid permutation of `{0, 1, 2}` (`m` must still be non-`NULL`). |
+| **Precondition-unchecked** | `printMat*`, `transposeMat*`, `sliceMat3`, `fillMat*`, `initMat*`, `mulMat*`, `gemmMat*`, `addMat*`, `axpyMat*`, `mapMat*` | Relies on caller-upheld preconditions; violating them under `-DNDEBUG` is undefined behavior. |
+
+### 1.6 IEEE-754 Floating-Point Notes
+
+- **Element type**: All data elements are IEEE-754 single-precision `float` (binary32).
+- **Rounding & FMA (`mulMat*`, `gemmMat*`, `axpyMat*`)**:
+  - `mulMat2`, `gemmMat2`, `mulMat3`, and `gemmMat3` may differ from a naive scalar triple loop in the last ULP(s) due to hardware fused multiply-add (FMA), blocked `K`-dimension accumulation order (`MATMUL_KC` / `MAT3_BATCH_KC`), and multithreading.
+  - `axpyMat2` and `axpyMat3` use hardware FMA (`vfmaq_f32` on NEON, `_mm256_fmadd_ps` on AVX2) on contiguous (`col_stride == 1`) fast paths and standard `y += alpha * x` on strided/scalar paths.
+- **Exact bit preservation (`fillMat*`, `copyMat*`, `copySubMat*`)**:
+  - Constant fills and copies transfer raw `float` values (`vst1q_f32` / `_mm256_storeu_ps` / scalar assignment / `memcpy` / `memmove`) with no arithmetic, preserving exact bit patterns including `-0.0f`, subnormals, `±Inf`, and `NaN` payloads.
+- **NaN & Inf protection in GEMM (`mulMat*`, `gemmMat*`)**:
+  - When `beta == 0.0f` or `D == NULL`, neither `D` nor pre-existing contents of `C` are read; pre-existing `NaN`/`Inf` values in `C` cannot poison the output.
+  - When `alpha == 0.0f` or `K == 0`, neither `A` nor `B` is read; `NaN`/`Inf` in `A` or `B` cannot poison `C`.
+  - When `alpha == 0.0f` (or `K == 0`), `D` is the exact same view as `C`, and `beta == 1.0f`, `gemmMat*` returns immediately without modifying `C`.
+
+---
+
+## 2. Quick-Lookup API Summary
+
+> **Legend**: **Pool** = shared thread pool (`mat2SetNumThreads` / `MAT2_NUM_THREADS`). **Disjoint** = output must not overlap inputs. **Same-view** = exact identical view (`data`, dims, and all strides equal) allowed; partial overlap is UB. **Self-overlap** = output view itself must never self-overlap.
+
+| Function | Header | Rank | Broadcast (`batch=1`) | Aliasing / Overlap | Parallelism |
+|---|---|---|---|---|---|
+| `printMat2` | `utils.h` | 2 | N/A | Read-only | Sequential |
+| `transposeMat2` | `utils.h` | 2 | N/A | Zero-copy shared `data` | O(1) view |
+| `subMat2` | `utils.h` | 2 | N/A | Zero-copy shared `data` | O(1) view |
+| `copyMat2` | `utils.h` | 2 | N/A | Any `dst`/`src` overlap safe | Pool if disjoint & `>= 512K` elems; seq on direct overlap |
+| `copySubMat2` | `utils.h` | 2 | N/A | Any `dst`/`src` overlap safe | Delegates to `copyMat2` |
+| `fillMat2` | `utils.h` | 2 | N/A | Single output view | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `initMat2` | `utils.h` | 2 | N/A | Single output view | Sequential (row-major) |
+| `initMat2Parallel` | `utils.h` | 2 | N/A | Single output view | Pool (`>= 64K` elems) |
+| `printMat3` | `utils.h` | 3 | N/A | Read-only | Sequential |
+| `sliceMat3` | `utils.h` | 3→2 | N/A | Zero-copy shared `data` | O(1) view |
+| `transposeMat3` | `utils.h` | 3 | N/A | Zero-copy shared `data` | O(1) view |
+| `permuteMat3` | `utils.h` | 3 | N/A | Zero-copy shared `data` | O(1) view |
+| `subMat3` | `utils.h` | 3 | N/A | Zero-copy shared `data` | O(1) view |
+| `copyMat3` | `utils.h` | 3 | N/A | Any `dst`/`src` overlap safe | Pool if disjoint & `>= 512K` elems; seq on direct overlap |
+| `copySubMat3` | `utils.h` | 3 | N/A | Any `dst`/`src` overlap safe | Delegates to `copyMat3` |
+| `fillMat3` | `utils.h` | 3 | N/A | Single output view | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `initMat3` | `utils.h` | 3 | N/A | Single output view | Sequential (`batch→row→col`) |
+| `initMat3Parallel` | `utils.h` | 3 | N/A | Single output view | Pool (`>= 64K` elems) |
+| `mat2SetNumThreads` | `utils.h` | Runtime | N/A | Not concurrent with matrix ops | Reconfigures shared pool |
+| `mat2GetNumThreads` | `utils.h` | Runtime | N/A | Thread-safe query | Queries pool / target count |
+| `mulMat2` | `mul.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` MACs; `packB >= 64K`) + SIMD |
+| `gemmMat2` | `mul.h` | 2 | N/A | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK | Pool (`>= 512K` MACs; `packB >= 64K`; epilogue `>= 512K`) + SIMD |
+| `mulMat3` | `mul.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD |
+| `gemmMat3` | `mul.h` | 3 | `A`, `B`, `D` | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK (`D->batch == C->batch`); broadcast `D` aliasing `C` UB | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD |
+| `addMat2` | `elementwise.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `addMat2InPlace` | `elementwise.h` | 2 | N/A | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `axpyMat2` | `elementwise.h` | 2 | N/A | `Y` disjoint from `X` | Pool (`>= 512K` elems) + SIMD FMA (`col_stride == 1`) |
+| `mapMat2` | `elementwise.h` | 2 | N/A | Disjoint or exact `dst == src` same-view | Sequential (row-major) |
+| `mapMat2Parallel` | `elementwise.h` | 2 | N/A | Disjoint or exact `dst == src` same-view | Pool (`>= 64K` elems) |
+| `addMat3` | `elementwise.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `addMat3InPlace` | `elementwise.h` | 3 | `B` | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `axpyMat3` | `elementwise.h` | 3 | `X` | `Y` disjoint from `X` | Pool (`>= 512K` elems) + SIMD FMA (`col_stride == 1`) |
+| `mapMat3` | `elementwise.h` | 3 | `src` | Disjoint or exact `dst == src` (`src->batch == dst->batch`); broadcast `src` aliasing `dst` UB | Sequential (`batch→row→col`) |
+| `mapMat3Parallel` | `elementwise.h` | 3 | `src` | Disjoint or exact `dst == src` (`src->batch == dst->batch`); broadcast `src` aliasing `dst` UB | Pool (`>= 64K` elems) |
+
+---
+
+## 3. Header: `mat/include/utils.h`
+
+Defines the `Mat2` and `Mat3` view descriptors, initializer callbacks, zero-copy view transforms, strided/overlapping copy helpers, constant fills, sequential/parallel initializers, and thread-pool configuration.
+
+### 3.1 View Structs
+
+#### `Mat2`
+
+```c
+typedef struct {
+  uint32_t rows, cols;
+  uint32_t row_stride; // row stride in elements
+  uint32_t col_stride; // column stride in elements; 1 for a contiguous row-major matrix
+  float *data;
+} Mat2;
+```
+
+- **Fields**:
+  - `rows`, `cols`: Matrix dimensions (`M × N`).
+  - `row_stride`: Offset in `float` elements between adjacent rows `(i, j)` and `(i + 1, j)`.
+  - `col_stride`: Offset in `float` elements between adjacent columns `(i, j)` and `(i, j + 1)`. Set to `1` for row-major layouts.
+  - `data`: Non-owning pointer to element `(0, 0)`. May be `NULL` only when `rows == 0 || cols == 0`.
+- **Addressing**: `data[(size_t)i * row_stride + (size_t)j * col_stride]`.
+
+#### `Mat3`
+
+```c
+typedef struct {
+  uint32_t batch, rows, cols;
+  uint32_t batch_stride; // batch stride in elements
+  uint32_t row_stride;   // row stride in elements
+  uint32_t col_stride;   // column stride in elements; 1 for row-major
+  float *data;
+} Mat3;
+```
+
+- **Fields**:
+  - `batch`, `rows`, `cols`: Tensor dimensions (`B × M × N`).
+  - `batch_stride`: Offset in `float` elements between consecutive batch slices `(b, i, j)` and `(b + 1, i, j)`.
+  - `row_stride`: Offset in `float` elements between adjacent rows.
+  - `col_stride`: Offset in `float` elements between adjacent columns (`1` for row-major slices).
+  - `data`: Non-owning pointer to element `(0, 0, 0)`. May be `NULL` only when `batch == 0 || rows == 0 || cols == 0`.
+- **Addressing**: `data[(size_t)b * batch_stride + (size_t)i * row_stride + (size_t)j * col_stride]`.
+
+### 3.2 Initializer Callbacks
+
+```c
+typedef float (*Mat2InitFn)(uint32_t row, uint32_t col, void *ctx);
+typedef float (*Mat3InitFn)(uint32_t batch, uint32_t row, uint32_t col, void *ctx);
+```
+
+- Invoked by `initMat2`/`initMat2Parallel` and `initMat3`/`initMat3Parallel` to compute each element's value from its logical coordinates and caller-provided `ctx` pointer (`NULL` allowed when unused).
+
+---
+
+### 3.3 `Mat2` Functions
+
+#### `printMat2`
+
+```c
+void printMat2(const Mat2 *m);
+```
+
+- **Parameters**: `m` — input 2-D view to print to `stdout`.
+- **Preconditions**: `m != NULL`. When `m->rows > 0 && m->cols > 0`, `m->data` must point to readable memory covering `m`.
+- **Behavior**: Prints `m->rows` lines, each element formatted as `" %6.4f"`, ending each row with `'\n'`. If `m->rows == 0`, prints nothing.
+- **Aliasing**: Read-only.
+- **Parallelism**: Sequential.
+- **Usage note**: Diagnostic helper; works on padded, transposed, and sub-matrix views.
+
+#### `transposeMat2`
+
+```c
+Mat2 transposeMat2(const Mat2 *m);
+```
+
+- **Parameters**: `m` — source 2-D view.
+- **Returns**: A `Mat2` with `rows = m->cols`, `cols = m->rows`, `row_stride = m->col_stride`, `col_stride = m->row_stride`, and `data = m->data`.
+- **Preconditions**: `m != NULL`.
+- **Aliasing**: Zero-copy view sharing `m->data`. Mutations through the returned view modify `m`'s backing buffer.
+- **Parallelism**: None (O(1) struct construction).
+- **Usage note**: Returns a plain `Mat2` view usable directly with **all** library functions (e.g., `mulMat2(&C, &A, &Bt)` avoids an explicit transpose copy; `copyMat2(&A, &At)` performs an in-place square transpose when `A` is square).
+
+#### `subMat2`
+
+```c
+Mat2 subMat2(const Mat2 *m, uint32_t row_off, uint32_t col_off,
+             uint32_t rows, uint32_t cols);
+```
+
+- **Parameters**:
+  - `m` — parent 2-D view.
+  - `row_off`, `col_off` — top-left starting coordinates in `m`.
+  - `rows`, `cols` — dimensions of the sub-matrix view.
+- **Returns**: Zero-copy `rows × cols` sub-view with the same `row_stride` and `col_stride` as `m`.
+- **Preconditions**: `m != NULL`, `row_off <= m->rows`, `rows <= m->rows - row_off`, `col_off <= m->cols`, `cols <= m->cols - col_off`.
+- **Defensive release & zero-dim `NULL` safety**:
+  - Under `-DNDEBUG`, returns `{0, 0, 0, 0, NULL}` if `m == NULL`, or `{0, 0, m->row_stride, m->col_stride, NULL}` if out-of-bounds.
+  - Whenever `rows == 0 || cols == 0`, `data` is copied from `m->data` without pointer addition (safe even if `m->data == NULL` or `row_off == m->rows` / `col_off == m->cols`). When non-empty, `data` is advanced only if the computed byte offset is non-zero.
+- **Aliasing**: Shares `m->data`.
+- **Parallelism**: None (O(1)).
+- **Usage note**: Returns a plain `Mat2` view usable with **all** library functions and composable with `transposeMat2` and nested `subMat2` calls.
+
+#### `copyMat2`
+
+```c
+void copyMat2(Mat2 *dst, const Mat2 *src);
+```
+
+- **Parameters**:
+  - `dst` — destination view (at least `src->rows × src->cols`).
+  - `src` — source view copied into the top-left `src->rows × src->cols` region of `dst`.
+- **Preconditions**: `dst != NULL`, `src != NULL`, `src->rows <= dst->rows`, `src->cols <= dst->cols`. When `src->rows > 0 && src->cols > 0`, `dst->data != NULL && src->data != NULL`. `dst` must not self-overlap.
+- **Defensive release behavior**: Returns without writing if pointers are `NULL`, `src` exceeds `dst`, dimensions are zero, non-empty `data` is `NULL`, or snapshot allocation overflows/fails.
+- **Aliasing & overlap guarantees**: Safely handles **all** overlapping and disjoint `dst`/`src` buffer relationships (exact bit patterns preserved):
+  1. **Exact self-copy**: `dst->data == src->data` with matching active strides → immediate no-op.
+  2. **Disjoint accessed spans** (determined via overflow-checked `uintptr_t` byte intervals over the accessed `src->rows × src->cols` region — so disjoint sub-regions of the same allocation take the fast path):
+     - Both `col_stride == 1`: bulk or per-row `memcpy`.
+     - Both `row_stride == 1`: bulk or per-column `memcpy`.
+     - Transposed pair (`dst->col_stride == 1 && src->row_stride == 1` or vice versa): cache-blocked 32×32 padded-tile transpose.
+     - General strides: elementwise strided copy.
+  3. **Overlapping square in-place transpose** (`M == N`, `dst->data == src->data`, `dst->row_stride == src->col_stride`, `dst->col_stride == src->row_stride`): zero-allocation 32×32 blocked in-place swap.
+  4. **Overlapping same-stride shift** (both contiguous row-major with equal `row_stride >= N` or `M == 1`; or both column-major with equal `col_stride >= M` or `N == 1`): zero-allocation `memmove` (single `memmove` when densely packed; directional forward/backward row or column `memmove` otherwise).
+  5. **General complex overlap** (e.g., rectangular in-place transpose or cross-strided overlap): snapshots `src` into a contiguous temporary buffer (1024-float stack buffer for `M * N <= 1024`, otherwise `malloc`), then copies into `dst`.
+- **Parallelism**: Disjoint path (and both halves of the snapshot path) uses the shared thread pool when `(uint64_t)src->rows * src->cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements). Overlapping paths 3 and 4 execute sequentially.
+- **Usage note**: Elements of `dst` outside `[0, src->rows) × [0, src->cols)` are untouched. Ideal for materializing transposed/strided views into contiguous buffers or safely shifting sub-regions within one matrix.
+
+#### `copySubMat2`
+
+```c
+void copySubMat2(Mat2 *dst, uint32_t dst_row, uint32_t dst_col,
+                 const Mat2 *src, uint32_t src_row, uint32_t src_col,
+                 uint32_t rows, uint32_t cols);
+```
+
+- **Parameters**:
+  - `dst`, `dst_row`, `dst_col` — destination matrix and top-left target offset.
+  - `src`, `src_row`, `src_col` — source matrix and top-left source offset.
+  - `rows`, `cols` — dimensions of the sub-region to copy.
+- **Preconditions**: `dst != NULL && src != NULL`; both `[dst_row, dst_row + rows) × [dst_col, dst_col + cols)` and `[src_row, src_row + rows) × [src_col, src_col + cols)` must lie within `dst` and `src` respectively. `dst` must not self-overlap.
+- **Defensive release behavior**: Returns without writing if pointers are `NULL`, either sub-range is out-of-bounds, or `rows == 0 || cols == 0`.
+- **Aliasing & Parallelism**: Equivalent to constructing `subMat2` views and calling `copyMat2`, inheriting all overlap-safe and parallel fast paths (`MAT2_ELEMENTWISE_THREAD_MIN_WORK`).
+- **Usage note**: Convenience shorthand for block copies and in-matrix block shifts.
+
+#### `fillMat2`
+
+```c
+void fillMat2(Mat2 *m, float value);
+```
+
+- **Parameters**: `m` — target 2-D view; `value` — constant `float` written to every element.
+- **Preconditions**: `m != NULL`; `m->data != NULL` if `m->rows > 0 && m->cols > 0`; `m` must not self-overlap.
+- **Aliasing**: Writes only elements inside `m` (preserves padding and surrounding buffer memory). Preserves exact bit patterns (`-0.0f`, `NaN`, etc.).
+- **Parallelism**: SIMD fast path when `col_stride == 1`, scalar otherwise. Dispatches onto the shared thread pool when `(uint64_t)m->rows * m->cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements; `min_chunk = cols >= 128 ? 1 : 16`).
+- **Usage note**: Prefer `fillMat2` over `initMat2` for constant fills to get SIMD throughput and zero callback overhead.
+
+#### `initMat2`
+
+```c
+void initMat2(Mat2 *m, Mat2InitFn fn, void *ctx);
+```
+
+- **Parameters**:
+  - `m` — target 2-D view.
+  - `fn` — callback `float fn(uint32_t row, uint32_t col, void *ctx)`.
+  - `ctx` — opaque user pointer forwarded to `fn` (may be `NULL`).
+- **Preconditions**: `m != NULL && fn != NULL`; `m->data != NULL` if non-empty; `m` must not self-overlap.
+- **Aliasing**: Single output view. If `m->rows == 0 || m->cols == 0`, returns immediately without calling `fn`.
+- **Parallelism**: Strictly sequential in deterministic row-major order (`row = 0..rows-1`, `col = 0..cols-1`).
+- **Usage note**: Safe for stateful callbacks (e.g., passing an `Rng *` in `ctx` for reproducible random initialization).
+
+#### `initMat2Parallel`
+
+```c
+void initMat2Parallel(Mat2 *m, Mat2InitFn fn, void *ctx);
+```
+
+- **Parameters**: Same as `initMat2`.
+- **Preconditions**: Same as `initMat2`, plus `fn` **must be thread-safe** with respect to `ctx` (e.g., stateless coordinate formula or read-only `ctx`).
+- **Aliasing**: Single output view; disjoint row chunks are written concurrently by worker threads. Invokes `fn` 0 times when `rows == 0 || cols == 0`.
+- **Parallelism**: Shared thread pool when `(uint64_t)m->rows * m->cols >= MAT2_INIT_THREAD_MIN_WORK` (default `65,536` elements; `min_chunk = cols >= 128 ? 1 : 16`). Falls back inline for smaller views or `rows < 2`.
+- **Usage note**: Do not pass an unsynchronized mutable `Rng *` as `ctx`; use `initMat2` or a deterministic coordinate hash instead.
+
+---
+
+### 3.4 `Mat3` Functions
+
+#### `printMat3`
+
+```c
+void printMat3(const Mat3 *m);
+```
+
+- **Parameters**: `m` — input 3-D view to print to `stdout`.
+- **Preconditions**: `m != NULL`; valid readable `data` when non-empty.
+- **Behavior**: For each `b` in `0..m->batch-1`, prints `"[batch %u]\n"` followed by `printMat2` on `sliceMat3(m, b)`. Prints nothing if `m->batch == 0`.
+- **Aliasing**: Read-only.
+- **Parallelism**: Sequential.
+
+#### `sliceMat3`
+
+```c
+Mat2 sliceMat3(const Mat3 *m, uint32_t b);
+```
+
+- **Parameters**: `m` — parent 3-D view; `b` — batch index (`0 <= b < m->batch`).
+- **Returns**: Zero-copy `Mat2` view with `rows = m->rows`, `cols = m->cols`, `row_stride = m->row_stride`, `col_stride = m->col_stride`, and `data = m->data + (size_t)b * m->batch_stride`.
+- **Preconditions**: `m != NULL && b < m->batch`. (No release bounds check; relies on `assert`.)
+- **Aliasing**: Shares `m->data`.
+- **Parallelism**: None (O(1)).
+- **Usage note**: Returns a plain `Mat2` view usable with **all** `Mat2` library functions, even when `m` was produced by `permuteMat3` or `subMat3`.
+
+#### `transposeMat3`
+
+```c
+Mat3 transposeMat3(const Mat3 *m);
+```
+
+- **Parameters**: `m` — source 3-D view.
+- **Returns**: Zero-copy `Mat3` view with the last two dimensions (`rows`/`cols`) and strides (`row_stride`/`col_stride`) swapped; `batch` and `batch_stride` are unchanged. Equivalent to `permuteMat3(m, 0, 2, 1)`.
+- **Preconditions**: `m != NULL`.
+- **Aliasing**: Shares `m->data`.
+- **Parallelism**: None (O(1)).
+- **Usage note**: Returns a plain `Mat3` view usable with **all** `Mat3` library functions (e.g., `Q * K^T` in batched attention without copying `K`).
+
+#### `permuteMat3`
+
+```c
+Mat3 permuteMat3(const Mat3 *m, uint32_t d0, uint32_t d1, uint32_t d2);
+```
+
+- **Parameters**:
+  - `m` — source 3-D view.
+  - `d0`, `d1`, `d2` — target axis ordering from `{0, 1, 2}`, where `0 = batch`, `1 = rows`, `2 = cols`.
+- **Returns**: Zero-copy `Mat3` view whose `(batch, rows, cols)` and `(batch_stride, row_stride, col_stride)` are drawn from original axes `(d0, d1, d2)`.
+- **Preconditions**: `m != NULL`, `d0, d1, d2 < 3`, and `d0`, `d1`, `d2` pairwise distinct.
+- **Defensive release behavior**: Returns `*m` unchanged if `(d0, d1, d2)` is not a valid permutation of `{0, 1, 2}`.
+- **Aliasing**: Shares `m->data`.
+- **Parallelism**: None (O(1)).
+- **Usage note**: Returns a plain `Mat3` view usable with **all** `Mat3` library functions (and `sliceMat3` yields a valid arbitrarily-strided `Mat2` view).
+
+#### `subMat3`
+
+```c
+Mat3 subMat3(const Mat3 *m, uint32_t batch_off, uint32_t row_off,
+             uint32_t col_off, uint32_t batch, uint32_t rows, uint32_t cols);
+```
+
+- **Parameters**:
+  - `m` — parent 3-D view.
+  - `batch_off`, `row_off`, `col_off` — starting coordinates in `m`.
+  - `batch`, `rows`, `cols` — extents of the 3-D sub-view.
+- **Returns**: Zero-copy `batch × rows × cols` sub-view preserving all three strides of `m`.
+- **Preconditions**: `m != NULL`, `batch_off <= m->batch && batch <= m->batch - batch_off`, `row_off <= m->rows && rows <= m->rows - row_off`, `col_off <= m->cols && cols <= m->cols - col_off`.
+- **Defensive release & zero-dim `NULL` safety**:
+  - Under `-DNDEBUG`, returns `{0, 0, 0, 0, 0, 0, NULL}` if `m == NULL`, or `{0, 0, 0, m->batch_stride, m->row_stride, m->col_stride, NULL}` if out-of-bounds.
+  - Whenever `batch == 0 || rows == 0 || cols == 0`, keeps `data = m->data` without pointer arithmetic (safe even when `m->data == NULL` or offsets equal parent dimensions).
+- **Aliasing**: Shares `m->data`.
+- **Parallelism**: None (O(1)).
+- **Usage note**: Returns a plain `Mat3` view usable with **all** `Mat3` library functions.
+
+#### `copyMat3`
+
+```c
+void copyMat3(Mat3 *dst, const Mat3 *src);
+```
+
+- **Parameters**:
+  - `dst` — destination 3-D view (at least `src->batch × src->rows × src->cols`).
+  - `src` — source 3-D view copied into the leading `src->batch × src->rows × src->cols` region of `dst`.
+- **Preconditions**: `dst != NULL && src != NULL`, `src->batch <= dst->batch`, `src->rows <= dst->rows`, `src->cols <= dst->cols`. Valid `data` when non-empty. `dst` must not self-overlap.
+- **Defensive release behavior**: Returns without writing on `NULL` pointers, shape mismatch, zero extents, `NULL` data (non-empty), size overflow, or temp buffer allocation failure.
+- **Aliasing & overlap guarantees**: Safely handles **all** disjoint and overlapping `dst`/`src` layouts (exact float bits preserved):
+  1. **Exact self-copy**: matching `data` and active strides → immediate no-op.
+  2. **Disjoint accessed spans** (checked over accessed `B × M × N` byte spans): flattened `(batch, row)` parallel dispatch across packed bulk `memcpy`, contiguous row `memcpy`, column-major `memcpy`, 32×32 tiled transpose, or generic strided copy. (Falls back to per-slice `copyMat2` if `(uint64_t)B * M > UINT32_MAX`.)
+  3. **Single-batch overlap (`B == 1`)**: delegates directly to `copyMat2`.
+  4. **Overlapping same-stride contiguous-row 3-D shift**: both `col_stride == 1`, equal `batch_stride`, and non-overlapping row/batch packing → zero-allocation bulk `memmove` (when densely packed) or directional slice/row `memmove`.
+  5. **Overlapping disjoint-slice same-base views** (`dst->data == src->data`, equal `batch_stride`, and each slice's accessed offset span `< batch_stride`, e.g., batched in-place square transpose): delegates slice-by-slice to `copyMat2` with zero 3-D temp allocation.
+  6. **General complex 3-D overlap** (e.g., cross-batch permutation copy in-place): snapshots `src` into a contiguous temp buffer (1024-float stack buffer or `malloc`) and writes back via disjoint paths.
+- **Parallelism**: Disjoint path (and snapshot passes) flattens `B * M` logical rows onto the shared thread pool when `(uint64_t)B * M * N >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements). Direct overlapping paths run sequentially.
+- **Usage note**: Ideal for materializing `permuteMat3` views into contiguous memory or safely shifting/transposing batched tensors in place.
+
+#### `copySubMat3`
+
+```c
+void copySubMat3(Mat3 *dst, uint32_t dst_batch, uint32_t dst_row,
+                 uint32_t dst_col, const Mat3 *src, uint32_t src_batch,
+                 uint32_t src_row, uint32_t src_col, uint32_t batch,
+                 uint32_t rows, uint32_t cols);
+```
+
+- **Parameters**: Destination view & `(dst_batch, dst_row, dst_col)` offset; source view & `(src_batch, src_row, src_col)` offset; `(batch, rows, cols)` copy extents.
+- **Preconditions**: `dst != NULL && src != NULL`; both 3-D sub-regions must fit within their respective tensors; `dst` must not self-overlap.
+- **Defensive release behavior**: Returns without writing if pointers are `NULL`, either range is out-of-bounds, or any extent is `0`.
+- **Aliasing & Parallelism**: Constructs `subMat3` views and delegates to `copyMat3`.
+
+#### `fillMat3`
+
+```c
+void fillMat3(Mat3 *m, float value);
+```
+
+- **Parameters**: `m` — target 3-D view; `value` — constant `float` written to every element.
+- **Preconditions**: `m != NULL`; valid `data` when non-empty; `m` must not self-overlap.
+- **Aliasing**: Single output view; preserves exact float bit patterns and leaves out-of-view padding untouched.
+- **Parallelism**: SIMD when `col_stride == 1`, scalar otherwise. Flattens `batch * rows` onto the shared thread pool when `(uint64_t)batch * rows * cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements; falls back to per-slice `fillMat2` if `batch * rows > UINT32_MAX`).
+
+#### `initMat3`
+
+```c
+void initMat3(Mat3 *m, Mat3InitFn fn, void *ctx);
+```
+
+- **Parameters**: `m` — target 3-D view; `fn` — `Mat3InitFn` callback; `ctx` — opaque user pointer (`NULL` allowed).
+- **Preconditions**: `m != NULL && fn != NULL`; valid `data` when non-empty; `m` must not self-overlap.
+- **Aliasing**: Single output view. Invokes `fn` 0 times if any extent is `0`.
+- **Parallelism**: Strictly sequential in deterministic `(batch, row, col)` order; safe for stateful callbacks.
+
+#### `initMat3Parallel`
+
+```c
+void initMat3Parallel(Mat3 *m, Mat3InitFn fn, void *ctx);
+```
+
+- **Parameters**: Same as `initMat3`.
+- **Preconditions**: Same as `initMat3`, plus `fn` **must be thread-safe** with respect to `ctx`.
+- **Aliasing**: Single output view; disjoint `(batch, row)` chunks are written concurrently. Invokes `fn` 0 times if any extent is `0`.
+- **Parallelism**: Shared thread pool over flattened `batch * rows` chunks (or per-slice `rows` if `batch * rows > UINT32_MAX`) when `(uint64_t)batch * rows * cols >= MAT2_INIT_THREAD_MIN_WORK` (default `65,536` elements; `min_chunk = cols >= 128 ? 1 : 16`).
+
+---
+
+### 3.5 Runtime Thread-Pool Configuration
+
+#### `mat2SetNumThreads` / `mat2GetNumThreads`
+
+```c
+void mat2SetNumThreads(uint32_t num_threads);
+uint32_t mat2GetNumThreads(void);
+```
+
+- **Semantics**: Configures or queries the total thread count used by the shared thread pool, **including the calling thread** (`1` = single-threaded inline execution with zero background workers; `T >= 2` = calling thread + `T - 1` background workers).
+- **Resolution precedence**:
+  1. Non-zero `num_threads` set via `mat2SetNumThreads(n)`.
+  2. If configured count is `0` (initial state or after `mat2SetNumThreads(0)`): parses the `MAT2_NUM_THREADS` environment variable as a base-10 unsigned integer (ignored if unset, empty, or `0`).
+  3. Platform core detection:
+     - **Windows 7+**: physical core count across all processor groups via `GetLogicalProcessorInformationEx(RelationProcessorCore, ...)` (avoids SMT FMA-port contention and the 64-CPU single-group limit of `GetSystemInfo`), falling back to `GetSystemInfo`.
+     - **POSIX (macOS / Linux / BSD)**: `sysconf(_SC_NPROCESSORS_ONLN)`.
+  4. Clamped to `[1, MAT2_MAX_THREADS]` (default cap: `16`).
+- **Lifecycle**:
+  - The thread pool is initialized lazily on the first parallel-eligible matrix call and destroyed automatically at process exit (`atexit`, skipped if the pool is still busy).
+  - `mat2SetNumThreads` immediately shuts down any existing pool so the next parallel call lazily creates a pool with the new count.
+  - `mat2GetNumThreads` returns the actual active thread count (`worker_count + 1`, or `1` if single-threaded) when the pool is initialized, or the resolved target thread count beforehand.
+- **Concurrency & re-entrancy rules**:
+  - **Forbidden**: `mat2SetNumThreads` **must NOT be called concurrently** with any matrix operation.
+  - **Safe concurrent / nested matrix calls**: Parallel dispatch is guarded by a non-blocking atomic busy flag. If two caller threads invoke parallel matrix operations simultaneously (or a callback triggers a nested matrix op), the first caller uses the shared pool and concurrent/nested callers safely fall back to inline single-threaded execution without deadlock.
+
+---
+
+## 4. Header: `mat/include/mul.h`
+
+Provides BLIS-style blocked, SIMD-accelerated 2-D and batched 3-D matrix multiplication and general matrix multiply-accumulate (GEMM). Includes `utils.h`.
+
+### `mulMat2`
+
+```c
+void mulMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
+```
+
+- **Operation**: Computes `C = A * B`. Equivalent to `gemmMat2(C, A, B, 1.0f, NULL, 0.0f)`.
+- **Parameters**:
+  - `C` — output matrix (`M × N`); every element is overwritten.
+  - `A` — left operand (`M × K`).
+  - `B` — right operand (`K × N`).
+- **Preconditions**: `C != NULL && A != NULL && B != NULL`; `A->rows == C->rows`, `B->cols == C->cols`, `A->cols == B->rows`; `C` must not self-overlap.
+- **Zero-dimension / NaN protection**:
+  - If `M == 0 || N == 0`: safe no-op.
+  - If `K == 0` (with `M > 0 && N > 0`): writes `+0.0f` to every element of `C` without reading `A`, `B`, or prior `C`.
+  - Pre-existing `NaN`/`Inf` values in `C` are never read and cannot contaminate results.
+- **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias or overlap each other (e.g., `mulMat2(&C, &A, &A)` or `mulMat2(&C, &A, &At)`).
+- **Parallelism**:
+  - Panel packing (`packB`): parallelized when `(uint64_t)kc * nc >= MATMUL_PACKB_THREAD_MIN_WORK` (default `65,536`).
+  - Macro-panel compute (`M` aligned to `2 * MR`): parallelized when `(uint64_t)M * nc * kc >= MATMUL_THREAD_MIN_WORK` (default `524,288` MACs).
+  - Clear fallback (`K == 0`): parallelized when `(uint64_t)M * N >= MATMUL_EPILOGUE_THREAD_MIN_WORK` (default `524,288`).
+- **Rounding caveat**: Results may differ from a naive triple loop in the last ULP(s) due to FMA, `KC`-blocked accumulation, and multithreading.
+- **Usage note**: Works directly on row-major, padded, sub-matrix, and `transposeMat2` views for `A`, `B`, and `C`.
+
+### `gemmMat2`
+
+```c
+void gemmMat2(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
+              const Mat2 *D, float beta);
+```
+
+- **Operation**: Computes `C = alpha * A * B + beta * D`.
+- **Parameters**:
+  - `C` — output matrix (`M × N`).
+  - `A` — left operand (`M × K`).
+  - `B` — right operand (`K × N`).
+  - `alpha` — scalar multiplier for `A * B`.
+  - `D` — optional addend matrix (`M × N` when `D != NULL && beta != 0.0f`; may be `NULL`).
+  - `beta` — scalar multiplier for `D`.
+- **Preconditions**: `C != NULL && A != NULL && B != NULL`; `A->rows == C->rows`, `B->cols == C->cols`, `A->cols == B->rows`; if `D != NULL && beta != 0.0f`, `D->rows == C->rows && D->cols == C->cols`; `C` must not self-overlap.
+- **Special scalar & `NULL` rules (NaN protection)**:
+  - `M == 0 || N == 0`: safe no-op.
+  - `alpha == 0.0f` or `K == 0`: **`A` and `B` are never read** (prevents `0 * NaN` / `0 * Inf`).
+    - If `beta == 0.0f || D == NULL`: sets `C = +0.0f` without reading `C` or `D`.
+    - Otherwise: computes `C = beta * D` (if `D` is the exact same view as `C` and `beta == 1.0f`, returns immediately without touching `C`).
+  - `alpha != 0.0f && K > 0`:
+    - If `beta == 0.0f || D == NULL`: drops the `D` term (`D` and prior `C` are never read) and overwrites `C` with `alpha * A * B`.
+    - Otherwise: fuses `+ beta * D` directly into the first `pc == 0` microkernel write-back.
+- **Aliasing**:
+  - `C` and (when active) `D` must not overlap `A` or `B`. `A` and `B` may alias or overlap each other.
+  - **In-place accumulate (`D == C`)**: Permitted when `D` is the **exact same view** as `C` (`data`, `rows`, `cols`, `row_stride`, `col_stride` all equal), computing `C = alpha * A * B + beta * C`.
+  - **Partial overlap between `C` and `D`** (e.g., shifted sub-views or `D = transposeMat2(&C)`): **Undefined behavior**.
+- **Parallelism**: Same thresholds as `mulMat2` (`MATMUL_PACKB_THREAD_MIN_WORK`, `MATMUL_THREAD_MIN_WORK`, `MATMUL_EPILOGUE_THREAD_MIN_WORK`).
+- **Rounding caveat**: Same last-bit FMA/blocking/threading caveat as `mulMat2`.
+
+### `mulMat3`
+
+```c
+void mulMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
+```
+
+- **Operation**: Batched 3-D matrix multiply `C[b] = A[b] * B[b]` for `0 <= b < C->batch`. Equivalent to `gemmMat3(C, A, B, 1.0f, NULL, 0.0f)`.
+- **Parameters & Shapes**: `C` is `[B, M, N]`, `A` is `[Ba, M, K]`, `B` is `[Bb, K, N]`, with `Ba ∈ {B, 1}` and `Bb ∈ {B, 1}` (`batch == 1` broadcasts slice `0` across all `B` output slices).
+- **Preconditions, Aliasing, Parallelism, and Rounding**: Identical to `gemmMat3` with `alpha = 1.0f, D = NULL, beta = 0.0f`.
+
+### `gemmMat3`
+
+```c
+void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha,
+              const Mat3 *D, float beta);
+```
+
+- **Operation**: Batched 3-D GEMM `C[b] = alpha * A[b] * B[b] + beta * D[b]` for `0 <= b < C->batch`.
+- **Parameters & Shapes**:
+  - `C`: `[B, M, N]`.
+  - `A`: `[Ba, M, K]` with `Ba == B` or `Ba == 1`.
+  - `B`: `[Bb, K, N]` with `Bb == B` or `Bb == 1`.
+  - `D`: optional `[Bd, M, N]` (required only when `D != NULL && beta != 0.0f`) with `Bd == B` or `Bd == 1`.
+  - Any input with `batch == 1` broadcasts its single slice across all `B` output slices.
+- **Preconditions**: `C != NULL && A != NULL && B != NULL`; matching `M`, `N`, `K` and valid batch/broadcast dimensions; `C` must not self-overlap.
+- **Special scalar & `NULL` rules (NaN protection)**:
+  - `B == 0 || M == 0 || N == 0`: safe no-op.
+  - `alpha == 0.0f` or `K == 0`: `A` and `B` are never read; clears `C` if `beta == 0.0f || D == NULL`, else scales `C = beta * D` (immediate no-op if exact `D == C` and `beta == 1.0f`).
+  - `beta == 0.0f || D == NULL`: drops `D` without reading `D` or prior `C`.
+- **Aliasing**:
+  - `C` and (when active) `D` must not overlap `A` or `B`. `A` and `B` may alias or overlap each other.
+  - **In-place accumulate (`D == C`)**: Permitted only when `D` is the **exact same view** as `C` (which requires `D->batch == C->batch` and identical `data`, dims, and all three strides).
+  - **Forbidden (Undefined behavior)**:
+    - Any partial overlap between `C` and `D`.
+    - A **broadcast `D` (`D->batch == 1, C->batch > 1`) aliasing any slice of `C`** (concurrent writes to `C` race with other batches reading `D[0]`).
+- **Parallelism**: Automatically chooses among four execution strategies:
+  1. **Single batch (`B == 1`)**: delegates directly to `gemmMat2`.
+  2. **Broadcast `B` (`B->batch == 1, C->batch > 1`)**: packs shared `B` once per `(jc, pc)` block (parallel `packB` at `MATMUL_PACKB_THREAD_MIN_WORK`) and dynamically parallelizes across all `(batch, MR-strip)` pairs when `(uint64_t)B * M * nc * kc >= MATMUL_THREAD_MIN_WORK`.
+  3. **Intra-slice parallel**: selected when `slice_work = (uint64_t)M * N * K >= MAT3_INTRA_SLICE_MIN_WORK` (default `2^27` = `134,217,728` MACs) with `M >= 4 * MR`, or when `B < active_threads && slice_work >= 4 * MATMUL_THREAD_MIN_WORK && M >= 2 * MR`; loops over `b`, delegating each slice to `gemmMat2`.
+  4. **Batch-parallel**: otherwise distributes `[0, B)` across the shared thread pool when `(uint64_t)B * M * N * K >= MATMUL_THREAD_MIN_WORK` (per-chunk reusable `packB`, zero intra-slice barriers).
+  - Epilogue-only paths (`alpha == 0.0f || K == 0`) parallelize flattened `B * M` rows at `MATMUL_EPILOGUE_THREAD_MIN_WORK`.
+- **Rounding caveat**: Same last-bit FMA/blocking/threading caveat as `mulMat2`.
+- **Usage note**: Supports arbitrary `transposeMat3`, `permuteMat3`, and `subMat3` views for all operands.
+
+---
+
+## 5. Header: `mat/include/elementwise.h`
+
+Provides 2-D and batched 3-D elementwise arithmetic (`add`, `addInPlace`, `axpy`) and callback-driven unary transforms (`map`, `mapParallel`). Includes `utils.h`.
+
+### 5.1 Transform Callback
+
+```c
+typedef float (*MatMapFn)(float x, void *ctx);
+```
+
+- Shared by `mapMat2`, `mapMat2Parallel`, `mapMat3`, and `mapMat3Parallel` to compute `y = fn(x, ctx)` for every element (e.g., ReLU, sigmoid, clamp, affine bias/scale). Pass `NULL` for `ctx` when unused.
+
+---
+
+### 5.2 `Mat2` Elementwise Functions
+
+All `Mat2` elementwise functions require identical `(rows, cols)` across operands, support arbitrary positive strides (`col_stride == 1` takes SIMD fast paths for `add`/`axpy`), are safe no-ops when `rows == 0 || cols == 0`, and require non-self-overlapping output views.
+
+#### `addMat2`
+
+```c
+void addMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
+```
+
+- **Operation**: `C = A + B`.
+- **Preconditions**: `C`, `A`, `B` non-`NULL` with equal `rows` and `cols`.
+- **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
+- **Parallelism**: SIMD when `C`, `A`, and `B` all have `col_stride == 1`; scalar strided otherwise. Shared thread pool (`min_chunk = 16`) when `(uint64_t)rows * cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements).
+
+#### `addMat2InPlace`
+
+```c
+void addMat2InPlace(Mat2 *A, const Mat2 *B);
+```
+
+- **Operation**: `A += B`.
+- **Preconditions**: `A`, `B` non-`NULL` with equal `rows` and `cols`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when both have `col_stride == 1`. Shared thread pool (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+
+#### `axpyMat2`
+
+```c
+void axpyMat2(Mat2 *Y, float alpha, const Mat2 *X);
+```
+
+- **Operation**: `Y += alpha * X`.
+- **Preconditions**: `Y`, `X` non-`NULL` with equal `rows` and `cols`.
+- **Aliasing**: `Y` must not overlap `X` (internal contiguous kernels use `restrict`).
+- **Parallelism**: SIMD FMA when both have `col_stride == 1`; scalar `y += alpha * x` otherwise. Shared thread pool (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Usage note**: Unlike `gemmMat2`, `alpha == 0.0f` still evaluates `Y + 0.0f * X` on every element (standard IEEE-754 semantics).
+
+#### `mapMat2`
+
+```c
+void mapMat2(Mat2 *dst, const Mat2 *src, MatMapFn fn, void *ctx);
+```
+
+- **Operation**: `dst[i, j] = fn(src[i, j], ctx)`, evaluated sequentially in strict row-major order (`row 0..rows-1`, `col 0..cols-1`).
+- **Preconditions**: `dst`, `src`, `fn` non-`NULL`; `src->rows == dst->rows && src->cols == dst->cols`.
+- **Aliasing**:
+  - `src` is never modified unless `dst` is the **exact same view** as `src` (in-place transform supported, e.g., `mapMat2(&X, &X, relu, NULL)`).
+  - Partial overlap between `dst` and `src` (e.g., shifted sub-views or `dst = transposeMat2(&src)`) is **undefined behavior**.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Strictly sequential; safe for stateful callbacks (e.g., running accumulators or stateful transforms in `ctx`).
+
+#### `mapMat2Parallel`
+
+```c
+void mapMat2Parallel(Mat2 *dst, const Mat2 *src, MatMapFn fn, void *ctx);
+```
+
+- **Operation**: Parallel counterpart of `mapMat2` over disjoint row chunks on the shared thread pool.
+- **Preconditions**: Same as `mapMat2`, plus `fn` **must be thread-safe** with respect to `ctx` (pure math function or read-only `ctx`).
+- **Aliasing**: Disjoint `dst`/`src` or exact same view `dst == src` supported; partial overlap is **undefined behavior**.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Shared thread pool when `(uint64_t)rows * cols >= MAT2_MAP_THREAD_MIN_WORK` (default `65,536` elements; `min_chunk = cols >= 128 ? 1 : 16`). Falls back inline for smaller views or `rows < 2`.
+
+---
+
+### 5.3 `Mat3` Elementwise Functions
+
+All `Mat3` elementwise functions require matching `(rows, cols)` across operands and allow any input operand to broadcast with `batch == 1` across the output's `batch` dimension (`in->batch == out->batch || in->batch == 1`). Arbitrary positive strides are supported, zero extents are safe no-ops, and output views must not self-overlap.
+
+#### `addMat3`
+
+```c
+void addMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
+```
+
+- **Operation**: `C[b] = A[b] + B[b]` (`A->batch == 1` and/or `B->batch == 1` broadcast across `C->batch`).
+- **Preconditions**: `C`, `A`, `B` non-`NULL`; equal `rows` and `cols`; `A->batch ∈ {C->batch, 1}`, `B->batch ∈ {C->batch, 1}`.
+- **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
+- **Parallelism**: SIMD when all three have `col_stride == 1`. Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `addMat2` if `batch * rows > UINT32_MAX`).
+
+#### `addMat3InPlace`
+
+```c
+void addMat3InPlace(Mat3 *A, const Mat3 *B);
+```
+
+- **Operation**: `A[b] += B[b]` (`B->batch == 1` broadcasts across `A->batch`).
+- **Preconditions**: `A`, `B` non-`NULL`; equal `rows` and `cols`; `B->batch ∈ {A->batch, 1}`.
+- **Aliasing**: `A` must not overlap `B`.
+- **Parallelism**: SIMD when both have `col_stride == 1`. Flattened `(batch, row)` dispatch (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+
+#### `axpyMat3`
+
+```c
+void axpyMat3(Mat3 *Y, float alpha, const Mat3 *X);
+```
+
+- **Operation**: `Y[b] += alpha * X[b]` (`X->batch == 1` broadcasts across `Y->batch`).
+- **Preconditions**: `Y`, `X` non-`NULL`; equal `rows` and `cols`; `X->batch ∈ {Y->batch, 1}`.
+- **Aliasing**: `Y` must not overlap `X`.
+- **Parallelism**: SIMD FMA when both have `col_stride == 1`. Flattened `(batch, row)` dispatch (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+
+#### `mapMat3`
+
+```c
+void mapMat3(Mat3 *dst, const Mat3 *src, MatMapFn fn, void *ctx);
+```
+
+- **Operation**: `dst[b, i, j] = fn(src[b, i, j], ctx)` evaluated sequentially in strict `(batch, row, col)` order. Supports `src->batch == 1` broadcast across `dst->batch`.
+- **Preconditions**: `dst`, `src`, `fn` non-`NULL`; equal `rows` and `cols`; `src->batch ∈ {dst->batch, 1}`.
+- **Aliasing**:
+  - `src` is never modified unless `dst` is the **exact same view** as `src` (valid **only** when `src->batch == dst->batch`).
+  - Partial overlap OR a **broadcast `src` (`src->batch == 1, dst->batch > 1`) aliasing any slice of `dst`** is **undefined behavior**.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Strictly sequential; safe for stateful callbacks.
+
+#### `mapMat3Parallel`
+
+```c
+void mapMat3Parallel(Mat3 *dst, const Mat3 *src, MatMapFn fn, void *ctx);
+```
+
+- **Operation**: Parallel counterpart of `mapMat3` over flattened disjoint `(batch, row)` chunks on the shared thread pool (falls back to per-slice `mapMat2Parallel` if `batch * rows > UINT32_MAX`). Supports `src->batch == 1` broadcast.
+- **Preconditions**: Same as `mapMat3`, plus `fn` **must be thread-safe** with respect to `ctx`.
+- **Aliasing**: Same aliasing contract as `mapMat3` (exact `dst == src` valid only when `src->batch == dst->batch`; partial overlap or broadcast `src` aliasing `dst` is UB).
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Shared thread pool when `(uint64_t)batch * rows * cols >= MAT2_MAP_THREAD_MIN_WORK` (default `65,536` elements; `min_chunk = cols >= 128 ? 1 : 16`).
+
+---
+
+## 6. Optional Vendor Utilities (`vendor/`)
+
+Utilities under `vendor/` are **not compiled or linked into `libmat.a`**. They are optional standalone helpers used by the repository's example application, test suite, and benchmarks.
+
+### 6.1 `vendor/rng/rng.h` (SplitMix64 PRNG)
+
+Compile and link `vendor/rng/rng.c` alongside your application (and pass `-Ivendor/rng`). Header is C++ compatible (`extern "C"`).
+
+```c
+typedef struct Rng {
+  uint64_t state;
+} Rng;
+
+void rng_seed(Rng *rng, uint64_t seed);
+uint64_t rng_u(Rng *rng);
+float rng_f(Rng *rng);
+```
+
+- **`Rng`**: Caller-owned SplitMix64 state (`uint64_t`). Reentrant with zero global state; multiple independent streams can run concurrently on separate `Rng` instances.
+- **`rng_seed(Rng *rng, uint64_t seed)`**: Initializes `rng->state = seed`. Any 64-bit seed (including `0`) is valid.
+- **`rng_u(Rng *rng)`**: Advances `rng->state` by the 64-bit golden-ratio odd increment (`0x9E3779B97F4A7C15ULL`, full `2^64` period) and mixes it with Stafford's bijective `mix13` finalizer, returning a uniform `uint64_t`.
+- **`rng_f(Rng *rng)`**: Returns a uniform single-precision `float` in `[0.0f, 1.0f)` via `(float)(rng_u(rng) >> 40) * 0x1p-24f`, using the top 24 bits to hit all `2^24` exact IEEE-754 mantissa steps without rounding bias.
+- **Thread safety**: Independent `Rng` structs are thread-safe; sharing one `Rng` instance across threads requires external synchronization (pair with sequential `initMat2`/`initMat3`, not `initMat*Parallel`).
+
+### 6.2 `vendor/timer/timer.h` (Monotonic Wall-Clock Timer)
+
+Header-only (`-Ivendor/timer`); no `.c` file to link.
+
+```c
+static inline double timer_now_ms(void);
+```
+
+- **Returns**: Monotonic timestamp in milliseconds (`double`). Use differences (`t1 - t0`) to measure elapsed intervals; the absolute zero epoch is unspecified.
+- **Platform backend**:
+  - **Windows (`_WIN32`)**: `QueryPerformanceCounter` / `QueryPerformanceFrequency` (returns `0.0` if the query fails or frequency is `0`).
+  - **POSIX (macOS, Linux, BSD)**: `clock_gettime(CLOCK_MONOTONIC, &ts)`. On Linux glibc under strict `-std=c11`, define `-D_POSIX_C_SOURCE=200809L`.
+
+---
+
+## 7. Compile-Time Configuration Macros
+
+All macros below are evaluated **when compiling `libmat.a`** (`mat/src/**/*.c`). Override them via compiler flags (`-DMACRO=value` / `/DMACRO=value`) during library build; defining them only in application `.c` files has no effect.
+
+| Macro | Defined In | Default Value | Effect |
+|---|---|---|---|
+| `MATMUL_KC` | `mat/src/kernels/gemm_kernel.h` | `384u` | `K`-dimension blocking size for `gemmMat2`/`mulMat2` and `gemmMat3` broadcast-`B` / intra-slice modes. Sizes stack-local `packA` (`MAT2_GEMM_MAX_MR * MATMUL_KC * 4` bytes, `<= 12 KB` at default) to remain L1D-resident. |
+| `MATMUL_PACKB_MAX_BYTES` | `mat/src/kernels/gemm_kernel.h` | `(4u * 1024u * 1024u)` (4 MiB) | Maximum heap allocation budget for adaptive `nc_block` in `packB`. Small GEMMs fitting in `4096` floats use a stack buffer with zero heap allocation; OOM falls back to the stack buffer with reduced block sizes. |
+| `MATMUL_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 19)` (`524,288`) | Minimum multiply-add work (`M * nc * kc` for `Mat2`/broadcast-`B`, `B * M * N * K` for `Mat3` batch-parallel) before dispatching GEMM compute to the thread pool. Also sets the `gemmMat3` few-large-batches threshold (`4 * MATMUL_THREAD_MIN_WORK`). |
+| `MATMUL_PACKB_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 16)` (`65,536`) | Minimum `kc * nc` elements in a `B` block before parallelizing `packB` panel packing across threads. |
+| `MATMUL_EPILOGUE_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 19)` (`524,288`) | Minimum output elements (`M * N` or `B * M * N`) before parallelizing standalone clear/scale epilogues (`alpha == 0.0f` or `K == 0`). |
+| `MAT3_INTRA_SLICE_MIN_WORK` | `mat/src/mat3/mul.c` | `(1ULL << 27)` (`134,217,728`, i.e., `512³`) | Per-slice `M * N * K` threshold at which `gemmMat3` (non-broadcast `B`, `M >= 4 * MR`) switches from batch-parallel to intra-slice parallel mode (`gemmMat2` per slice) to bound L2/SLC working set and avoid heterogeneous-core tail stragglers. |
+| `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 19)` (`524,288`) | Minimum element count before parallelizing bandwidth-bound ops: `addMat*`, `addMat*InPlace`, `axpyMat*`, `fillMat*`, and disjoint `copyMat*`/`copySubMat*`. |
+| `MAT2_INIT_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 16)` (`65,536`) | Minimum element count before parallelizing `initMat2Parallel` and `initMat3Parallel`. |
+| `MAT2_MAP_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 16)` (`65,536`) | Minimum element count before parallelizing `mapMat2Parallel` and `mapMat3Parallel`. |
+| `MAT2_MAX_THREADS` | `mat/src/runtime/parallel.c` | `16` | Hard compile-time upper bound on total thread count (calling thread + workers) and internal worker-array capacity. Clamps auto-detection, `MAT2_NUM_THREADS`, and `mat2SetNumThreads()`. |
+| `MAT2_POOL_SPIN_ITERS` | `mat/src/runtime/parallel.c` | `4096` | Number of spin-pause (`yield` / `_mm_pause`) iterations performed by workers before sleeping on a condition variable and by the caller before waiting on `job_done`. |
+| `MAT2_CACHELINE` | `mat/src/runtime/parallel.c` | `128` on ARM64 (`__aarch64__` / `_M_ARM64`); `64` otherwise | Byte alignment for shared atomic counters and synchronization fields in `Mat2Pool` to eliminate false sharing. |
+| `MAT2_FORCE_RUNTIME_AVX2` | `mat/src/internal.h` | *(undefined)* | When defined while compiling `gemm_avx2.c` and `ew_avx2.c` with MSVC `/arch:AVX2`, disables `MAT2_HAVE_AVX2_STATIC` so those TUs export runtime-dispatch symbol names (`mat2GemmUkernelAvx2_6x16`, `mat2Ew*Avx2`) without colliding with `gemm_scalar.c` / `ew_scalar.c`, enabling SSE2 fallback on non-AVX2 x64 CPUs. |
+
+---
+
+## Related Documentation
+
+- [Usage.md](Usage.md) — Building, toolchains, view composition guide, and end-to-end recipes.
+- [Design.md](Design.md) — Internal architecture, SIMD microkernels, BLIS blocking, copy engine, and thread pool.
+- [Benchmarks.md](Benchmarks.md) — Benchmark suite, Apple M5 baselines, Higham numerical accuracy model, and QA workflow.

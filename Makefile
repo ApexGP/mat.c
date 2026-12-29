@@ -91,7 +91,7 @@ $(EXE): $(APP_OBJS) $(VENDOR_OBJS) $(LIB)
 
 $(BENCH_BINS): $(BIN)/%: $(OBJ)/%.o $(VENDOR_OBJS) $(LIB)
 	@mkdir -p $(@D)
-	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -lm -o $@
 
 $(TEST_BINS): $(BIN)/%: $(OBJ)/tests/%.o $(VENDOR_OBJS) $(LIB)
 	@mkdir -p $(@D)

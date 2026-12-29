@@ -1,11 +1,13 @@
 // Mat3 elementwise benchmark: add, in-place add, axpy, batch=1 broadcast,
-// constant fill, and sequential/parallel callback initialization.
+// constant fill, sequential/parallel callback initialization,
+// contiguous/transposed copy, and sequential/parallel map.
 //
 // Usage: bin/benchmark/mat3/bench_elementwise [batch] [n] [iters]
 #include "elementwise.h"
 #include "rng.h"
 #include "timer.h"
 #include "utils.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -20,6 +22,11 @@ static float coord_init3(uint32_t batch, uint32_t row, uint32_t col,
                          void *ctx) {
   (void)ctx;
   return (float)((batch * 131u + row * 31u + col) & 255u) * 0x1p-8f;
+}
+
+static float sigmoid_fn(float x, void *ctx) {
+  (void)ctx;
+  return 1.0f / (1.0f + expf(-x));
 }
 
 int main(int argc, char **argv) {
@@ -40,6 +47,7 @@ int main(int argc, char **argv) {
   Mat3 Bm = {B, n, n, n * n, n, 1, b};
   Mat3 B1 = {1, n, n, n * n, n, 1, b1};
   Mat3 C = {B, n, n, n * n, n, 1, c};
+  Mat3 AT = transposeMat3(&A);
   initMat3(&A, rng_init3, &rng);
   initMat3(&Bm, rng_init3, &rng);
   initMat3(&B1, rng_init3, &rng);
@@ -68,6 +76,10 @@ int main(int argc, char **argv) {
   RUN_EW("fill", 4, fillMat3(&C, 1.0f));
   RUN_EW("init", 4, initMat3(&C, coord_init3, NULL));
   RUN_EW("init parallel", 4, initMat3Parallel(&C, coord_init3, NULL));
+  RUN_EW("copy", 8, copyMat3(&C, &A));
+  RUN_EW("copy transpose", 8, copyMat3(&C, &AT));
+  RUN_EW("map sigmoid", 8, mapMat3(&C, &A, sigmoid_fn, NULL));
+  RUN_EW("map sigmoid par", 8, mapMat3Parallel(&C, &A, sigmoid_fn, NULL));
 
 #undef RUN_EW
 

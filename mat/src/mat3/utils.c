@@ -4,6 +4,8 @@
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 void printMat3(const Mat3 *m) {
   for (uint32_t b = 0; b < m->batch; ++b) {
@@ -57,6 +59,350 @@ Mat3 permuteMat3(const Mat3 *m, uint32_t d0, uint32_t d1, uint32_t d2) {
       .data = m->data,
   };
   return p;
+}
+
+Mat3 subMat3(const Mat3 *m, uint32_t batch_off, uint32_t row_off,
+             uint32_t col_off, uint32_t batch, uint32_t rows, uint32_t cols) {
+  assert(m != NULL);
+  if (m == NULL) {
+    Mat3 empty = {0, 0, 0, 0, 0, 0, NULL};
+    return empty;
+  }
+  assert(batch_off <= m->batch && batch <= m->batch - batch_off);
+  assert(row_off <= m->rows && rows <= m->rows - row_off);
+  assert(col_off <= m->cols && cols <= m->cols - col_off);
+  if (batch_off > m->batch || batch > m->batch - batch_off ||
+      row_off > m->rows || rows > m->rows - row_off || col_off > m->cols ||
+      cols > m->cols - col_off) {
+    Mat3 empty = {0, 0, 0, m->batch_stride, m->row_stride, m->col_stride, NULL};
+    return empty;
+  }
+  float *data = m->data;
+  if (batch > 0 && rows > 0 && cols > 0) {
+    size_t offset = (size_t)batch_off * m->batch_stride +
+                    (size_t)row_off * m->row_stride +
+                    (size_t)col_off * m->col_stride;
+    if (offset > 0)
+      data += offset;
+  }
+  Mat3 sub = {
+      .batch = batch,
+      .rows = rows,
+      .cols = cols,
+      .batch_stride = m->batch_stride,
+      .row_stride = m->row_stride,
+      .col_stride = m->col_stride,
+      .data = data,
+  };
+  return sub;
+}
+
+typedef enum {
+  COPY_MAT3_PACKED,
+  COPY_MAT3_CONTIGUOUS,
+  COPY_MAT3_COL_MAJOR,
+  COPY_MAT3_TRANSPOSED,
+  COPY_MAT3_STRIDED,
+} CopyMat3Kind;
+
+typedef struct {
+  float *dst;
+  const float *src;
+  uint32_t M;
+  uint32_t N;
+  uint32_t dst_batch_stride;
+  uint32_t dst_row_stride;
+  uint32_t dst_col_stride;
+  uint32_t src_batch_stride;
+  uint32_t src_row_stride;
+  uint32_t src_col_stride;
+  CopyMat3Kind kind;
+} CopyMat3Context;
+
+static void copyMat3FlatRows(void *context, uint32_t r0, uint32_t r1) {
+  const CopyMat3Context *c = (const CopyMat3Context *)context;
+  const uint32_t M = c->M;
+  const uint32_t N = c->N;
+
+  if (c->kind == COPY_MAT3_PACKED) {
+    mat2EwCopyContiguous(c->dst, c->src, N, r0, r1, N, N);
+    return;
+  }
+
+  uint32_t r = r0;
+  while (r < r1) {
+    uint32_t b = r / M;
+    uint32_t i0 = r % M;
+    uint32_t rem = r1 - r;
+    uint32_t step = rem < (M - i0) ? rem : (M - i0);
+    uint32_t i1 = i0 + step;
+
+    float *db = c->dst + (size_t)b * c->dst_batch_stride;
+    const float *sb = c->src + (size_t)b * c->src_batch_stride;
+    switch (c->kind) {
+    case COPY_MAT3_CONTIGUOUS:
+      mat2EwCopyContiguous(db, sb, N, i0, i1, c->dst_row_stride,
+                           c->src_row_stride);
+      break;
+    case COPY_MAT3_COL_MAJOR:
+      mat2EwCopyColMajor(db, sb, N, i0, i1, c->dst_col_stride,
+                         c->src_col_stride);
+      break;
+    case COPY_MAT3_TRANSPOSED:
+      mat2EwCopyTransposed(db, sb, N, i0, i1, c->dst_row_stride,
+                           c->dst_col_stride, c->src_row_stride,
+                           c->src_col_stride);
+      break;
+    case COPY_MAT3_STRIDED:
+      mat2EwCopyStrided(db, sb, N, i0, i1, c->dst_row_stride, c->dst_col_stride,
+                        c->src_row_stride, c->src_col_stride);
+      break;
+    case COPY_MAT3_PACKED:
+      break;
+    }
+    r += step;
+  }
+}
+
+static void copyMat3Disjoint(Mat3 *dst, const Mat3 *src) {
+  const uint32_t B = src->batch;
+  const uint32_t M = src->rows;
+  const uint32_t N = src->cols;
+  const uint64_t total_rows = (uint64_t)B * M;
+
+  if (total_rows > UINT32_MAX) {
+    for (uint32_t b = 0; b < B; ++b) {
+      Mat2 ds = sliceMat3(dst, b);
+      Mat2 ss = sliceMat3(src, b);
+      copyMat2(&ds, &ss);
+    }
+    return;
+  }
+
+  CopyMat3Kind kind;
+  uint32_t min_chunk;
+  if (dst->col_stride == 1 && src->col_stride == 1) {
+    if ((M == 1 || (dst->row_stride == N && src->row_stride == N)) &&
+        (B == 1 || (dst->batch_stride == (uint64_t)M * N &&
+                    src->batch_stride == (uint64_t)M * N))) {
+      kind = COPY_MAT3_PACKED;
+    } else {
+      kind = COPY_MAT3_CONTIGUOUS;
+    }
+    min_chunk = N >= 128u ? 1u : 16u;
+  } else if (dst->row_stride == 1 && src->row_stride == 1) {
+    kind = COPY_MAT3_COL_MAJOR;
+    min_chunk = 32u;
+  } else if ((dst->col_stride == 1 && src->row_stride == 1) ||
+             (dst->row_stride == 1 && src->col_stride == 1)) {
+    kind = COPY_MAT3_TRANSPOSED;
+    min_chunk = 32u;
+  } else {
+    kind = COPY_MAT3_STRIDED;
+    min_chunk = N >= 128u ? 1u : 16u;
+  }
+
+  CopyMat3Context cc = {
+      .dst = dst->data,
+      .src = src->data,
+      .M = M,
+      .N = N,
+      .dst_batch_stride = dst->batch_stride,
+      .dst_row_stride = dst->row_stride,
+      .dst_col_stride = dst->col_stride,
+      .src_batch_stride = src->batch_stride,
+      .src_row_stride = src->row_stride,
+      .src_col_stride = src->col_stride,
+      .kind = kind,
+  };
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_rows * N,
+                          MAT2_ELEMENTWISE_THREAD_MIN_WORK, copyMat3FlatRows,
+                          &cc);
+}
+
+void copyMat3(Mat3 *dst, const Mat3 *src) {
+  assert(dst != NULL && src != NULL);
+  if (dst == NULL || src == NULL)
+    return;
+  assert(src->batch <= dst->batch && src->rows <= dst->rows &&
+         src->cols <= dst->cols);
+  if (src->batch > dst->batch || src->rows > dst->rows || src->cols > dst->cols)
+    return;
+
+  const uint32_t B = src->batch;
+  const uint32_t M = src->rows;
+  const uint32_t N = src->cols;
+  if (B == 0 || M == 0 || N == 0)
+    return;
+
+  assert(dst->data != NULL && src->data != NULL);
+  if (dst->data == NULL || src->data == NULL)
+    return;
+
+  // Exact self-copy fast no-op.
+  if (dst->data == src->data &&
+      (B == 1 || dst->batch_stride == src->batch_stride) &&
+      (M == 1 || dst->row_stride == src->row_stride) &&
+      (N == 1 || dst->col_stride == src->col_stride)) {
+    return;
+  }
+
+  // Span both views over `B x M x N` (the accessed leading sub-region).
+  uint64_t dst_rc_off = 0, dst_max_off = 0;
+  uint64_t src_rc_off = 0, src_max_off = 0;
+  int dst_off_ok =
+      mat2_add_u64_checked((uint64_t)(M - 1u) * dst->row_stride,
+                           (uint64_t)(N - 1u) * dst->col_stride, &dst_rc_off) &&
+      mat2_add_u64_checked(dst_rc_off, (uint64_t)(B - 1u) * dst->batch_stride,
+                           &dst_max_off);
+  int src_off_ok =
+      mat2_add_u64_checked((uint64_t)(M - 1u) * src->row_stride,
+                           (uint64_t)(N - 1u) * src->col_stride, &src_rc_off) &&
+      mat2_add_u64_checked(src_rc_off, (uint64_t)(B - 1u) * src->batch_stride,
+                           &src_max_off);
+
+  uintptr_t dst_lo = 0, dst_hi = 0, src_lo = 0, src_hi = 0;
+  int disjoint = dst_off_ok && src_off_ok &&
+                 mat2_byte_span(dst->data, dst_max_off, &dst_lo, &dst_hi) &&
+                 mat2_byte_span(src->data, src_max_off, &src_lo, &src_hi) &&
+                 (dst_hi <= src_lo || src_hi <= dst_lo);
+
+  if (disjoint) {
+    copyMat3Disjoint(dst, src);
+    return;
+  }
+
+  // Single-batch overlapping view reduces directly to 2-D `copyMat2`.
+  if (B == 1) {
+    Mat2 ds = sliceMat3(dst, 0);
+    Mat2 ss = sliceMat3(src, 0);
+    copyMat2(&ds, &ss);
+    return;
+  }
+
+  // Overlapping path 1: same-stride contiguous-row 3-D shift (zero allocation).
+  if (dst->col_stride == 1 && src->col_stride == 1 &&
+      dst->batch_stride == src->batch_stride &&
+      (M == 1 ? (N <= src->batch_stride)
+              : (dst->row_stride == src->row_stride && N <= src->row_stride &&
+                 (uint64_t)M * src->row_stride <= src->batch_stride))) {
+    const uint32_t bs = src->batch_stride;
+    const uint32_t rs = src->row_stride;
+    if ((M == 1 || rs == N) && (uint64_t)M * N == bs) {
+      const uint64_t bm = (uint64_t)B * M;
+      if (bm <= (uint64_t)(SIZE_MAX / sizeof(float)) / N) {
+        memmove(dst->data, src->data, (size_t)(bm * N) * sizeof(float));
+        return;
+      }
+    }
+    const size_t row_bytes = (size_t)N * sizeof(float);
+    if ((uintptr_t)dst->data < (uintptr_t)src->data) {
+      for (uint32_t b = 0; b < B; ++b) {
+        float *db = dst->data + (size_t)b * bs;
+        const float *sb = src->data + (size_t)b * bs;
+        for (uint32_t i = 0; i < M; ++i)
+          memmove(db + (size_t)i * rs, sb + (size_t)i * rs, row_bytes);
+      }
+    } else {
+      for (uint32_t b = B; b-- > 0;) {
+        float *db = dst->data + (size_t)b * bs;
+        const float *sb = src->data + (size_t)b * bs;
+        for (uint32_t i = M; i-- > 0;)
+          memmove(db + (size_t)i * rs, sb + (size_t)i * rs, row_bytes);
+      }
+    }
+    return;
+  }
+
+  // Overlapping path 2: disjoint-slice same-base views (e.g. batched in-place
+  // square transpose). Each slice stays within [b * bs, (b + 1) * bs), so
+  // delegating slice-by-slice to `copyMat2` is exact and avoids a full 3-D
+  // temp buffer.
+  if (dst->data == src->data && dst->batch_stride == src->batch_stride &&
+      dst_off_ok && src_off_ok && dst_rc_off < dst->batch_stride &&
+      src_rc_off < src->batch_stride) {
+    for (uint32_t b = 0; b < B; ++b) {
+      Mat2 ds = sliceMat3(dst, b);
+      Mat2 ss = sliceMat3(src, b);
+      copyMat2(&ds, &ss);
+    }
+    return;
+  }
+
+  // Overlapping path 3: general complex 3-D overlap -> snapshot via temp
+  // buffer.
+  const uint64_t bm = (uint64_t)B * (uint64_t)M;
+  if (bm > (uint64_t)(SIZE_MAX / sizeof(float)) / (uint64_t)N) {
+    assert(bm <= (uint64_t)(SIZE_MAX / sizeof(float)) / (uint64_t)N);
+    return;
+  }
+  const size_t total_elems = (size_t)(bm * (uint64_t)N);
+  float stack_tmp[1024];
+  float *tmp = stack_tmp;
+  int heap_alloc = 0;
+  if (total_elems > 1024u) {
+    tmp = (float *)malloc(total_elems * sizeof(float));
+    assert(tmp != NULL);
+    if (tmp == NULL)
+      return;
+    heap_alloc = 1;
+  }
+
+  const uint64_t slice_elems = (uint64_t)M * (uint64_t)N;
+  if (slice_elems <= UINT32_MAX) {
+    Mat3 tmp_view = {
+        .batch = B,
+        .rows = M,
+        .cols = N,
+        .batch_stride = (uint32_t)slice_elems,
+        .row_stride = N,
+        .col_stride = 1,
+        .data = tmp,
+    };
+    copyMat3Disjoint(&tmp_view, src);
+    copyMat3Disjoint(dst, &tmp_view);
+  } else {
+    for (uint32_t b = 0; b < B; ++b) {
+      Mat2 ss = sliceMat3(src, b);
+      Mat2 ts = {M, N, N, 1, tmp + (size_t)b * (size_t)slice_elems};
+      copyMat2(&ts, &ss);
+    }
+    for (uint32_t b = 0; b < B; ++b) {
+      Mat2 ds = sliceMat3(dst, b);
+      Mat2 ts = {M, N, N, 1, tmp + (size_t)b * (size_t)slice_elems};
+      copyMat2(&ds, &ts);
+    }
+  }
+  if (heap_alloc)
+    free(tmp);
+}
+
+void copySubMat3(Mat3 *dst, uint32_t dst_batch, uint32_t dst_row,
+                 uint32_t dst_col, const Mat3 *src, uint32_t src_batch,
+                 uint32_t src_row, uint32_t src_col, uint32_t batch,
+                 uint32_t rows, uint32_t cols) {
+  assert(dst != NULL && src != NULL);
+  if (dst == NULL || src == NULL)
+    return;
+  assert(dst_batch <= dst->batch && batch <= dst->batch - dst_batch);
+  assert(dst_row <= dst->rows && rows <= dst->rows - dst_row);
+  assert(dst_col <= dst->cols && cols <= dst->cols - dst_col);
+  assert(src_batch <= src->batch && batch <= src->batch - src_batch);
+  assert(src_row <= src->rows && rows <= src->rows - src_row);
+  assert(src_col <= src->cols && cols <= src->cols - src_col);
+  if (dst_batch > dst->batch || batch > dst->batch - dst_batch ||
+      dst_row > dst->rows || rows > dst->rows - dst_row ||
+      dst_col > dst->cols || cols > dst->cols - dst_col ||
+      src_batch > src->batch || batch > src->batch - src_batch ||
+      src_row > src->rows || rows > src->rows - src_row ||
+      src_col > src->cols || cols > src->cols - src_col) {
+    return;
+  }
+  if (batch == 0 || rows == 0 || cols == 0)
+    return;
+  Mat3 s = subMat3(src, src_batch, src_row, src_col, batch, rows, cols);
+  Mat3 d = subMat3(dst, dst_batch, dst_row, dst_col, batch, rows, cols);
+  copyMat3(&d, &s);
 }
 
 typedef struct {

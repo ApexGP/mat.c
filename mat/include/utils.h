@@ -27,6 +27,29 @@ void printMat2(const Mat2 *m);
 // Transposed view: shares `data` with m (no copy); swaps dims and both strides.
 Mat2 transposeMat2(const Mat2 *m);
 
+// Zero-copy sub-matrix view of `rows x cols` starting at `(row_off, col_off)`.
+// Requires row_off <= m->rows, rows <= m->rows - row_off, col_off <= m->cols,
+// and cols <= m->cols - col_off.
+Mat2 subMat2(const Mat2 *m, uint32_t row_off, uint32_t col_off, uint32_t rows,
+             uint32_t cols);
+
+// Copy `src` into the top-left `src->rows x src->cols` region of `dst`.
+// Requires src->rows <= dst->rows and src->cols <= dst->cols.
+// Supports arbitrary positive strides (including padded, transposed, and
+// sub-matrix views) and handles overlapping `dst`/`src` buffers safely
+// (disjoint views use tiled/bulk fast paths and the shared thread pool;
+// same-stride shifts use zero-allocation directional memmove; square in-place
+// transpose uses blocked swaps; general overlaps snapshot via a temp buffer).
+// Output view `dst` must not have self-overlapping elements.
+void copyMat2(Mat2 *dst, const Mat2 *src);
+
+// Copy a `rows x cols` sub-matrix from `src` at `(src_row, src_col)` into
+// `dst` at `(dst_row, dst_col)`. Requires both sub-regions to lie within their
+// respective matrices (so copied sub-matrix size <= dst size).
+void copySubMat2(Mat2 *dst, uint32_t dst_row, uint32_t dst_col, const Mat2 *src,
+                 uint32_t src_row, uint32_t src_col, uint32_t rows,
+                 uint32_t cols);
+
 // Elementwise initializer callback for Mat2.
 typedef float (*Mat2InitFn)(uint32_t row, uint32_t col, void *ctx);
 
@@ -74,6 +97,26 @@ Mat3 transposeMat3(const Mat3 *m);
 // Zero-copy axis permutation. (d0, d1, d2) must be a permutation of {0, 1, 2},
 // where 0 = batch, 1 = rows, 2 = cols.
 Mat3 permuteMat3(const Mat3 *m, uint32_t d0, uint32_t d1, uint32_t d2);
+
+// Zero-copy 3-D sub-view of `batch x rows x cols` starting at
+// `(batch_off, row_off, col_off)`. Requires all sub-ranges to stay in bounds.
+Mat3 subMat3(const Mat3 *m, uint32_t batch_off, uint32_t row_off,
+             uint32_t col_off, uint32_t batch, uint32_t rows, uint32_t cols);
+
+// Copy `src` into the leading `src->batch x src->rows x src->cols` region of
+// `dst`. Requires src->batch <= dst->batch, src->rows <= dst->rows, and
+// src->cols <= dst->cols. Supports arbitrary positive strides and handles
+// overlapping `dst`/`src` buffers safely. Output view `dst` must not have
+// self-overlapping elements.
+void copyMat3(Mat3 *dst, const Mat3 *src);
+
+// Copy a `batch x rows x cols` sub-tensor from `src` at
+// `(src_batch, src_row, src_col)` into `dst` at
+// `(dst_batch, dst_row, dst_col)`. Requires both sub-regions to lie in bounds.
+void copySubMat3(Mat3 *dst, uint32_t dst_batch, uint32_t dst_row,
+                 uint32_t dst_col, const Mat3 *src, uint32_t src_batch,
+                 uint32_t src_row, uint32_t src_col, uint32_t batch,
+                 uint32_t rows, uint32_t cols);
 
 // Elementwise initializer callback for Mat3.
 typedef float (*Mat3InitFn)(uint32_t batch, uint32_t row, uint32_t col,

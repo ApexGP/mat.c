@@ -19,6 +19,12 @@
 #define MAT2_INIT_THREAD_MIN_WORK (1u << 16)
 #endif
 
+// Callback-based elementwise mapping incurs per-element indirect call cost,
+// so threading pays off earlier than pure memory-bound elementwise ops.
+#ifndef MAT2_MAP_THREAD_MIN_WORK
+#define MAT2_MAP_THREAD_MIN_WORK (1u << 16)
+#endif
+
 // Contiguous 1D SIMD row kernels shared across Mat2, Mat3, and MatN.
 void mat2EwAddContiguous(float *restrict c, const float *restrict a,
                          const float *restrict b, uint32_t N, uint32_t m0,
@@ -157,6 +163,137 @@ static inline void mat2EwFillStrided(float *c, float value, uint32_t N,
     float *cr = c + (size_t)i * c_row_stride;
     for (uint32_t j = 0; j < N; ++j)
       cr[(size_t)j * c_col_stride] = value;
+  }
+}
+
+// Overflow-checked uint64 addition helper for view element-span calculations.
+static inline int mat2_add_u64_checked(uint64_t a, uint64_t b, uint64_t *out) {
+  if (a > UINT64_MAX - b)
+    return 0;
+  *out = a + b;
+  return 1;
+}
+
+// Compute the half-open byte interval [lo, hi) spanned by elements at offsets
+// [0, max_elem_off] from `base` (inclusive of element `max_elem_off`). Uses
+// `uintptr_t` so callers can test disjointness without UB on unrelated
+// pointers. Returns 1 on success, 0 on overflow (callers should conservatively
+// treat the views as potentially overlapping).
+static inline int mat2_byte_span(const float *base, uint64_t max_elem_off,
+                                 uintptr_t *lo, uintptr_t *hi) {
+  if (max_elem_off == UINT64_MAX)
+    return 0;
+  uint64_t elem_span = max_elem_off + 1u;
+  if (elem_span > (uint64_t)UINTPTR_MAX / sizeof(float))
+    return 0;
+  uintptr_t byte_span = (uintptr_t)elem_span * sizeof(float);
+  uintptr_t start = (uintptr_t)base;
+  if (start > UINTPTR_MAX - byte_span)
+    return 0;
+  *lo = start;
+  *hi = start + byte_span;
+  return 1;
+}
+
+// Shared 2-D disjoint copy row-range helpers (reused across Mat2 and Mat3).
+static inline void
+mat2EwCopyStrided(float *dst, const float *src, uint32_t N, uint32_t m0,
+                  uint32_t m1, uint32_t dst_row_stride, uint32_t dst_col_stride,
+                  uint32_t src_row_stride, uint32_t src_col_stride) {
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *dr = dst + (size_t)i * dst_row_stride;
+    const float *sr = src + (size_t)i * src_row_stride;
+    for (uint32_t j = 0; j < N; ++j)
+      dr[(size_t)j * dst_col_stride] = sr[(size_t)j * src_col_stride];
+  }
+}
+
+static inline void mat2EwCopyContiguous(float *dst, const float *src,
+                                        uint32_t N, uint32_t m0, uint32_t m1,
+                                        uint32_t dst_row_stride,
+                                        uint32_t src_row_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (dst_row_stride == N && src_row_stride == N) {
+    size_t count = (size_t)(m1 - m0) * (size_t)N;
+    memcpy(dst + (size_t)m0 * N, src + (size_t)m0 * N, count * sizeof(*dst));
+    return;
+  }
+  const size_t row_bytes = (size_t)N * sizeof(*dst);
+  for (uint32_t i = m0; i < m1; ++i) {
+    memcpy(dst + (size_t)i * dst_row_stride, src + (size_t)i * src_row_stride,
+           row_bytes);
+  }
+}
+
+static inline void mat2EwCopyColMajor(float *dst, const float *src, uint32_t N,
+                                      uint32_t m0, uint32_t m1,
+                                      uint32_t dst_col_stride,
+                                      uint32_t src_col_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  const uint32_t rows = m1 - m0;
+  if (m0 == 0 && rows == dst_col_stride && dst_col_stride == src_col_stride) {
+    memcpy(dst, src, (size_t)rows * (size_t)N * sizeof(*dst));
+    return;
+  }
+  const size_t col_bytes = (size_t)rows * sizeof(*dst);
+  for (uint32_t j = 0; j < N; ++j) {
+    memcpy(dst + (size_t)j * dst_col_stride + m0,
+           src + (size_t)j * src_col_stride + m0, col_bytes);
+  }
+}
+
+static inline void mat2EwCopyTransposed(float *dst, const float *src,
+                                        uint32_t N, uint32_t m0, uint32_t m1,
+                                        uint32_t dst_row_stride,
+                                        uint32_t dst_col_stride,
+                                        uint32_t src_row_stride,
+                                        uint32_t src_col_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  float tile[32][33];
+  if (dst_col_stride == 1 && src_row_stride == 1) {
+    for (uint32_t ib = m0; ib < m1;) {
+      const uint32_t bi = (m1 - ib) < 32u ? (m1 - ib) : 32u;
+      for (uint32_t jb = 0; jb < N;) {
+        const uint32_t bj = (N - jb) < 32u ? (N - jb) : 32u;
+        for (uint32_t jj = 0; jj < bj; ++jj) {
+          const float *s = src + (size_t)(jb + jj) * src_col_stride + ib;
+          for (uint32_t ii = 0; ii < bi; ++ii)
+            tile[jj][ii] = s[ii];
+        }
+        for (uint32_t ii = 0; ii < bi; ++ii) {
+          float *d = dst + (size_t)(ib + ii) * dst_row_stride + jb;
+          for (uint32_t jj = 0; jj < bj; ++jj)
+            d[jj] = tile[jj][ii];
+        }
+        jb += bj;
+      }
+      ib += bi;
+    }
+  } else if (dst_row_stride == 1 && src_col_stride == 1) {
+    for (uint32_t ib = m0; ib < m1;) {
+      const uint32_t bi = (m1 - ib) < 32u ? (m1 - ib) : 32u;
+      for (uint32_t jb = 0; jb < N;) {
+        const uint32_t bj = (N - jb) < 32u ? (N - jb) : 32u;
+        for (uint32_t ii = 0; ii < bi; ++ii) {
+          const float *s = src + (size_t)(ib + ii) * src_row_stride + jb;
+          for (uint32_t jj = 0; jj < bj; ++jj)
+            tile[ii][jj] = s[jj];
+        }
+        for (uint32_t jj = 0; jj < bj; ++jj) {
+          float *d = dst + (size_t)(jb + jj) * dst_col_stride + ib;
+          for (uint32_t ii = 0; ii < bi; ++ii)
+            d[ii] = tile[ii][jj];
+        }
+        jb += bj;
+      }
+      ib += bi;
+    }
+  } else {
+    mat2EwCopyStrided(dst, src, N, m0, m1, dst_row_stride, dst_col_stride,
+                      src_row_stride, src_col_stride);
   }
 }
 

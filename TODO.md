@@ -30,6 +30,11 @@
   - `initMat{2,3}(m, fn, ctx)`：严格单线程行优先确定性回调初始化（安全透传 `Rng *` 等有状态上下文，`libmat.a` 保持零 `vendor/rng` 依赖）；
   - `initMat{2,3}Parallel(m, fn, ctx)`：面向无状态/线程安全回调的并行版本（阈值 `MAT2_INIT_THREAD_MIN_WORK = 2¹⁶`），实测 `Mat2 4096²` 提速 **4.8×**（41.7 GB/s）、`Mat3 [64,512,512]` 提速 **7.7×**（44.4 GB/s）；
   - `main.c`、全部 `benchmark/{mat2,mat3}/*.c` 与 `tests/test_mat{,3}.c` 已统一迁至新接口（`bench_elementwise` 同步纳入 `fill`/`init`/`init parallel` 吞吐测量）。
+- [x] 高效矩阵 / 子矩阵复制接口（`utils.h` + `ew_kernel.h` + `mat{2,3}/utils.c`）：
+  - 新增 `subMat{2,3}`、`copyMat{2,3}`（支持 `src <= dst` 尺寸约束，仅覆写目标前导/子区域）与 `copySubMat{2,3}`，含无溢出越界防御、零维及 `NULL` 空视图 UBSan 安全保护与精确自复制 O(1) 空操作；
+  - 基于 `uintptr_t` 溢出安全字节区间精确判定重叠：不相交路径走多线程批量 `memcpy`、列并行列优先复制、32×32（`tile[32][33]` 防 bank 冲突）缓存分块转置复制；重叠路径按场景无分配处理方阵原地分块转置与同步长方向性 `memmove`，复杂异构重叠走栈/堆快照中转（`<= 1024` 栈上零分配）；Apple M5 实测 `copyMat2 4096²` 达 **113.6 GB/s**（转置 **52.4 GB/s**）、`copyMat3 [64,512,512]` 达 **137.9 GB/s**（转置 **69.9 GB/s**）。
+- [x] 逐元素函数映射接口（`elementwise.h` + `mat{2,3}/elementwise.c`）：
+  - 新增共享回调类型 `MatMapFn(float x, void *ctx)` 与 `mapMat{2,3}`（严格顺序、支持有状态 `ctx`）/ `mapMat{2,3}Parallel`（阈值 `MAT2_MAP_THREAD_MIN_WORK = 2¹⁶`），`src` 为 `const` 不改动原值（同时支持严格 `dst == src` 原地变换及 `Mat3` 的 `src->batch == 1` 广播）；实测 `sigmoid` 下 `mapMat2Parallel 4096²` 提速 **3.7×**（6.42 ms）、`mapMat3Parallel [64,512,512]` 提速 **5.7×**（4.13 ms）；`Makefile` 基准链接规则补齐 `-lm`。
 
 ### 性能
 - [x] `-O2` + i-k-j + `restrict` 行指针（512² 约 5.3x）
@@ -79,6 +84,8 @@
 - [x] elementwise 测试：连续/padding、转置 C、转置 A、原地加、axpy（FMA 容差）、1536² 多线程，全部通过
 - [x] gemm/流式/线程池测试：α/β 组合、D==C、D^T、C^T、超大 Bᵀ（36 MB）流式、池复用计数、并发重入，全部通过
 - [x] 大数值与多块累加精度测试（`tests/test_mat.c`、`tests/test_mat3.c`）：引入 Higham 逐元素后向误差界，覆盖 `±1e3`/`±1e5` 大数值、全正 `[500,1500]` 线性累加、大幅正负抵消、跨量级混合、`1e-18` 极小数、可精确表示大整数按位零误差校验，以及原未覆盖的多 `pc` 块（`K > 384` / `K > 256`）、多 `jc` 流式分块（`N = 2800` / `N = 400`）、全秩 `1024³` 与 `Mat3` Mode 3 `slice_saturates >= 2²⁷`（`[3,512,512]`）路径，连同 `fillMat*`/`initMat*`/`initMat*Parallel` 单元测试与 6 线程并发重入测试已全量通过 `-O3`/`-Wpedantic`、ASan+UBSan、TSan、`x86_64` 交叉编译与 C++17 链接校验
+- [x] 复制与映射全边界测试（`tests/test_mat.c`、`tests/test_mat3.c`）：覆盖 `subMat*`/`copyMat*`/`copySubMat*` 零维与 `NULL` 空视图、`src < dst` 哨兵保护、IEEE-754 位模式（`-0.0f`/`NAN`/次正规）、全布局大矩阵多线程复制、8 方向同矩阵重叠偏移、未使用尾部重叠、方阵原地转置与矩形/异步长/轴置换栈堆快照重叠；覆盖 `mapMat*`/`mapMat*Parallel` 的 `z0 = sigmoid(a0)` 源矩阵 `memcmp` 不可变性、`ctx` 传参、广播、顺序遍历、原地变换、`subMat{2,3}` 与 `mul`/`gemm`/`add`/`axpy`/`map`/`fill`/`init` 视图组合（含转置与 `permuteMat3` 嵌套）外围哨兵保护，以及 6 线程并发重入，全部通过 `-O3`/`-Wpedantic`/ASan+UBSan/TSan/`x86_64` 交叉编译与 C++17 链接校验
+- [x] 文档体系完善（`README.md` + `docs/{Usage,API,Design,Benchmarks}.md`）：扩充工具链指南、零拷贝视图组合说明与 5 套 C11/C++17 实战 Cookbook（全部示例代码经 `-std=c11`/`-std=c++17 -Wpedantic` 语法校验）、补齐全部 34 个公开函数与 13 个编译宏的完整 `API.md`、深度架构与并发原理 `Design.md`，以及 Apple M5 性能基线与 Higham 数值精度/QA 指南 `Benchmarks.md`
 
 ## 待办
 
