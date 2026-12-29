@@ -58,12 +58,12 @@ mat/
     ├── kernels/
     │   ├── gemm_kernel.h             # GEMM tuning macros, Mat2GemmArch, packB scratch API
     │   ├── gemm_neon.c               # ARM64 NEON 8x12 microkernel + 4x4 transpose packers
-    │   ├── gemm_avx2.c               # x86-64 AVX2+FMA 6x16 microkernel (static or runtime)
+    │   ├── gemm_avx2.c               # x86-64 AVX2+FMA 6x16 microkernel (compiler-split K-loop) + mat2GemmPack{A,B}Avx2_* packers
     │   ├── gemm_scalar.c             # Portable 4x8 fallback, generic packers, packB scratch, arch select
-    │   ├── ew_kernel.h               # Elementwise/copy thresholds, byte-span overlap, strided/copy/transpose
-    │   ├── ew_neon.c                 # ARM64 NEON 16-float/iter contiguous 1D kernels
-    │   ├── ew_avx2.c                 # x86-64 AVX2+FMA 32-float/iter contiguous 1D kernels
-    │   └── ew_scalar.c               # Portable scalar + runtime AVX2 dispatch / GCC ELF target_clones
+    │   ├── ew_kernel.h               # Elementwise/NT/transpose thresholds & gate, byte-span overlap, strided/copy helpers
+    │   ├── ew_neon.c                 # ARM64 NEON 16-float/iter 1D kernels (NT stnp), 4x4 2D & in-place square transpose
+    │   ├── ew_avx2.c                 # x86-64 AVX2+FMA 32-float/iter 1D kernels (NT stream), 8x8 2D & in-place square transpose
+    │   └── ew_scalar.c               # Portable scalar 1D + 32x33 transpose + runtime AVX2 dispatch / GCC ELF target_clones
     ├── mat2/
     │   ├── mul_internal.h            # Internal mat2Clear / mat2Scale shared with mat3/ (and future matn/)
     │   ├── utils.c                   # print, transpose, sub, overlap-safe copy, fill, init
@@ -193,11 +193,12 @@ View operations are pure O(1) value transforms on the descriptor:
 Internally, every kernel classifies a view into one of three stride regimes:
 
 - **Row-major (`col_stride == 1`)**: takes contiguous SIMD row kernels
-  (`ew_neon`/`ew_avx2`), fast `packB` row copies, 4×4 NEON transposed `packA`,
-  and bulk `memcpy` in `copyMat*`.
+  (`ew_neon`/`ew_avx2`, with optional non-temporal streaming stores), fast
+  `packB` row copies, SIMD-transposed `packA` (4×4 NEON / 6×8 AVX2), and bulk
+  `memcpy` or NT copy in `copyMat*`.
 - **Column-major / transposed (`row_stride == 1`)**: takes fast `packA` column
-  copies, 4×4 NEON transposed `packB`, column-parallel `memcpy`, and 32×32
-  blocked transposes.
+  copies, SIMD-transposed `packB` (4×4 NEON / 8×8 AVX2), column-parallel
+  `memcpy`/NT copy, and 32×32 SIMD-blocked transposes.
 - **Arbitrary strided (`row_stride > 1 && col_stride > 1`)**: produced e.g. by
   `sliceMat3(permuteMat3(...))`; handled seamlessly by generic packing,
   `mat2GemmStoreTileGeneric`, and strided elementwise/copy fallbacks.
@@ -334,9 +335,9 @@ while cutting `C` read-modify-write traffic and thread-pool barrier count by
 
 | Architecture | Tile (`MR x NR`) | Register Allocation | K-Unroll | Packers | Selection |
 |---|---|---|---|---|---|
-| ARM64 NEON (`gemm_neon.c`) | `8 x 12` | 24 acc + 2 A + 3 B = **29 / 32** `v` regs | 4× + prefetch | NEON 4×4 transpose (`packA`/`packB`) | Compile-time (`__aarch64__ \|\| _M_ARM64`) |
-| x86-64 AVX2+FMA (`gemm_avx2.c`) | `6 x 16` | 12 acc + 2 B + 1 A bcast = **15 / 16** `ymm` regs | 4× | Generic (`memcpy` fast path on `packB`) | Static (`-mavx2 -mfma` / `/arch:AVX2`) or runtime dispatch |
-| Portable Scalar (`gemm_scalar.c`) | `4 x 8` | Stack `acc[4*8]` (32 floats) | 1× | Generic | Fallback when NEON/AVX2 unavailable |
+| ARM64 NEON (`gemm_neon.c`) | `8 x 12` | 24 acc + 2 A + 3 B = **29 / 32** `v` regs | 4× + prefetch | NEON 4×4 transpose (`mat2GemmPackANeon8` / `mat2GemmPackBNeon12`) | Compile-time (`__aarch64__ \|\| _M_ARM64`) |
+| x86-64 AVX2+FMA (`gemm_avx2.c`) | `6 x 16` | 12 acc + 2 B + 1 A bcast = **15 / 16** `ymm` regs | 4× + prefetch (GCC/Clang); 1× (MSVC) | AVX2 6×8 / 8×8 transpose (`mat2GemmPackAAvx2_6` / `mat2GemmPackBAvx2_16`) | Static (`-mavx2 -mfma` / `/arch:AVX2`) or runtime dispatch |
+| Portable Scalar (`gemm_scalar.c`) | `4 x 8` | Stack `acc[4*8]` (32 floats) | 1× | Generic (`memcpy` fast path on `packB`) | Fallback when NEON/AVX2 unavailable |
 
 #### ARM64 NEON `8x12` (`mat/src/kernels/gemm_neon.c`)
 
@@ -379,11 +380,54 @@ while cutting `C` read-modify-write traffic and thread-pool barrier count by
 
 #### x86-64 AVX2+FMA `6x16` (`mat/src/kernels/gemm_avx2.c`)
 
-- **Zero-spill YMM layout:** 6 rows × 2 `__m256` vectors = 12 accumulators
-  (`c00..c51`), 2 B vectors (`b0, b1`), and 1 reused broadcast A register
-  (`_mm256_broadcast_ss`) = 15/16 YMM registers, 4× K-unrolled (`pa += 24`,
-  `pb += 64`) with `_mm256_fmadd_ps`. Uses the same `MAT2_NOINLINE` edge-tile
-  pattern (`MAT2_ALIGN(32) float tmp[6 * 16]`) and omits `restrict` on `c`/`d`.
+- **Zero-spill YMM layout & compiler-split K-loop:** 6 rows × 2 `__m256`
+  vectors = 12 accumulators (`c00..c51`), 2 B vectors (`b0, b1`), and 1 reused
+  broadcast A register (`_mm256_broadcast_ss`) = 15/16 YMM registers with
+  `_mm256_fmadd_ps`. The hot K-loop is specialized by compiler:
+  - **GCC / Clang (`!defined(_MSC_VER) || defined(__clang__)`):** Prefetches
+    the 6 rows of `C` (when `accumulate`) or `D` (when `has_d`) via
+    `_mm_prefetch(..., _MM_HINT_T0)` before the K-loop, then runs a 4×
+    K-unrolled main loop (`pa += 24`, `pb += 64`) issuing
+    `_mm_prefetch(pb + 128, _MM_HINT_T0)` and `_mm_prefetch(pa + 48,
+    _MM_HINT_T0)` once per 4 steps (8 `k`-steps ahead).
+  - **MSVC (non-Clang, `defined(_MSC_VER) && !defined(__clang__)`):** Switches
+    to a **1× single-step loop** (`pa += 6`, `pb += 16`, 24 instructions/step,
+    0 stack spills) and omits software prefetches. MSVC 19.x's instruction
+    scheduler aggressively hoists B loads across manually unrolled `k`-steps,
+    exhausting the 16-register YMM file and spilling 8/12 accumulators to the
+    stack (40 YMM spills per 4-step iteration).
+- **Dedicated AVX2 packers (mounted in both `MAT2_HAVE_AVX2_STATIC` and
+  `MAT2_HAVE_AVX2_RUNTIME` via `mat2GemmSelectArch`):**
+  - `mat2GemmPackAAvx2_6`: For row-major full panels (`mr == 6 && a_col_stride
+    == 1`), `avx2_store_a6_8cols` performs an in-lane 6×8 transpose (8
+    `k`-columns -> 48 contiguous floats) via `_mm256_unpack{lo,hi}_ps` +
+    `_mm256_shuffle_ps`, emitting 12 non-overlapping 128-bit `_mm_storeu_ps`
+    stores (peak `<= 8/16` YMM; folds `alpha` via `_mm256_mul_ps` only when
+    `alpha != 1.0f`). For col-major full panels (`mr == 6 && a_row_stride ==
+    1`), copies 4 floats with 128-bit `_mm_loadu_ps`/`_mm_storeu_ps` plus 2
+    scalar floats (`col[4]`, `col[5]`) rather than an 8-float YMM load so
+    tightly packed `pad == 0` buffers never read past the end of `A`. Partial
+    tiles (`mr < 6`) and arbitrary strides zero-pad unused lanes to `MR = 6`.
+  - `mat2GemmPackBAvx2_16`: For row-major full panels (`nr == 16 &&
+    b_col_stride == 1`), runs a 4-way K-unrolled 2×YMM copy (`64` floats per 4
+    `k`-steps) with a 1-row YMM tail. For col-major full panels (`nr == 16 &&
+    b_row_stride == 1`), runs two in-register 8×8 AVX2 transposes
+    (`avx2_transpose_8x8_to_packb16`, `128` floats per 8 `k`-steps) structured
+    as two 4-row halves before `_mm256_permute2f128_ps` so peak live usage
+    stays `<= 10/16` YMM (preventing MSVC register spills). Partial row-major
+    tiles (`nr < 16 && b_col_stride == 1`) vectorize the first 8 floats when
+    `nr >= 8`, then scalar-copy and zero-pad to `NR = 16`.
+- **`MAT2_NOINLINE` edge-tile isolation & `MAT2_AVX2_EXIT()`:** Uses the same
+  `MAT2_NOINLINE` edge-tile pattern (`gemmUkernelAvx2_6x16Edge`,
+  `MAT2_ALIGN(32) float tmp[6 * 16]`) and non-`restrict` `c`/`d` aliasing
+  safety as NEON. Crucially, `gemmUkernelAvx2_6x16Edge` executes
+  `MAT2_AVX2_EXIT()` (`_mm256_zeroupper()` on runtime-dispatched non-Clang
+  MSVC) *before* calling the scalar TU's `mat2GemmStoreTileGeneric`,
+  eliminating AVX-to-SSE state-transition stalls across the TU boundary (all
+  other runtime AVX2 entry points—`mat2GemmPackAAvx2_6`,
+  `mat2GemmPackBAvx2_16`, and the full-tile return path of
+  `mat2GemmUkernelAvx2_6x16`—likewise execute `MAT2_AVX2_EXIT()` before
+  returning).
 - **Static vs. runtime dispatch (`mat/src/internal.h`):**
   - *Static (`MAT2_HAVE_AVX2_STATIC`):* Active when built with `-mavx2 -mfma`
     (GCC/Clang) or `/arch:AVX2` (MSVC, which implies FMA3 without defining
@@ -400,14 +444,16 @@ while cutting `C` read-modify-write traffic and thread-pool barrier count by
       `(_xgetbv(0) & 0x6) == 0x6` (confirming the OS saves XMM+YMM state on
       context switches), and `__cpuidex(regs, 7, 0)` (AVX2 EBX bit 5), cached
       via `_InterlockedExchange`. Runtime-dispatched MSVC AVX2 entry points
-      execute `_mm256_zeroupper()` before returning to prevent AVX-to-SSE state
-      transition stalls in non-AVX2 callers.
+      execute `MAT2_AVX2_EXIT()` (`_mm256_zeroupper()`) before returning or
+      calling into non-AVX2 scalar TUs to prevent AVX-to-SSE state transition
+      stalls.
     - **`MAT2_FORCE_RUNTIME_AVX2`:** Allows MSVC builds to compile *only*
       `gemm_avx2.c` and `ew_avx2.c` with `/arch:AVX2 /DMAT2_FORCE_RUNTIME_AVX2`
       (suppressing warning `C4752` for AVX2 intrinsics in non-`/arch:AVX2` TUs)
       while keeping the rest of the binary SSE2-compatible and preventing
       symbol collisions between `ew_avx2.c` (exporting `mat2Ew*Avx2`) and
-      `ew_scalar.c` (exporting `mat2Ew*Contiguous`).
+      `ew_scalar.c` (exporting `mat2Ew*Contiguous`, `mat2EwCopyTransposed`,
+      and `mat2EwTransposeSquareInPlaceBlockRow`).
 
 #### Portable Scalar `4x8` & `MAT2_SIMD`
 
@@ -416,8 +462,8 @@ When neither NEON nor static AVX2 is active, `gemm_scalar.c` compiles
 backend and the runtime fallback on x86-64 CPUs lacking AVX2+FMA. For scalar
 1-D elementwise fallbacks (`ew_scalar.c`), `MAT2_SIMD` expands to
 `__attribute__((target_clones("arch=x86-64-v3", "default")))` strictly on GCC
-ELF x86/x86-64 builds (omitted on Clang, MinGW PE/COFF, and macOS Mach-O where
-GNU IFUNC `target_clones` is unsupported).
+ELF x86/x86-64 builds (omitted on Clang, MinGW PE/COFF, macOS Mach-O, and GCC
+ASan/TSan builds where GNU IFUNC `target_clones` is unsupported or restricted).
 
 ### Epilogue Fusion
 
@@ -433,10 +479,18 @@ Epilogue blending is fused directly into the microkernel tile write-back:
   Accumulates `C += acc` into the partial results written on `pc == 0`.
 - **Degenerate `alpha == 0` or `K == 0`:**
   Never reads `A` or `B`; dispatches to `mat2Clear`/`mat2Scale` (or
-  `clearMat3`/`scaleMat3`). `mat2Scale`/`scaleMat3` detect identical views
-  (`mat*SameView(C, D)`) to select in-place scaling—and return immediately in
-  O(1) when `in_place && beta == 1.0f`—threading above
-  `MATMUL_EPILOGUE_THREAD_MIN_WORK` (`2^19` elements).
+  `clearMat3`/`scaleMat3`). `mat2Scale`/`scaleMat3` detect identical views via
+  `mat2SameView(C, D)` / `mat3SameView(C, D)` to select in-place scaling—and
+  return immediately in O(1) when `in_place && beta == 1.0f`—threading with
+  adaptive `min_chunk = cols >= 128 ? 1 : 16` above
+  `MATMUL_EPILOGUE_THREAD_MIN_WORK` (`2^19` elements) and enabling NT streaming
+  stores on out-of-place/clear runs above `MAT2_EW_NT_MIN_WORK`. Both
+  `mat2SameView` and `mat3SameView` **exempt strides on degenerate dimensions**
+  (`batch == 1`, `rows == 1`, or `cols == 1`) from equality checks: because an
+  index along a size-1 axis is always `0`, differing unused strides still map
+  the exact same addresses, ensuring aliased length-1 views take the in-place
+  (or O(1) no-op) path rather than invoking out-of-place `restrict` scale
+  kernels.
 
 ---
 
@@ -551,19 +605,77 @@ Two subtle properties make this test both fast and strictly sound:
 
 | Layout Condition | `Mat2` Path | `Mat3` Path | Chunking & Kernel Detail |
 |---|---|---|---|
-| Packed row-major (`cs == 1`, `rs == N`, and `bs == M*N` for `Mat3`) | `mat2EwCopyContiguous` | `COPY_MAT3_PACKED` | Collapses entire `[m0, m1)` chunk into a **single `memcpy`** (`min_chunk = N >= 128 ? 1 : 16`) |
-| Padded row-major (`cs == 1`) | `mat2EwCopyContiguous` | `COPY_MAT3_CONTIGUOUS` | Row-parallel per-row `memcpy` (`min_chunk = N >= 128 ? 1 : 16`) |
-| Column-major (`rs == 1`, both views) | `copyMat2ColMajorCols` (column-parallel over `[0, N)`) | `COPY_MAT3_COL_MAJOR` (`mat2EwCopyColMajor`) | Packed cols/slices collapse to single `memcpy`; padded cols do per-column `memcpy` (`Mat2`: `M >= 128 ? 1 : 16`; `Mat3`: `32`) |
-| Cross-layout transpose (`dst.cs==1 && src.rs==1` or vice versa) | `mat2EwCopyTransposed` | `COPY_MAT3_TRANSPOSED` | 32×32 cache-blocked transpose (`min_chunk = 32`) using stack `float tile[32][33]` |
+| Packed row-major (`cs == 1`, `rs == N`, and `bs == M*N` for `Mat3`) | `mat2EwCopyContiguous` | `COPY_MAT3_PACKED` | Collapses entire `[m0, m1)` chunk into a **single `memcpy`** (or flattened 1-D `mat2EwCopyNtContiguous` stream when `use_nt == 1`; `min_chunk = N >= 128 ? 1 : 16`) |
+| Padded row-major (`cs == 1`) | `mat2EwCopyContiguous` | `COPY_MAT3_CONTIGUOUS` | Row-parallel per-row `memcpy` or `mat2EwCopyNtContiguous` when `use_nt == 1` (`Mat3` non-packed also requires `M*N >= MAT2_EW_SLICE_NT_MIN_ELEMS`; `min_chunk = N >= 128 ? 1 : 16`) |
+| Column-major (`rs == 1`, both views) | `copyMat2ColMajorCols` (column-parallel over `[0, N)`) | `COPY_MAT3_COL_MAJOR` (`mat2EwCopyColMajor`) | Packed cols/slices collapse to single `memcpy` (or NT stream on `Mat2`); padded cols do per-column `memcpy` (`Mat2`: `M >= 128 ? 1 : 16`; `Mat3`: `32`) |
+| Cross-layout transpose (`dst.cs==1 && src.rs==1` or vice versa) | `mat2EwCopyTransposed` (`min_chunk = 32`) | `COPY_MAT3_TRANSPOSED` (`copyMat3TransposedBatches` if `B >= threads`, else `copyMat3FlatRows`) | ISA-dispatched `32×32` (`MAT2_TRANSPOSE_TILE`) SIMD transpose (`ew_neon`/`ew_avx2`, NT stores above `2^22`) or scalar `tile[32][33]` (`ew_scalar`) |
 | Arbitrary strided | `mat2EwCopyStrided` | `COPY_MAT3_STRIDED` | Scalar element copy (`min_chunk = N >= 128 ? 1 : 16`) |
 
-**Why `tile[32][33]`?** In `mat2EwCopyTransposed` and
-`copyMat2InPlaceSquareTranspose`, a 32-float row stride is 128 bytes (a power
-of two). Reading column `ii` across `tile[0..31][ii]` hits the exact same L1
-cache sets and SRAM banks on every access, causing severe bank conflicts and
-load/store-forwarding stalls. Padding the inner dimension to `33` shifts each
-row by 4 bytes, spreading column accesses evenly across cache banks while
-keeping both source reads and destination writes strictly unit-stride.
+#### ISA-Dispatched 2-D SIMD Transpose & Parallel In-Place Square Transpose
+
+- **Disjoint 2-D transpose (`mat2EwCopyTransposed`):** Dispatched per ISA across
+  `MAT2_TRANSPOSE_TILE = 32` blocks for both `(dst.cs == 1 && src.rs == 1)` and
+  `(dst.rs == 1 && src.cs == 1)` layouts. All backends use pure bit-movement
+  instructions (no FP arithmetic), strictly preserving exact IEEE-754 bit
+  patterns (`-0.0f`, subnormals, quiet NaN payloads). Disjoint transpose sets
+  `use_nt = (total_work >= MAT2_TRANSPOSE_NT_MIN_WORK)` (`2^22` = 4M floats =
+  16 MB/buf, where two-buffer `src + dst = 32 MB` already evicts L2/L3):
+  - **ARM64 NEON (`ew_neon.c`):** Below 4M floats (`!use_nt`), full `32×32`
+    tiles run `neon_transpose_32x32_direct`—a **zero-buffer** direct 4×4
+    in-register transpose (`vtrn{1,2}q_f32` + `vzip{1,2}q_f64`) that halves L1
+    load/store port traffic and preserves L2 cache residency. At `>= 4M` floats
+    (`use_nt`) or on partial edge tiles, transposes into a 64B-aligned
+    `float buf[32 * 32]` (`neon_transpose_to_buf32`) and flushes via
+    `neon_copy_from_buf32`; when destination stride is a multiple of 32 floats,
+    leading columns/rows are peeled so full `32×32` tiles align to **128B cache
+    lines**, streaming 32-float rows via `neon_store_nt_row32` -> true 32B
+    `stnp %q0, %q1` pairs (`neon_stream_store_16`).
+  - **x86-64 AVX2 (`ew_avx2.c`, static or runtime `mat2EwCopyTransposedAvx2`):**
+    Runs in-register 8×8 AVX2 transposes (`avx2_transpose_8x8_to_buf`, split
+    into two 4-row halves to keep peak live registers `<= 10/16` YMM and avoid
+    MSVC stack spills) into a 64B-aligned `float buf[32 * 32]`. When `use_nt`,
+    peels leading columns/rows (when destination stride is a multiple of 16
+    floats) to align full `32×32` tiles to **64B cache lines** (even on
+    16B-aligned `malloc` buffers), streams 4×YMM (128B = two full x86 cache
+    lines) per tile row via `_mm256_stream_ps` when 64B-aligned, and emits a
+    single `_mm_sfence()` before returning.
+  - **Portable Scalar (`ew_scalar.c`):** Retains stack `float tile[32][33]`
+    (`MAT2_TRANSPOSE_TILE x (MAT2_TRANSPOSE_TILE + 1)`). A 32-float row stride
+    is 128 bytes (a power of two), so column reads across `tile[0..31][ii]`
+    would repeatedly collide on the same L1 cache sets and SRAM banks; padding
+    to `33` shifts each row by 4 bytes to eliminate bank conflicts and
+    store-forwarding stalls while keeping source reads and destination writes
+    unit-stride.
+- **Parallel in-place square transpose (`copyMat2InPlaceSquareTranspose`):**
+  For contiguous (`cs == 1`, or col-major `rs == 1` normalized by swapping
+  `rs <-> cs`) square `N × N` matrices, partitions into
+  `num_blocks = ceil(N / 32)` tile rows and dispatches
+  `num_pairs = (num_blocks + 1) / 2` **symmetric block-row pairs** via
+  `copyMat2InPlaceSquarePairs` (`min_chunk = 1`, threaded on `N * N` above
+  `MAT2_ELEMENTWISE_THREAD_MIN_WORK`). Pairing `(br1 = k, br2 = num_blocks - 1
+  - k)` balances the linearly decreasing upper-triangular workload (`1`
+  diagonal tile + `num_blocks - 1 - br` off-diagonal swaps) into uniform
+  ~`num_blocks`-tile work units with strictly disjoint memory accesses. Each
+  block row calls the ISA-dispatched `mat2EwTransposeSquareInPlaceBlockRow`
+  (NEON 4×4 or AVX2 8×8 dual `buf_a`/`buf_b[32 * 32]` staging with regular
+  stores, or scalar `tile_a`/`tile_b[32][33]`); arbitrary strided squares use
+  zero-allocation blocked `32×32` scalar swaps.
+- **`Mat3` batch vs. intra-slice transpose parallelism (`mat/src/mat3/utils.c`):**
+  - Disjoint `COPY_MAT3_TRANSPOSED` checks `B >= mat2ActiveThreads()`: when
+    true, dispatches **batch-parallel** via `copyMat3TransposedBatches`
+    (`min_chunk = 1` over `[0, B)`), running `mat2EwCopyTransposed` on whole
+    slices `[0, M)` so alignment peeling and `32×32` tiling stay unfragmented;
+    otherwise falls back to flattened row-parallel `copyMat3FlatRows`
+    (`min_chunk = 32`) so all cores cooperate on few large slices.
+  - Overlapping Path 4 (disjoint-slice same-base views, e.g., batched in-place
+    square transpose) adapts similarly: when
+    `slice_work = M * N < MAT2_ELEMENTWISE_THREAD_MIN_WORK` or
+    `B >= mat2ActiveThreads()`, dispatches batches in parallel via
+    `copyMat3DisjointSlices` (`min_chunk = 1`, threaded on `B * slice_work`,
+    with each slice's `copyMat2` running inline while `g_pool_busy == 1`);
+    otherwise loops `b in [0, B)` on the caller thread so each large slice
+    parallelizes internally inside `copyMat2` (e.g., via
+    `copyMat2InPlaceSquarePairs`).
 
 #### Overlapping Safe Paths (`disjoint == 0`)
 
@@ -571,9 +683,9 @@ keeping both source reads and destination writes strictly unit-stride.
 |---|---|---|---|
 | 0 | Exact self-copy (`data` and active strides match) | Immediate O(1) return | None |
 | 1 | `Mat3` with `B == 1` | Delegate to `copyMat2` (inherits square transpose & col-major shift) | None (unless Path 5) |
-| 2 | `Mat2` square in-place transpose (`M==N`, `dst.data==src.data`, swapped strides) | `copyMat2InPlaceSquareTranspose`: diagonal in-place swaps + 32×32 off-diagonal swaps via `tile_a[32][33]`/`tile_b[32][33]` (or blocked strided swaps) | **Zero** |
+| 2 | `Mat2` square in-place transpose (`M==N`, `dst.data==src.data`, swapped strides) | `copyMat2InPlaceSquareTranspose`: symmetric block-row pairs (`copyMat2InPlaceSquarePairs`) calling ISA-dispatched `mat2EwTransposeSquareInPlaceBlockRow` (or blocked `32×32` strided swaps) | **Zero** |
 | 3 | Same-stride contiguous-row (or `Mat2` col-major) shift (`N <= rs`, and `M*rs <= bs` for `Mat3`) | Single `memmove` if packed; otherwise directional forward (`dst < src`) or backward (`dst >= src`) per-row/per-column `memmove` | **Zero** |
-| 4 | `Mat3` disjoint-slice same-base overlap (`dst.data == src.data`, equal `bs`, `dst_rc_off < bs && src_rc_off < bs`, e.g., batched in-place square transpose) | Loop `b in [0, B)` delegating each slice to `copyMat2` (each slice is self-contained inside `[b*bs, (b+1)*bs)`) | **Zero** (for square/shift slices) |
+| 4 | `Mat3` disjoint-slice same-base overlap (`dst.data == src.data`, equal `bs`, `dst_rc_off < bs && src_rc_off < bs`, e.g., batched in-place square transpose) | Adaptive batch-parallel (`copyMat3DisjointSlices` when `slice_work < 2^19 \|\| B >= threads`) or caller-loop delegating each slice to internally parallel `copyMat2` | **Zero** (for square/shift slices) |
 | 5 | General complex overlap (e.g., non-square in-place transpose, stride mismatch, cross-slice `permuteMat3`) | Snapshot `src -> tmp -> dst` via `copyMat*Disjoint` | Stack `tmp[1024]` (`<= 4 KB`), else `malloc` (`SIZE_MAX` checked; `Mat3` falls back to slice loop if `M*N > UINT32_MAX`) |
 
 ---
@@ -587,32 +699,87 @@ shared identically across `Mat2`, `Mat3`, and future `MatN`:
 
 | Operation | Contiguous Fast Path (`col_stride == 1`) | Strided Fallback (`ew_kernel.h`) |
 |---|---|---|
-| `add` (`C = A + B`) | `mat2EwAddContiguous` | `mat2EwAddStrided` |
+| `add` (`C = A + B`) | `mat2EwAddContiguous` (`use_nt`) | `mat2EwAddStrided` |
 | `addInPlace` (`A += B`) | `mat2EwAddInPlaceContiguous` | `mat2EwAddInPlaceStrided` |
 | `axpy` (`Y += alpha * X`) | `mat2EwAxpyContiguous` (FMA) | `mat2EwAxpyStrided` |
-| `scale` (`C = beta * D`) | `mat2EwScaleContiguous` | `mat2EwScaleStrided` |
+| `scale` (`C = beta * D`) | `mat2EwScaleContiguous` (`use_nt`) | `mat2EwScaleStrided` |
 | `scaleInPlace` (`C *= beta`) | `mat2EwScaleInPlaceContiguous` | `mat2EwScaleInPlaceStrided` |
-| `fill` (`C = value`) | `mat2EwFillContiguous` | `mat2EwFillStrided` |
-| `clear` (`C = 0.0f`, GEMM epilogue) | `mat2EwClearContiguous` (per-row `memset`) | `mat2EwClearStrided` |
+| `fill` (`C = value`) | `mat2EwFillContiguous` (`use_nt`) | `mat2EwFillStrided` |
+| `clear` (`C = 0.0f`, GEMM epilogue) | `mat2EwClearContiguous` (`use_nt` -> `mat2EwFillContiguous(0.0f, ..., 1)`; non-NT packed single `memset` or per-row `memset`) | `mat2EwClearStrided` |
+| `copy` (contiguous disjoint) | `mat2EwCopyContiguous` (`use_nt` -> `mat2EwCopyNtContiguous`; non-NT packed single `memcpy` or per-row `memcpy`) | `mat2EwCopyStrided` |
 
 - **`ew_neon.c`:** 4× unrolled `float32x4_t` main loop processing **16
-  floats/iter**, followed by a 4-float vector tail and scalar cleanup.
-- **`ew_avx2.c`:** 4× unrolled `__m256` main loop processing **32 floats/iter**,
-  followed by an 8-float vector tail and scalar cleanup (plus `_mm256_zeroupper`
-  in MSVC runtime-dispatch mode).
+  floats/iter** (with optional 64B `stnp` NT streaming on pure-write kernels),
+  followed by a 4-float vector tail and scalar cleanup; collapses packed
+  (`row_stride == N`) ranges into a single 1-D sweep.
+- **`ew_avx2.c`:** 4× unrolled `__m256` main loop processing **32 floats/iter**
+  (with optional 64B-aligned `_mm256_stream_ps` + `_mm_sfence()` on pure-write
+  kernels), followed by an 8-float vector tail, scalar cleanup, and
+  `MAT2_AVX2_EXIT()` (`_mm256_zeroupper` in MSVC runtime-dispatch mode);
+  collapses packed (`row_stride == N`) ranges into a single 1-D sweep.
 - **`ew_scalar.c`:** Dispatches at runtime to `mat2Ew*Avx2` when
-  `MAT2_HAVE_AVX2_RUNTIME && mat2_cpu_has_avx2_fma()`, otherwise executes
+  `MAT2_HAVE_AVX2_RUNTIME && mat2_cpu_has_avx2_fma()` (including
+  `mat2EwCopyNtAvx2`, `mat2EwCopyTransposedAvx2`, and
+  `mat2EwTransposeSquareInPlaceBlockRowAvx2`), otherwise executes
   `MAT2_SIMD`-annotated scalar loops (`target_clones("arch=x86-64-v3",
-  "default")` on GCC ELF).
+  "default")` on GCC ELF without sanitizers, falling back to `memcpy` for
+  `mat2EwCopyNtContiguous`).
 
 **Bit-exact `fillMat*` via SIMD stores instead of `memset`:** `memset` repeats
 a single byte, so it can only represent byte-periodic bit patterns (such as
-`+0.0f` = `0x00000000`, which `mat2EwClearContiguous` uses safely).
+`+0.0f` = `0x00000000`, which `mat2EwClearContiguous` uses safely on non-NT
+paths—and collapses into a single `memset` when `c_row_stride == N`).
 `mat2EwFillContiguous` instead broadcasts the 32-bit `float` into a SIMD
 register (`vdupq_n_f32` / `_mm256_set1_ps`) and streams 16 or 32 floats/iter
-with vector stores, saturating memory bandwidth while preserving exact IEEE-754
-bit patterns (`-0.0f`, `NAN` payloads, arbitrary floats) and never overwriting
-row padding.
+with vector stores (or NT stores when `use_nt == 1`, also reused by
+`mat2EwClearContiguous` for NT zero-fills), saturating memory bandwidth while
+preserving exact IEEE-754 bit patterns (`-0.0f`, `NAN` payloads, arbitrary
+floats) and never overwriting row padding.
+
+### Architecture-Aware Non-Temporal (NT) Streaming Stores
+
+On write-allocate caches, pure-write kernels (`add`, `scale`, `fill`, `clear`,
+`copy`, `transpose`) otherwise trigger Read-For-Ownership (RFO) cache-line
+loads before overwriting destination memory, inflating DRAM traffic once
+buffers exceed L2/L3. `mat.c` gates non-temporal streaming stores through
+tiered thresholds (`mat/src/kernels/ew_kernel.h`) and ISA-specific lowering:
+
+- **Tiered thresholds:**
+  - `MAT2_TRANSPOSE_NT_MIN_WORK` (`1 << 22` = 4M floats = **16 MB/buf**):
+    Two-buffer strided transpose (`src + dst = 32 MB`) already evicts L2/L3 at
+    16 MB/buf; enabled directly in `copyMat{2,3}Disjoint`.
+  - `MAT2_EW_NT_MIN_WORK` (`1 << 23` = 8M floats = **32 MB/buf**): Pure-write
+    1-D ops (`add`, `scale`, `fill`, `clear`), staying above Apple Silicon
+    16 MB P-L2 and x86-64 32 MB L3 so cache-resident workloads stay hot.
+  - `MAT2_EW_COPY_NT_MIN_WORK`: Defaults to **`UINT64_MAX` on Apple platforms
+    (`__APPLE__`)** to preserve `libsystem`'s hand-tuned `memcpy`, and to
+    `MAT2_EW_NT_MIN_WORK` (`1 << 23`) on all other platforms.
+  - `MAT2_EW_SLICE_NT_MIN_ELEMS` (`4096`): Per-slice element floor for
+    **non-packed** 3-D pure-write kernels (`addMat3`, `scaleMat3`, `clearMat3`,
+    `fillMat3`, `COPY_MAT3_CONTIGUOUS`), preventing tiny-slice broadcast or
+    padded-batch tensors (e.g., `[16384, 8, 8]`) from repeatedly paying
+    alignment peeling and x86 `_mm_sfence()` on every slice. Packed 3-D tensors
+    flatten across batches and bypass this floor.
+- **Unified gate (`mat2EwShouldUseNt(total_elems, min_elems)`):** Short-circuits
+  to `0` when `min_elems == UINT64_MAX || total_elems < min_elems` before
+  lazily querying `mat2ActiveThreads()`. On ARM64 NEON (`MAT2_HAVE_NEON`),
+  single-threaded runs (`mat2ActiveThreads() <= 1`) keep regular stores so
+  subsequent single-core reads retain cache residency, while multi-threaded
+  ARM64 runs and all x86-64 runs return `1` to bypass RFO.
+- **NEON 64B streaming (`neon_stream_store_16` in `ew_neon.c`):** When
+  `use_nt && count >= 32` and `dst` is 4B-aligned, peels up to 7 leading floats
+  to reach 32B (8-float) alignment, then emits 64B per iteration via two 32B
+  quad-word store pairs (`stnp %q0, %q1, [%2]` and `stnp %q0, %q1, [%2, #32]`)
+  in inline assembly on AArch64 GCC/Clang—working around Apple Clang 21
+  lowering `__builtin_nontemporal_store` on `float32x4_t` into `mov d` +
+  `stnp d, d` scalar-pair stores. Under ASan/TSan (`MAT2_NEON_IN_SANITIZER`),
+  it automatically switches to instrumented `__builtin_nontemporal_store` (when
+  available) or `vst1q_f32` fallback so sanitizer checks stay intact.
+- **AVX2 64B-aligned streaming (`ew_avx2.c`):** When `use_nt && count >= 64`
+  and `dst` is 4B-aligned, peels up to 15 leading floats to reach **64B
+  (16-float) cache-line alignment**, streams 32 floats/iter (plus a 16-float
+  tail) via `_mm256_stream_ps`, and executes a single `_mm_sfence()` before
+  returning (and before `MAT2_AVX2_EXIT()`).
 
 ### Sequential vs. Explicit `*Parallel` Callbacks (`initMat*` & `mapMat*`)
 
@@ -633,18 +800,38 @@ traversal** (`row -> col` / `batch -> row -> col`), separated from explicit
   and `MAT2_MAP_THREAD_MIN_WORK` default to 64K elements (8× lower than
   `MAT2_ELEMENTWISE_THREAD_MIN_WORK`).
 
-### Wide-Short Chunking & Overflow-Free Flattened `Mat3` Stepping
+### Packed 1-D Flattening, Wide-Short Chunking & Overflow-Free `Mat3` Stepping
 
-1. **Adaptive `min_chunk = cols >= 128 ? 1 : 16`:** Used in `fillMat{2,3}`,
-   `initMat{2,3}Parallel`, `mapMat{2,3}Parallel`, and `copyMat{2,3}` (row-major
-   and strided paths; `add`/`addInPlace`/`axpy` use fixed `min_chunk = 16`).
+1. **Packed 1-D flattening (2-D & non-broadcast `Mat3`):**
+   - Every contiguous 1-D SIMD kernel (`ew_neon.c` and `ew_avx2.c` across all
+     pure-write and in-place ops: `add`, `addInPlace`, `axpy`, `scale`,
+     `scaleInPlace`, `fill`, `copy_nt`, plus `mat2EwClearContiguous`,
+     `mat2EwCopyContiguous`, and scalar in-place kernels in `ew_scalar.c`)
+     detects packed row layouts (`row_stride == N`) and flattens `[m0, m1) x N`
+     into a single contiguous 1-D loop of `(m1 - m0) * N` elements—eliminating
+     per-row loop overhead, vector tails, and alignment peels.
+   - In `Mat3` (`addMat3`, `addMat3InPlace`, `axpyMat3`, `clearMat3`,
+     `scaleMat3`, `fillMat3`, and `COPY_MAT3_PACKED`), `mat3IsPacked` checks
+     that all operands are non-broadcast (`batch == B`), unit-col-stride,
+     row-packed (`M == 1 || row_stride == N`), and batch-packed (`B == 1 ||
+     batch_stride == (uint64_t)M * N`). When packed, flat-row callbacks invoke
+     the 2-D contiguous kernel **once** over `[r0, r1)` with `row_stride = N`,
+     which in turn flattens across batch boundaries into one 1-D sweep—crucially
+     eliminating per-slice alignment peels and per-slice `_mm_sfence()` stalls
+     on large-batch, small-slice tensors (e.g., `[4096, 32, 64]`).
+2. **Unified adaptive `min_chunk = cols >= 128 ? 1 : 16`:** Applied uniformly
+   across all 2-D and 3-D row-parallel drivers—`add`, `addInPlace`, `axpy`,
+   `clear`, `scale`, `fill`, `copy` (row-major and strided paths, plus `Mat2`
+   col-major using `M >= 128 ? 1 : 16`), `initMat{2,3}Parallel`, and
+   `mapMat{2,3}Parallel` (only cache-blocked `32×32` transpose and `Mat3`
+   col-major keep `min_chunk = 32`, while batch/pair dispatches use `1`).
    On wide-short views (e.g., `8 x 131072`), a fixed `min_chunk = 16` would
    round the chunk size above `M = 8` and force single-threaded execution.
    Dropping `min_chunk` to `1` once `cols >= 128` (`>= 512` bytes/row, multiple
    cache lines wide) unlocks row-level parallelism without false sharing, while
    keeping `min_chunk = 16` on narrow-tall matrices (`cols < 128`) coalesces
    tiny rows and avoids atomic contention.
-2. **`uint32_t` overflow-free flattened `Mat3` dispatch:** `Mat3` elementwise,
+3. **`uint32_t` overflow-free flattened `Mat3` dispatch:** `Mat3` elementwise,
    copy, fill, init, and epilogue drivers flatten `[B, M]` into
    `uint64_t total_rows = (uint64_t)B * M` for a single
    `mat2ParallelRowsChunked` dispatch—minimizing barriers when `B` is large and
@@ -757,13 +944,31 @@ across a process-wide lazy-initialized thread pool:
    already active (nested call from a user callback or concurrent application
    threads), secondary callers execute inline (`fn(context, 0, M)`) without
    deadlocking, blocking, or oversubscribing CPU cores.
-6. **Configuration & `atexit` teardown:** Thread count resolves in order:
-   `mat2SetNumThreads(n)` -> `MAT2_NUM_THREADS` env var -> `mat2_detect_cores()`,
-   clamped to `[1, MAT2_MAX_THREADS]`. `pool_get_or_init` registers
+6. **Lock-free thread-count fast path (`g_active_threads`):** Once
+   `pool_get_or_init` completes, it publishes `g_pool ? (g_pool->worker_count +
+   1) : 1` via `mat2_store_rel(&g_active_threads, ...)` before setting
+   `g_pool_initialized = 1`. In steady state, `mat2GetNumThreads()` and
+   `mat2ActiveThreads()` perform a lock-free `mat2_load_acq(&g_active_threads)`
+   and return immediately without touching `g_global_lock`—eliminating global
+   mutex contention on hot dispatch probes (`mat2EwShouldUseNt`, `gemmMat3`,
+   `copyMat3`). Both `mat2SetNumThreads` and `pool_atexit_cleanup` reset
+   `g_active_threads = 0` alongside `g_pool_initialized = 0` under
+   `g_global_lock`.
+7. **Configuration & `atexit` teardown:** `resolve_target_threads` resolves the
+   thread count in order: `mat2SetNumThreads(n)` -> `MAT2_NUM_THREADS` env var
+   -> `mat2_detect_cores()`, clamped to `[1, MAT2_MAX_THREADS]`. Parsing of
+   `MAT2_NUM_THREADS` uses strict unsigned base-10 validation: leading/trailing
+   ASCII spaces and tabs are trimmed, the first non-whitespace byte must be an
+   ASCII digit (`'0'..'9'`, rejecting negative numbers, signs, and non-numeric
+   strings), `strtoul(..., 10)` must consume all non-whitespace characters
+   before `'\0'` (rejecting trailing garbage), `ERANGE` overflow or values
+   `> MAT2_MAX_THREADS` clamp to `MAT2_MAX_THREADS`, and `0` or rejected
+   strings fall through to `mat2_detect_cores()`. `pool_get_or_init` registers
    `pool_atexit_cleanup` via `atexit` once; on clean process exit (skipping if
    `g_pool_busy != 0`), it sets `stop = 1`, broadcasts `work_ready`, joins all
    workers, and frees `Mat2Pool`. Calling `mat2SetNumThreads` destroys the
-   existing pool and resets `g_pool_initialized = 0` for lazy recreation.
+   existing pool and resets `g_active_threads = 0` and `g_pool_initialized = 0`
+   for lazy recreation.
 
 ---
 
@@ -786,9 +991,14 @@ build time via `-D<NAME>=<VAL>`.
 | `MAT3_BATCH_KC` | `256` | `mat3/mul.c` | No | Per-worker K-block in `Mat3` Mode 2 batch-parallel GEMM (`packA <= 8 KB`) |
 | `MAT3_BATCH_NC` | `384` | `mat3/mul.c` | No | Per-worker N-block cap in `Mat3` Mode 2 (`packB <= 384 KB` per worker) |
 | `MAT3_INTRA_SLICE_MIN_WORK` | `2^27` (~`512^3`) | `mat3/mul.c` | Yes | Per-slice MACs above which `Mat3` switches from Mode 2 to Mode 3 intra-slice parallel |
-| `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `2^19` (524,288) | `kernels/ew_kernel.h` | Yes | Elements before threading `add`/`addInPlace`/`axpy`, `fillMat*`, and disjoint `copyMat*` |
+| `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `2^19` (524,288) | `kernels/ew_kernel.h` | Yes | Elements before threading `add`/`addInPlace`/`axpy`, `fillMat*`, disjoint `copyMat*`, and parallel in-place square transpose |
 | `MAT2_INIT_THREAD_MIN_WORK` | `2^16` (65,536) | `kernels/ew_kernel.h` | Yes | Elements before threading `initMat{2,3}Parallel` |
 | `MAT2_MAP_THREAD_MIN_WORK` | `2^16` (65,536) | `kernels/ew_kernel.h` | Yes | Elements before threading `mapMat{2,3}Parallel` |
+| `MAT2_TRANSPOSE_TILE` | `32` | `kernels/ew_kernel.h` | No | Tile size (in floats) for blocked 2-D and in-place square transpose (`128B` Apple Silicon / `2×64B` x86-64 & Neoverse lines) |
+| `MAT2_TRANSPOSE_NT_MIN_WORK` | `2^22` (4,194,304) | `kernels/ew_kernel.h` | Yes | Elements (`16 MB/buf`) above which disjoint 2-D transpose enables cache-line-aligned NT stores |
+| `MAT2_EW_NT_MIN_WORK` | `2^23` (8,388,608) | `kernels/ew_kernel.h` | Yes | Elements (`32 MB/buf`) above which pure-write 1-D ops (`add`, `scale`, `fill`, `clear`) enable NT stores |
+| `MAT2_EW_SLICE_NT_MIN_ELEMS` | `4096` | `kernels/ew_kernel.h` | Yes | Per-slice element floor for non-packed 3-D pure-write kernels to enable NT stores (avoids per-slice peel/`_mm_sfence()`) |
+| `MAT2_EW_COPY_NT_MIN_WORK` | `UINT64_MAX` (Apple) / `2^23` | `kernels/ew_kernel.h` | Yes | Elements above which contiguous `copyMat*` uses NT stores (disabled on `__APPLE__` to preserve `libsystem` `memcpy`) |
 | `MAT2_MAX_THREADS` | `16` | `runtime/parallel.c` | Yes | Hard upper cap on shared thread pool size |
 | `MAT2_POOL_SPIN_ITERS` | `4096` | `runtime/parallel.c` | Yes | User-space spin iterations before condvar sleep |
 | `MAT2_CACHELINE` | `128` (ARM64) / `64` | `runtime/parallel.c` | Yes | Cache-line alignment spacing for `Mat2Pool` atomics |
