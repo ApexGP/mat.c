@@ -128,6 +128,3 @@ main.c                # small benchmark / smoke test
       past standard NEON throughput.
 - [ ] Replace inline fallback with a shared work queue under high multi-caller
       contention.
-- [x] Run full build and test verification on native Windows MSVC (verified in
-      CI across runtime, static `/arch:AVX2`, and per-TU forced-runtime AVX2
-      modes plus C++17 linkage).
