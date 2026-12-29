@@ -3720,6 +3720,580 @@ static void test_gemm_precision(Rng *rng) {
   }
 }
 
+// ============================================================================
+// mat2SameView degenerate-dimension aliasing regression
+// ============================================================================
+
+static void verify_same_view2_case(const char *name, uint32_t M, uint32_t N,
+                                   uint32_t c_rs, uint32_t c_cs, uint32_t d_rs,
+                                   uint32_t d_cs) {
+  const size_t GUARD = 64u;
+  const float SENTINEL = 12345.625f;
+  const size_t span = (size_t)(M - 1u) * c_rs + (size_t)(N - 1u) * c_cs + 1u;
+  const size_t total = GUARD + span + GUARD;
+
+  float *buf = (float *)malloc(total * sizeof(float));
+  unsigned char *in_view = (unsigned char *)calloc(total, 1u);
+  float *orig = (float *)malloc((size_t)M * N * sizeof(float));
+  float *a_buf = (float *)malloc((size_t)M * sizeof(float));
+  float *b_buf = (float *)malloc((size_t)N * sizeof(float));
+  if (!buf || !in_view || !orig || !a_buf || !b_buf) {
+    fprintf(stderr, "FAIL [%s]: allocation failed\n", name);
+    ++g_failures;
+    free(buf);
+    free(in_view);
+    free(orig);
+    free(a_buf);
+    free(b_buf);
+    return;
+  }
+
+  for (uint32_t i = 0; i < M; ++i)
+    a_buf[i] = NAN;
+  for (uint32_t j = 0; j < N; ++j)
+    b_buf[j] = NAN;
+  for (uint32_t i = 0; i < M; ++i)
+    for (uint32_t j = 0; j < N; ++j)
+      in_view[GUARD + (size_t)i * c_rs + (size_t)j * c_cs] = 1u;
+
+  Mat2 A = {M, 1u, 1u, 1u, a_buf};
+  Mat2 B = {1u, N, N, 1u, b_buf};
+  Mat2 C = {M, N, c_rs, c_cs, buf + GUARD};
+  Mat2 D = {M, N, d_rs, d_cs, buf + GUARD};
+
+  // 1) beta = 2.5f: in-place scaling with differing degenerate stride.
+  for (size_t idx = 0; idx < total; ++idx)
+    buf[idx] = SENTINEL;
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float v = (float)((int)((i * 17u + j * 7u) % 41u) - 20) * 0.25f;
+      orig[(size_t)i * N + j] = v;
+      C.data[(size_t)i * c_rs + (size_t)j * c_cs] = v;
+    }
+  }
+  gemmMat2(&C, &A, &B, 0.0f, &D, 2.5f);
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float got = get_elem(&C, i, j);
+      float exp = orig[(size_t)i * N + j] * 2.5f;
+      if (!float_bits_eq(got, exp))
+        check_fail(name, got, exp, i, j);
+    }
+  }
+  for (size_t idx = 0; idx < total; ++idx) {
+    if (!in_view[idx] && !float_bits_eq(buf[idx], SENTINEL)) {
+      check_fail(name, buf[idx], SENTINEL, (uint32_t)idx, 0u);
+      break;
+    }
+  }
+
+  // 2) beta = 1.0f: in-place no-op must preserve exact bits (-0.0f & qNaN).
+  for (size_t idx = 0; idx < total; ++idx)
+    buf[idx] = SENTINEL;
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float v;
+      if (i == 0u && j == 0u)
+        v = -0.0f;
+      else if (i == M - 1u && j == N - 1u)
+        v = special_float_from_bits(0x7FC12345u);
+      else
+        v = (float)((int)((i * 13u + j * 5u) % 37u) - 18) * 0.25f;
+      orig[(size_t)i * N + j] = v;
+      C.data[(size_t)i * c_rs + (size_t)j * c_cs] = v;
+    }
+  }
+  gemmMat2(&C, &A, &B, 0.0f, &D, 1.0f);
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float got = get_elem(&C, i, j);
+      float exp = orig[(size_t)i * N + j];
+      if (!float_bits_eq(got, exp))
+        check_fail(name, got, exp, i, j);
+    }
+  }
+  for (size_t idx = 0; idx < total; ++idx) {
+    if (!in_view[idx] && !float_bits_eq(buf[idx], SENTINEL)) {
+      check_fail(name, buf[idx], SENTINEL, (uint32_t)idx, 1u);
+      break;
+    }
+  }
+
+  free(buf);
+  free(in_view);
+  free(orig);
+  free(a_buf);
+  free(b_buf);
+}
+
+static void test_gemm2_same_view_degenerate(void) {
+  // rows == 1: D.row_stride != C.row_stride
+  verify_same_view2_case("sameview2_1x37_contig", 1u, 37u, 37u, 1u, 99u, 1u);
+  verify_same_view2_case("sameview2_1x37_strided", 1u, 37u, 200u, 3u, 999u, 3u);
+
+  // cols == 1: D.col_stride != C.col_stride
+  verify_same_view2_case("sameview2_37x1_contig_dcol", 37u, 1u, 1u, 1u, 1u,
+                         97u);
+  verify_same_view2_case("sameview2_37x1_padded_dcol", 37u, 1u, 5u, 1u, 5u,
+                         83u);
+  verify_same_view2_case("sameview2_37x1_rev_ccol", 37u, 1u, 3u, 7u, 3u, 1u);
+  verify_same_view2_case("sameview2_37x1_both_strided", 37u, 1u, 4u, 7u, 4u,
+                         19u);
+
+  // 1 x 1: both strides degenerate
+  verify_same_view2_case("sameview2_1x1_both_degen", 1u, 1u, 1u, 1u, 77u, 53u);
+}
+
+// ============================================================================
+// Large non-temporal streaming write coverage (>= 8M elements / >= 32 MB/buf)
+// ============================================================================
+
+#define NT2_PAT_LEN                                                            \
+  65521u // prime (~256 KB), coprime with strides & cache lines
+
+static uint64_t nt2_splitmix64(uint64_t x) {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31);
+}
+
+static float *nt2_align64_guard_base(float *raw, size_t guard) {
+  uintptr_t addr = (uintptr_t)(raw + guard);
+  size_t mis = (size_t)(addr & 63u);
+  size_t pad = (mis == 0u) ? 0u : (64u - mis) / sizeof(float);
+  return raw + guard + pad;
+}
+
+static void nt2_fill_repeat(float *dst, size_t count, const float *pat,
+                            size_t pat_len) {
+  size_t pos = 0u;
+  while (pos < count) {
+    size_t chunk = count - pos;
+    if (chunk > pat_len)
+      chunk = pat_len;
+    memcpy(dst + pos, pat, chunk * sizeof(float));
+    pos += chunk;
+  }
+}
+
+static void nt2_set_guards(float *ptr, size_t span, size_t guard,
+                           float sentinel) {
+  float *front = ptr - guard;
+  for (size_t i = 0; i < guard; ++i) {
+    front[i] = sentinel;
+    ptr[span + i] = sentinel;
+  }
+}
+
+static void nt2_check_guards(const char *tag, const float *ptr, size_t span,
+                             size_t guard, float sentinel) {
+  const float *front = ptr - guard;
+  for (size_t i = 0; i < guard; ++i) {
+    float fg = front[i];
+    if (!float_bits_eq(fg, sentinel)) {
+      check_fail(tag, fg, sentinel, 0u, (uint32_t)i);
+      return;
+    }
+    float bg = ptr[span + i];
+    if (!float_bits_eq(bg, sentinel)) {
+      check_fail(tag, bg, sentinel, 1u, (uint32_t)i);
+      return;
+    }
+  }
+}
+
+static void nt2_set_row_pad(float *ptr, uint32_t M, uint32_t N, uint32_t rs,
+                            float sentinel) {
+  for (uint32_t i = 0; i < M; ++i) {
+    float *row = ptr + (size_t)i * rs;
+    for (uint32_t j = N; j < rs; ++j)
+      row[j] = sentinel;
+  }
+}
+
+static void nt2_check_row_pad(const char *tag, const float *ptr, uint32_t M,
+                              uint32_t N, uint32_t rs, float sentinel) {
+  int errs = 0;
+  for (uint32_t i = 0; i < M; ++i) {
+    const float *row = ptr + (size_t)i * rs;
+    for (uint32_t j = N; j < rs; ++j) {
+      if (!float_bits_eq(row[j], sentinel)) {
+        if (errs < 6)
+          check_fail(tag, row[j], sentinel, i, j);
+        else
+          ++g_failures;
+        ++errs;
+      }
+    }
+  }
+}
+
+// op: 0=fill(scalar), 1=clear(+0.0f), 2=add(A+B), 3=copy(copy_src),
+//     4=scale(scalar*B)
+static void nt2_verify_elem(const char *tag, const Mat2 *C, uint32_t i,
+                            uint32_t j, int op, float scalar,
+                            const float *pat_a, size_t off_a, uint32_t rs_a,
+                            const float *pat_b, size_t off_b, uint32_t rs_b,
+                            const Mat2 *copy_src, int *errs) {
+  float got = get_elem(C, i, j);
+  float exp;
+  if (op == 0) {
+    exp = scalar;
+  } else if (op == 1) {
+    exp = 0.0f;
+  } else if (op == 2) {
+    float va = pat_a[(off_a + (size_t)i * rs_a + j) % NT2_PAT_LEN];
+    float vb = pat_b[(off_b + (size_t)i * rs_b + j) % NT2_PAT_LEN];
+    exp = va + vb;
+  } else if (op == 3) {
+    exp = get_elem(copy_src, i, j);
+  } else {
+    float vb = pat_b[(off_b + (size_t)i * rs_b + j) % NT2_PAT_LEN];
+    exp = scalar * vb;
+  }
+  if (!float_bits_eq(got, exp)) {
+    if (*errs < 6)
+      check_fail(tag, got, exp, i, j);
+    else
+      ++g_failures;
+    ++(*errs);
+  }
+}
+
+static void nt2_verify_grid(const char *tag, const Mat2 *C, int op,
+                            float scalar, const float *pat_a, size_t off_a,
+                            uint32_t rs_a, const float *pat_b, size_t off_b,
+                            uint32_t rs_b, const Mat2 *copy_src) {
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  uint8_t row_mark[4096];
+  memset(row_mark, 0, M < 4096u ? M : 4096u);
+
+  const uint32_t edge_rows[] = {0u, 1u, 2u, 15u, 16u, 17u, 31u, 32u, 33u};
+  for (size_t k = 0; k < sizeof(edge_rows) / sizeof(edge_rows[0]); ++k) {
+    uint32_t r = edge_rows[k];
+    if (r < M && r < 4096u)
+      row_mark[r] = 1u;
+    if (M > r && (M - 1u - r) < 4096u)
+      row_mark[M - 1u - r] = 1u;
+  }
+  const uint32_t thread_counts[] = {2u, 3u, 4u, 6u, 8u, 10u, 12u, 16u};
+  for (size_t tc = 0; tc < sizeof(thread_counts) / sizeof(thread_counts[0]);
+       ++tc) {
+    uint32_t T = thread_counts[tc];
+    for (uint32_t t = 1u; t < T; ++t) {
+      uint32_t b = (uint32_t)(((uint64_t)t * M) / T);
+      if (b > 0u && b - 1u < 4096u)
+        row_mark[b - 1u] = 1u;
+      if (b < M && b < 4096u)
+        row_mark[b] = 1u;
+      if (b + 1u < M && b + 1u < 4096u)
+        row_mark[b + 1u] = 1u;
+    }
+  }
+  for (uint32_t i = 0; i < M && i < 4096u; i += 67u)
+    row_mark[i] = 1u;
+
+  int errs = 0;
+  const uint32_t head_end = N < 33u ? N : 33u;
+  const uint32_t tail_beg = N > 33u ? N - 33u : 0u;
+  const uint32_t j_step = N > 100000u ? 4093u : 137u;
+
+  for (uint32_t i = 0; i < M; ++i) {
+    nt2_verify_elem(tag, C, i, 0u, op, scalar, pat_a, off_a, rs_a, pat_b, off_b,
+                    rs_b, copy_src, &errs);
+    if (N > 1u)
+      nt2_verify_elem(tag, C, i, N - 1u, op, scalar, pat_a, off_a, rs_a, pat_b,
+                      off_b, rs_b, copy_src, &errs);
+
+    if (i < 4096u && row_mark[i]) {
+      for (uint32_t j = 0u; j < head_end; ++j)
+        nt2_verify_elem(tag, C, i, j, op, scalar, pat_a, off_a, rs_a, pat_b,
+                        off_b, rs_b, copy_src, &errs);
+      for (uint32_t j = tail_beg; j < N; ++j)
+        nt2_verify_elem(tag, C, i, j, op, scalar, pat_a, off_a, rs_a, pat_b,
+                        off_b, rs_b, copy_src, &errs);
+
+      uint32_t mids[3] = {N / 2u, N / 4u, (3u * N) / 4u};
+      size_t n_mids = (N > 100000u) ? 3u : 1u;
+      for (size_t mc = 0; mc < n_mids; ++mc) {
+        uint32_t c0 = mids[mc] > 16u ? mids[mc] - 16u : 0u;
+        uint32_t c1 = mids[mc] + 17u < N ? mids[mc] + 17u : N;
+        for (uint32_t j = c0; j < c1; ++j)
+          nt2_verify_elem(tag, C, i, j, op, scalar, pat_a, off_a, rs_a, pat_b,
+                          off_b, rs_b, copy_src, &errs);
+      }
+      for (uint32_t j = head_end; j < tail_beg; j += j_step)
+        nt2_verify_elem(tag, C, i, j, op, scalar, pat_a, off_a, rs_a, pat_b,
+                        off_b, rs_b, copy_src, &errs);
+    }
+  }
+}
+
+static void test_large_nt_streaming2(void) {
+  const uint32_t M = 2051u;
+  const uint32_t N = 4099u;
+  const uint32_t PAD = 5u;
+  const uint32_t PAD_RS = N + PAD;
+  const uint32_t WIDE_M = 4u;
+  const uint32_t WIDE_N = 2100000u;
+
+  const size_t COMPACT_SPAN = (size_t)M * N;
+  const size_t PAD_SPAN = (size_t)M * PAD_RS;
+  const size_t WIDE_SPAN = (size_t)WIDE_M * WIDE_N;
+  const size_t MAX_ELEMS = PAD_SPAN; // 8,417,304 >= COMPACT_SPAN & WIDE_SPAN
+  const size_t GUARD = 64u;
+  const size_t MAX_OFF = 4u;
+  const size_t RAW_CAP = GUARD + 16u + MAX_OFF + MAX_ELEMS + GUARD;
+
+  const float SENTINEL = 12345.625f;
+  const float QNAN = special_float_from_bits(0x7FC12345u);
+  const float NQNAN = special_float_from_bits(0xFFC54321u);
+
+  float *raw_a = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_b = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_c = (float *)calloc(RAW_CAP, sizeof(float));
+  float *pat_a = (float *)malloc((size_t)NT2_PAT_LEN * sizeof(float));
+  float *pat_b = (float *)malloc((size_t)NT2_PAT_LEN * sizeof(float));
+  float *ga_buf = (float *)malloc((size_t)M * sizeof(float));
+  float *gb_buf = (float *)malloc((size_t)N * sizeof(float));
+  if (!raw_a || !raw_b || !raw_c || !pat_a || !pat_b || !ga_buf || !gb_buf) {
+    fprintf(stderr, "FAIL [test_large_nt_streaming2]: allocation failed\n");
+    ++g_failures;
+    free(raw_a);
+    free(raw_b);
+    free(raw_c);
+    free(pat_a);
+    free(pat_b);
+    free(ga_buf);
+    free(gb_buf);
+    return;
+  }
+
+  // Exact dyadic patterns:
+  //   pat_a: odd/16 in [-63.9375, 63.9375] (never 0)
+  //   pat_b: non-zero halves in [-16.0, 16.0] \ {0}
+  // Guarantees A, A+B (odd/16, != A), beta*B for beta in {-1.5, 1.75} (even/16,
+  // != 0), +0.0f, -0.0f, QNAN, and SENTINEL are pairwise distinct everywhere.
+  for (uint32_t k = 0; k < NT2_PAT_LEN; ++k) {
+    uint64_t ha = nt2_splitmix64((uint64_t)k ^ 0xA1B2C3D4E5F60718ULL);
+    int32_t qa = (int32_t)(ha % 1024u) - 512;
+    pat_a[k] = (float)(2 * qa + 1) * 0.0625f;
+
+    uint64_t hb = nt2_splitmix64((uint64_t)k ^ 0x1807F6E5D4C3B2A1ULL);
+    int32_t qb = (int32_t)(hb % 64u) - 32;
+    if (qb >= 0)
+      ++qb;
+    pat_b[k] = (float)qb * 0.5f;
+  }
+  for (uint32_t i = 0; i < M; ++i)
+    ga_buf[i] = NAN;
+  for (uint32_t j = 0; j < N; ++j)
+    gb_buf[j] = NAN;
+
+  float *base_a = nt2_align64_guard_base(raw_a, GUARD);
+  float *base_b = nt2_align64_guard_base(raw_b, GUARD);
+  float *base_c = nt2_align64_guard_base(raw_c, GUARD);
+
+  nt2_fill_repeat(base_a, MAX_OFF + MAX_ELEMS, pat_a, NT2_PAT_LEN);
+  nt2_fill_repeat(base_b, MAX_OFF + MAX_ELEMS, pat_b, NT2_PAT_LEN);
+  // Seed C endpoints so the very first fillMat2(QNAN) overwrites non-NaN.
+  base_c[0] = SENTINEL;
+  base_c[1] = SENTINEL;
+  base_c[COMPACT_SPAN] = SENTINEL;
+
+  Mat2 Ga = {M, 1u, 1u, 1u, ga_buf};
+  Mat2 Gb = {1u, N, N, 1u, gb_buf};
+
+  // 1) Compact row-major with +1 float (+4B) and +4 float (+16B) misalignment
+  const size_t offs[2] = {1u, 4u};
+  for (size_t oi = 0; oi < 2u; ++oi) {
+    const size_t off = offs[oi];
+    float *ap = base_a + off;
+    float *bp = base_b + off;
+    float *cp = base_c + off;
+    Mat2 A = {M, N, N, 1u, ap};
+    Mat2 B = {M, N, N, 1u, bp};
+    Mat2 C = {M, N, N, 1u, cp};
+
+    nt2_set_guards(cp, COMPACT_SPAN, GUARD, SENTINEL);
+
+    // 1a) fillMat2(qNaN payload 0x7FC12345u)
+    fillMat2(&C, QNAN);
+    nt2_check_guards("nt2_compact_fill_qnan_guard", cp, COMPACT_SPAN, GUARD,
+                     SENTINEL);
+    nt2_verify_grid("nt2_compact_fill_qnan", &C, 0, QNAN, pat_a, off, N, pat_b,
+                    off, N, NULL);
+
+    // 1b) gemmMat2(alpha=0, beta=0.0f) -> clear NT clobbers qNaN with +0.0f
+    gemmMat2(&C, &Ga, &Gb, 0.0f, (oi == 0u ? &B : NULL), 0.0f);
+    nt2_check_guards("nt2_compact_clear_guard", cp, COMPACT_SPAN, GUARD,
+                     SENTINEL);
+    nt2_verify_grid("nt2_compact_clear", &C, 1, 0.0f, pat_a, off, N, pat_b, off,
+                    N, NULL);
+
+    // 1c) fillMat2(-0.0f) overwrites +0.0f preserving negative-zero sign bit
+    fillMat2(&C, -0.0f);
+    nt2_check_guards("nt2_compact_fill_negzero_guard", cp, COMPACT_SPAN, GUARD,
+                     SENTINEL);
+    nt2_verify_grid("nt2_compact_fill_negzero", &C, 0, -0.0f, pat_a, off, N,
+                    pat_b, off, N, NULL);
+
+    // 1d) addMat2 NT
+    addMat2(&C, &A, &B);
+    nt2_check_guards("nt2_compact_add_guard", cp, COMPACT_SPAN, GUARD,
+                     SENTINEL);
+    nt2_verify_grid("nt2_compact_add", &C, 2, 0.0f, pat_a, off, N, pat_b, off,
+                    N, NULL);
+
+    // 1e) copyMat2 NT (with planted special IEEE-754 bit patterns)
+    const size_t sp_idx[3] = {1u, (size_t)(M / 2u) * N + 64u,
+                              (size_t)(M - 1u) * N + (N - 2u)};
+    const float sp_val[3] = {QNAN, NQNAN, -0.0f};
+    float saved[3];
+    for (int s = 0; s < 3; ++s) {
+      saved[s] = ap[sp_idx[s]];
+      ap[sp_idx[s]] = sp_val[s];
+    }
+    copyMat2(&C, &A);
+    nt2_check_guards("nt2_compact_copy_guard", cp, COMPACT_SPAN, GUARD,
+                     SENTINEL);
+    nt2_verify_grid("nt2_compact_copy", &C, 3, 0.0f, pat_a, off, N, pat_b, off,
+                    N, &A);
+    for (int s = 0; s < 3; ++s) {
+      if (!float_bits_eq(cp[sp_idx[s]], sp_val[s]))
+        check_fail("nt2_compact_copy_special", cp[sp_idx[s]], sp_val[s],
+                   (uint32_t)oi, (uint32_t)s);
+      ap[sp_idx[s]] = saved[s];
+    }
+
+    // 1f) gemmMat2(alpha=0, beta=-1.5f) -> scale NT
+    gemmMat2(&C, &Ga, &Gb, 0.0f, &B, -1.5f);
+    nt2_check_guards("nt2_compact_scale_guard", cp, COMPACT_SPAN, GUARD,
+                     SENTINEL);
+    nt2_verify_grid("nt2_compact_scale", &C, 4, -1.5f, pat_a, off, N, pat_b,
+                    off, N, NULL);
+  }
+
+  // 2) Padded row_stride = N + 5 (non-compact per-row NT path, mismatched
+  //    source/dest misalignment: A at +4, B/C at +1)
+  {
+    const size_t off_a = 4u;
+    const size_t off_bc = 1u;
+    float *ap = base_a + off_a;
+    float *bp = base_b + off_bc;
+    float *cp = base_c + off_bc;
+    Mat2 A = {M, N, PAD_RS, 1u, ap};
+    Mat2 B = {M, N, PAD_RS, 1u, bp};
+    Mat2 C = {M, N, PAD_RS, 1u, cp};
+
+    nt2_set_guards(cp, PAD_SPAN, GUARD, SENTINEL);
+    nt2_set_row_pad(cp, M, N, PAD_RS, SENTINEL);
+
+    // 2a) fillMat2(qNaN) & fillMat2(-0.0f)
+    fillMat2(&C, QNAN);
+    nt2_check_guards("nt2_pad_fill_qnan_guard", cp, PAD_SPAN, GUARD, SENTINEL);
+    nt2_check_row_pad("nt2_pad_fill_qnan_pad", cp, M, N, PAD_RS, SENTINEL);
+    nt2_verify_grid("nt2_pad_fill_qnan", &C, 0, QNAN, pat_a, off_a, PAD_RS,
+                    pat_b, off_bc, PAD_RS, NULL);
+
+    fillMat2(&C, -0.0f);
+    nt2_check_guards("nt2_pad_fill_negzero_guard", cp, PAD_SPAN, GUARD,
+                     SENTINEL);
+    nt2_check_row_pad("nt2_pad_fill_negzero_pad", cp, M, N, PAD_RS, SENTINEL);
+    nt2_verify_grid("nt2_pad_fill_negzero", &C, 0, -0.0f, pat_a, off_a, PAD_RS,
+                    pat_b, off_bc, PAD_RS, NULL);
+
+    // 2b) addMat2 padded
+    addMat2(&C, &A, &B);
+    nt2_check_guards("nt2_pad_add_guard", cp, PAD_SPAN, GUARD, SENTINEL);
+    nt2_check_row_pad("nt2_pad_add_pad", cp, M, N, PAD_RS, SENTINEL);
+    nt2_verify_grid("nt2_pad_add", &C, 2, 0.0f, pat_a, off_a, PAD_RS, pat_b,
+                    off_bc, PAD_RS, NULL);
+
+    // 2c) copyMat2 padded (with planted special IEEE-754 bit patterns)
+    const size_t sp_idx[3] = {1u, (size_t)(M / 2u) * PAD_RS + 64u,
+                              (size_t)(M - 1u) * PAD_RS + (N - 2u)};
+    const float sp_val[3] = {QNAN, NQNAN, -0.0f};
+    float saved[3];
+    for (int s = 0; s < 3; ++s) {
+      saved[s] = ap[sp_idx[s]];
+      ap[sp_idx[s]] = sp_val[s];
+    }
+    copyMat2(&C, &A);
+    nt2_check_guards("nt2_pad_copy_guard", cp, PAD_SPAN, GUARD, SENTINEL);
+    nt2_check_row_pad("nt2_pad_copy_pad", cp, M, N, PAD_RS, SENTINEL);
+    nt2_verify_grid("nt2_pad_copy", &C, 3, 0.0f, pat_a, off_a, PAD_RS, pat_b,
+                    off_bc, PAD_RS, &A);
+    for (int s = 0; s < 3; ++s) {
+      if (!float_bits_eq(cp[sp_idx[s]], sp_val[s]))
+        check_fail("nt2_pad_copy_special", cp[sp_idx[s]], sp_val[s], 0u,
+                   (uint32_t)s);
+      ap[sp_idx[s]] = saved[s];
+    }
+
+    // 2d) gemmMat2(alpha=0, beta=1.75f) padded -> scale NT
+    gemmMat2(&C, &Ga, &Gb, 0.0f, &B, 1.75f);
+    nt2_check_guards("nt2_pad_scale_guard", cp, PAD_SPAN, GUARD, SENTINEL);
+    nt2_check_row_pad("nt2_pad_scale_pad", cp, M, N, PAD_RS, SENTINEL);
+    nt2_verify_grid("nt2_pad_scale", &C, 4, 1.75f, pat_a, off_a, PAD_RS, pat_b,
+                    off_bc, PAD_RS, NULL);
+
+    // 2e) gemmMat2(alpha=0, beta=0.0f) padded -> clear NT
+    gemmMat2(&C, &Ga, &Gb, 0.0f, &B, 0.0f);
+    nt2_check_guards("nt2_pad_clear_guard", cp, PAD_SPAN, GUARD, SENTINEL);
+    nt2_check_row_pad("nt2_pad_clear_pad", cp, M, N, PAD_RS, SENTINEL);
+    nt2_verify_grid("nt2_pad_clear", &C, 1, 0.0f, pat_a, off_a, PAD_RS, pat_b,
+                    off_bc, PAD_RS, NULL);
+  }
+
+  // 3) Wide-short large matrix (4 x 2,100,000 = 8.4M) exercising min_chunk = 1
+  //    parallel row partitioning across addMat2 & gemmMat2(alpha=0).
+  {
+    const size_t off = 1u;
+    float *ap = base_a + off;
+    float *bp = base_b + off;
+    float *cp = base_c + off;
+    Mat2 A = {WIDE_M, WIDE_N, WIDE_N, 1u, ap};
+    Mat2 B = {WIDE_M, WIDE_N, WIDE_N, 1u, bp};
+    Mat2 C = {WIDE_M, WIDE_N, WIDE_N, 1u, cp};
+
+    nt2_set_guards(cp, WIDE_SPAN, GUARD, SENTINEL);
+
+    addMat2(&C, &A, &B);
+    nt2_check_guards("nt2_wide_add_guard", cp, WIDE_SPAN, GUARD, SENTINEL);
+    nt2_verify_grid("nt2_wide_add", &C, 2, 0.0f, pat_a, off, WIDE_N, pat_b, off,
+                    WIDE_N, NULL);
+
+    // Reuse buf_a (disjoint from C and D=B) for alpha=0 dummy A/B operands.
+    for (uint32_t i = 0; i < WIDE_M; ++i)
+      base_a[i] = NAN;
+    for (uint32_t j = 0; j < 16u; ++j)
+      base_a[64u + j] = NAN;
+    Mat2 WGa = {WIDE_M, 1u, 1u, 1u, base_a};
+    Mat2 WGb = {1u, WIDE_N, WIDE_N, 1u, base_a + 64u};
+
+    gemmMat2(&C, &WGa, &WGb, 0.0f, &B, -1.5f);
+    nt2_check_guards("nt2_wide_scale_guard", cp, WIDE_SPAN, GUARD, SENTINEL);
+    nt2_verify_grid("nt2_wide_scale", &C, 4, -1.5f, pat_a, off, WIDE_N, pat_b,
+                    off, WIDE_N, NULL);
+
+    gemmMat2(&C, &WGa, &WGb, 0.0f, NULL, 0.0f);
+    nt2_check_guards("nt2_wide_clear_guard", cp, WIDE_SPAN, GUARD, SENTINEL);
+    nt2_verify_grid("nt2_wide_clear", &C, 1, 0.0f, pat_a, off, WIDE_N, pat_b,
+                    off, WIDE_N, NULL);
+  }
+
+  free(raw_a);
+  free(raw_b);
+  free(raw_c);
+  free(pat_a);
+  free(pat_b);
+  free(ga_buf);
+  free(gb_buf);
+}
+
 typedef struct {
   int tid;
   int errors;
@@ -3913,6 +4487,8 @@ int main(void) {
   test_submat2_composition(&rng);
   test_gemm_tight_boundaries(&rng);
   test_gemm_precision(&rng);
+  test_gemm2_same_view_degenerate();
+  test_large_nt_streaming2();
 
   // Arbitrary double-non-1 strides (both inline and multi-threaded paths).
   {

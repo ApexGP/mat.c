@@ -11,6 +11,7 @@ typedef struct {
   const Mat2 *A;
   const Mat2 *B;
   uint32_t N;
+  int use_nt;
 } AddContext;
 
 static void addRows(void *context, uint32_t m0, uint32_t m1) {
@@ -19,7 +20,7 @@ static void addRows(void *context, uint32_t m0, uint32_t m1) {
       ctx->B->col_stride == 1) {
     mat2EwAddContiguous(ctx->C->data, ctx->A->data, ctx->B->data, ctx->N, m0,
                         m1, ctx->C->row_stride, ctx->A->row_stride,
-                        ctx->B->row_stride);
+                        ctx->B->row_stride, ctx->use_nt);
   } else {
     mat2EwAddStrided(ctx->C->data, ctx->A->data, ctx->B->data, ctx->N, m0, m1,
                      ctx->C->row_stride, ctx->C->col_stride, ctx->A->row_stride,
@@ -34,8 +35,12 @@ void addMat2(Mat2 *C, const Mat2 *A, const Mat2 *B) {
   assert(B->rows == C->rows && B->cols == C->cols);
   if (C->rows == 0 || C->cols == 0)
     return;
-  AddContext ctx = {C, A, B, C->cols};
-  mat2ParallelRowsChunked(C->rows, 16, (uint64_t)C->rows * C->cols,
+  const uint64_t total_work = (uint64_t)C->rows * (uint64_t)C->cols;
+  const int use_nt =
+      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
+  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
+  AddContext ctx = {C, A, B, C->cols, use_nt};
+  mat2ParallelRowsChunked(C->rows, min_chunk, total_work,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, addRows, &ctx);
 }
 

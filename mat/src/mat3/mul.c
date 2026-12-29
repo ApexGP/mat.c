@@ -23,14 +23,17 @@
 
 static int mat3SameView(const Mat3 *x, const Mat3 *y) {
   return x->data == y->data && x->batch == y->batch && x->rows == y->rows &&
-         x->cols == y->cols && x->batch_stride == y->batch_stride &&
-         x->row_stride == y->row_stride && x->col_stride == y->col_stride;
+         x->cols == y->cols &&
+         (x->batch == 1u || x->batch_stride == y->batch_stride) &&
+         (x->rows == 1u || x->row_stride == y->row_stride) &&
+         (x->cols == 1u || x->col_stride == y->col_stride);
 }
 
 typedef struct {
   Mat3 *C;
   uint32_t M;
   uint32_t N;
+  int use_nt;
 } Mat3ClearCtx;
 
 static void clear3FlatRows(void *context, uint32_t r0, uint32_t r1) {
@@ -50,7 +53,7 @@ static void clear3FlatRows(void *context, uint32_t r0, uint32_t r1) {
 
     float *c_base = C->data + (size_t)b * C->batch_stride;
     if (contig)
-      mat2EwClearContiguous(c_base, N, i0, i1, C->row_stride);
+      mat2EwClearContiguous(c_base, N, i0, i1, C->row_stride, ctx->use_nt);
     else
       mat2EwClearStrided(c_base, N, i0, i1, C->row_stride, C->col_stride);
     r += (i1 - i0);
@@ -68,8 +71,12 @@ static void clearMat3(Mat3 *C) {
     }
     return;
   }
-  Mat3ClearCtx ctx = {C, C->rows, C->cols};
-  mat2ParallelRowsChunked((uint32_t)total_rows, 16, total_rows * C->cols,
+  const uint64_t total_work = total_rows * (uint64_t)C->cols;
+  const int use_nt =
+      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
+  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
+  Mat3ClearCtx ctx = {C, C->rows, C->cols, use_nt};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
                           MATMUL_EPILOGUE_THREAD_MIN_WORK, clear3FlatRows,
                           &ctx);
 }
@@ -81,6 +88,7 @@ typedef struct {
   uint32_t M;
   uint32_t N;
   int in_place;
+  int use_nt;
 } Mat3ScaleCtx;
 
 static void scale3FlatRows(void *context, uint32_t r0, uint32_t r1) {
@@ -111,7 +119,7 @@ static void scale3FlatRows(void *context, uint32_t r0, uint32_t r1) {
           D->data + (D->batch == 1 ? 0 : (size_t)b * D->batch_stride);
       if (C->col_stride == 1 && D->col_stride == 1)
         mat2EwScaleContiguous(c_base, d_base, ctx->beta, N, i0, i1,
-                              C->row_stride, D->row_stride);
+                              C->row_stride, D->row_stride, ctx->use_nt);
       else
         mat2EwScaleStrided(c_base, d_base, ctx->beta, N, i0, i1, C->row_stride,
                            C->col_stride, D->row_stride, D->col_stride);
@@ -139,8 +147,14 @@ static void scaleMat3(Mat3 *C, const Mat3 *D, float beta) {
     }
     return;
   }
-  Mat3ScaleCtx ctx = {C, D, beta, C->rows, C->cols, in_place};
-  mat2ParallelRowsChunked((uint32_t)total_rows, 16, total_rows * C->cols,
+  const uint64_t total_work = total_rows * (uint64_t)C->cols;
+  const int use_nt = in_place
+                         ? 0
+                         : mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK,
+                                             mat2ActiveThreads());
+  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
+  Mat3ScaleCtx ctx = {C, D, beta, C->rows, C->cols, in_place, use_nt};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
                           MATMUL_EPILOGUE_THREAD_MIN_WORK, scale3FlatRows,
                           &ctx);
 }

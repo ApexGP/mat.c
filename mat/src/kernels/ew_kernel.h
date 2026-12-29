@@ -26,10 +26,14 @@
 #endif
 
 // Contiguous 1D SIMD row kernels shared across Mat2, Mat3, and MatN.
+// When `use_nt` is non-zero, aligned stretches bypass cache write-allocation
+// (RFO) via non-temporal stores (`stnp` on AArch64, `vmovntps` + `sfence` on
+// AVX2).
 void mat2EwAddContiguous(float *restrict c, const float *restrict a,
                          const float *restrict b, uint32_t N, uint32_t m0,
                          uint32_t m1, uint32_t c_row_stride,
-                         uint32_t a_row_stride, uint32_t b_row_stride);
+                         uint32_t a_row_stride, uint32_t b_row_stride,
+                         int use_nt);
 
 void mat2EwAddInPlaceContiguous(float *restrict a, const float *restrict b,
                                 uint32_t N, uint32_t m0, uint32_t m1,
@@ -41,26 +45,68 @@ void mat2EwAxpyContiguous(float *restrict y, const float *restrict x,
 
 void mat2EwScaleContiguous(float *restrict c, const float *restrict d,
                            float beta, uint32_t N, uint32_t m0, uint32_t m1,
-                           uint32_t c_row_stride, uint32_t d_row_stride);
+                           uint32_t c_row_stride, uint32_t d_row_stride,
+                           int use_nt);
 
 void mat2EwScaleInPlaceContiguous(float *c, float beta, uint32_t N, uint32_t m0,
                                   uint32_t m1, uint32_t c_row_stride);
 
 void mat2EwFillContiguous(float *c, float value, uint32_t N, uint32_t m0,
-                          uint32_t m1, uint32_t c_row_stride);
+                          uint32_t m1, uint32_t c_row_stride, int use_nt);
+
+void mat2EwCopyNtContiguous(float *restrict dst, const float *restrict src,
+                            uint32_t N, uint32_t m0, uint32_t m1,
+                            uint32_t dst_row_stride, uint32_t src_row_stride);
 
 // Tile size (in floats) for blocked 2-D transpose and in-place square
 // transpose. Matches 128B Apple Silicon cache lines (2 x 64B on x86-64 /
 // Neoverse) and aligns with `copyMat{2,3}Disjoint`'s `min_chunk = 32`.
 #define MAT2_TRANSPOSE_TILE 32u
 
-// Element-count threshold (>= 16 MB per buffer / 32 MB total traffic) above
-// which disjoint 2-D transpose enables cache-line-aligned non-temporal stores
-// to eliminate write-allocate (RFO) DRAM traffic without hurting L2-resident
-// readback on smaller matrices.
+// Element-count threshold above which disjoint 2-D transpose enables
+// cache-line-aligned non-temporal stores to eliminate write-allocate (RFO)
+// DRAM traffic without hurting cache-resident readback on smaller matrices:
+// 16 MB/buf on ARM64 NEON, 32 MB/buf on x86-64 (preserving 32 MB L3 hits).
 #ifndef MAT2_TRANSPOSE_NT_MIN_WORK
+#if MAT2_HAVE_NEON
 #define MAT2_TRANSPOSE_NT_MIN_WORK (1u << 22)
+#else
+#define MAT2_TRANSPOSE_NT_MIN_WORK (1u << 23)
 #endif
+#endif
+
+// Element-count threshold (8M floats = 32 MB/buf) above which pure-write 1-D
+// elementwise ops (add, scale, fill, clear) use non-temporal stores, staying
+// above Apple Silicon 16 MB P-L2 and x86-64 32 MB L3.
+#ifndef MAT2_EW_NT_MIN_WORK
+#define MAT2_EW_NT_MIN_WORK (1u << 23)
+#endif
+
+// Element-count threshold for contiguous copy NT stores. Disabled on Apple
+// platforms by default to preserve libsystem's tuned `memcpy`.
+#ifndef MAT2_EW_COPY_NT_MIN_WORK
+#if defined(__APPLE__)
+#define MAT2_EW_COPY_NT_MIN_WORK UINT64_MAX
+#else
+#define MAT2_EW_COPY_NT_MIN_WORK MAT2_EW_NT_MIN_WORK
+#endif
+#endif
+
+// Unified NT store gate for 1-D pure-write elementwise kernels. On ARM64 NEON,
+// single-threaded runs keep regular stores so subsequent single-core reads
+// benefit from cache residency; multi-threaded runs and x86-64 bypass RFO.
+static inline int mat2EwShouldUseNt(uint64_t total_elems, uint64_t min_elems,
+                                    uint32_t active_threads) {
+  if (min_elems == UINT64_MAX || total_elems < min_elems)
+    return 0;
+#if MAT2_HAVE_NEON
+  if (active_threads <= 1u)
+    return 0;
+#else
+  (void)active_threads;
+#endif
+  return 1;
+}
 
 // Disjoint 2-D transpose copy for rows [m0, m1) x cols [0, N) when either
 // (dst_col_stride == 1 && src_row_stride == 1) or
@@ -85,7 +131,7 @@ void mat2EwTransposeSquareInPlaceBlockRow(float *p, uint32_t N, uint32_t rs,
 void mat2EwAddAvx2(float *restrict c, const float *restrict a,
                    const float *restrict b, uint32_t N, uint32_t m0,
                    uint32_t m1, uint32_t c_row_stride, uint32_t a_row_stride,
-                   uint32_t b_row_stride);
+                   uint32_t b_row_stride, int use_nt);
 void mat2EwAddInPlaceAvx2(float *restrict a, const float *restrict b,
                           uint32_t N, uint32_t m0, uint32_t m1,
                           uint32_t a_row_stride, uint32_t b_row_stride);
@@ -94,11 +140,14 @@ void mat2EwAxpyAvx2(float *restrict y, const float *restrict x, float alpha,
                     uint32_t x_row_stride);
 void mat2EwScaleAvx2(float *restrict c, const float *restrict d, float beta,
                      uint32_t N, uint32_t m0, uint32_t m1,
-                     uint32_t c_row_stride, uint32_t d_row_stride);
+                     uint32_t c_row_stride, uint32_t d_row_stride, int use_nt);
 void mat2EwScaleInPlaceAvx2(float *c, float beta, uint32_t N, uint32_t m0,
                             uint32_t m1, uint32_t c_row_stride);
 void mat2EwFillAvx2(float *c, float value, uint32_t N, uint32_t m0, uint32_t m1,
-                    uint32_t c_row_stride);
+                    uint32_t c_row_stride, int use_nt);
+void mat2EwCopyNtAvx2(float *restrict dst, const float *restrict src,
+                      uint32_t N, uint32_t m0, uint32_t m1,
+                      uint32_t dst_row_stride, uint32_t src_row_stride);
 void mat2EwCopyTransposedAvx2(float *restrict dst, const float *restrict src,
                               uint32_t N, uint32_t m0, uint32_t m1,
                               uint32_t dst_row_stride, uint32_t dst_col_stride,
@@ -179,9 +228,22 @@ static inline void mat2EwScaleInPlaceStrided(float *c, float beta, uint32_t N,
 }
 
 static inline void mat2EwClearContiguous(float *c, uint32_t N, uint32_t m0,
-                                         uint32_t m1, uint32_t c_row_stride) {
+                                         uint32_t m1, uint32_t c_row_stride,
+                                         int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (use_nt) {
+    mat2EwFillContiguous(c, 0.0f, N, m0, m1, c_row_stride, 1);
+    return;
+  }
+  if (c_row_stride == N) {
+    size_t count = (size_t)(m1 - m0) * (size_t)N;
+    memset(c + (size_t)m0 * N, 0, count * sizeof(*c));
+    return;
+  }
+  const size_t row_bytes = (size_t)N * sizeof(*c);
   for (uint32_t i = m0; i < m1; ++i)
-    memset(c + (size_t)i * c_row_stride, 0, (size_t)N * sizeof(*c));
+    memset(c + (size_t)i * c_row_stride, 0, row_bytes);
 }
 
 static inline void mat2EwClearStrided(float *c, uint32_t N, uint32_t m0,
@@ -250,9 +312,13 @@ mat2EwCopyStrided(float *dst, const float *src, uint32_t N, uint32_t m0,
 static inline void mat2EwCopyContiguous(float *dst, const float *src,
                                         uint32_t N, uint32_t m0, uint32_t m1,
                                         uint32_t dst_row_stride,
-                                        uint32_t src_row_stride) {
+                                        uint32_t src_row_stride, int use_nt) {
   if (m0 >= m1 || N == 0)
     return;
+  if (use_nt) {
+    mat2EwCopyNtContiguous(dst, src, N, m0, m1, dst_row_stride, src_row_stride);
+    return;
+  }
   if (dst_row_stride == N && src_row_stride == N) {
     size_t count = (size_t)(m1 - m0) * (size_t)N;
     memcpy(dst + (size_t)m0 * N, src + (size_t)m0 * N, count * sizeof(*dst));

@@ -76,13 +76,16 @@ static void ewFillScalar(float *c, float value, uint32_t N, uint32_t m0,
 void mat2EwAddContiguous(float *restrict c, const float *restrict a,
                          const float *restrict b, uint32_t N, uint32_t m0,
                          uint32_t m1, uint32_t c_row_stride,
-                         uint32_t a_row_stride, uint32_t b_row_stride) {
+                         uint32_t a_row_stride, uint32_t b_row_stride,
+                         int use_nt) {
 #if MAT2_HAVE_AVX2_RUNTIME
   if (mat2_cpu_has_avx2_fma()) {
-    mat2EwAddAvx2(c, a, b, N, m0, m1, c_row_stride, a_row_stride, b_row_stride);
+    mat2EwAddAvx2(c, a, b, N, m0, m1, c_row_stride, a_row_stride, b_row_stride,
+                  use_nt);
     return;
   }
 #endif
+  (void)use_nt;
   ewAddScalar(c, a, b, N, m0, m1, c_row_stride, a_row_stride, b_row_stride);
 }
 
@@ -112,13 +115,15 @@ void mat2EwAxpyContiguous(float *restrict y, const float *restrict x,
 
 void mat2EwScaleContiguous(float *restrict c, const float *restrict d,
                            float beta, uint32_t N, uint32_t m0, uint32_t m1,
-                           uint32_t c_row_stride, uint32_t d_row_stride) {
+                           uint32_t c_row_stride, uint32_t d_row_stride,
+                           int use_nt) {
 #if MAT2_HAVE_AVX2_RUNTIME
   if (mat2_cpu_has_avx2_fma()) {
-    mat2EwScaleAvx2(c, d, beta, N, m0, m1, c_row_stride, d_row_stride);
+    mat2EwScaleAvx2(c, d, beta, N, m0, m1, c_row_stride, d_row_stride, use_nt);
     return;
   }
 #endif
+  (void)use_nt;
   ewScaleScalar(c, d, beta, N, m0, m1, c_row_stride, d_row_stride);
 }
 
@@ -134,14 +139,27 @@ void mat2EwScaleInPlaceContiguous(float *c, float beta, uint32_t N, uint32_t m0,
 }
 
 void mat2EwFillContiguous(float *c, float value, uint32_t N, uint32_t m0,
-                          uint32_t m1, uint32_t c_row_stride) {
+                          uint32_t m1, uint32_t c_row_stride, int use_nt) {
 #if MAT2_HAVE_AVX2_RUNTIME
   if (mat2_cpu_has_avx2_fma()) {
-    mat2EwFillAvx2(c, value, N, m0, m1, c_row_stride);
+    mat2EwFillAvx2(c, value, N, m0, m1, c_row_stride, use_nt);
     return;
   }
 #endif
+  (void)use_nt;
   ewFillScalar(c, value, N, m0, m1, c_row_stride);
+}
+
+void mat2EwCopyNtContiguous(float *restrict dst, const float *restrict src,
+                            uint32_t N, uint32_t m0, uint32_t m1,
+                            uint32_t dst_row_stride, uint32_t src_row_stride) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwCopyNtAvx2(dst, src, N, m0, m1, dst_row_stride, src_row_stride);
+    return;
+  }
+#endif
+  mat2EwCopyContiguous(dst, src, N, m0, m1, dst_row_stride, src_row_stride, 0);
 }
 
 static void

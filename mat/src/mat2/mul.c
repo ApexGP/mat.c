@@ -72,7 +72,8 @@ static void gemm_macro_rows_range(void *context, uint32_t m0, uint32_t m1) {
 
 static int mat2SameView(const Mat2 *x, const Mat2 *y) {
   return x->data == y->data && x->rows == y->rows && x->cols == y->cols &&
-         x->row_stride == y->row_stride && x->col_stride == y->col_stride;
+         (x->rows == 1u || x->row_stride == y->row_stride) &&
+         (x->cols == 1u || x->col_stride == y->col_stride);
 }
 
 typedef struct {
@@ -81,6 +82,7 @@ typedef struct {
   float beta;
   uint32_t N;
   int in_place;
+  int use_nt;
 } Mat2ScaleRange;
 
 static void mat2ScaleApply(void *context, uint32_t m0, uint32_t m1) {
@@ -97,7 +99,7 @@ static void mat2ScaleApply(void *context, uint32_t m0, uint32_t m1) {
     const Mat2 *D = range->D;
     if (C->col_stride == 1 && D->col_stride == 1)
       mat2EwScaleContiguous(C->data, D->data, range->beta, range->N, m0, m1,
-                            C->row_stride, D->row_stride);
+                            C->row_stride, D->row_stride, range->use_nt);
     else
       mat2EwScaleStrided(C->data, D->data, range->beta, range->N, m0, m1,
                          C->row_stride, C->col_stride, D->row_stride,
@@ -108,13 +110,15 @@ static void mat2ScaleApply(void *context, uint32_t m0, uint32_t m1) {
 typedef struct {
   Mat2 *C;
   uint32_t N;
+  int use_nt;
 } Mat2ClearRange;
 
 static void mat2ClearApply(void *context, uint32_t m0, uint32_t m1) {
   const Mat2ClearRange *range = (const Mat2ClearRange *)context;
   const Mat2 *C = range->C;
   if (C->col_stride == 1)
-    mat2EwClearContiguous(C->data, range->N, m0, m1, C->row_stride);
+    mat2EwClearContiguous(C->data, range->N, m0, m1, C->row_stride,
+                          range->use_nt);
   else
     mat2EwClearStrided(C->data, range->N, m0, m1, C->row_stride, C->col_stride);
 }
@@ -122,8 +126,12 @@ static void mat2ClearApply(void *context, uint32_t m0, uint32_t m1) {
 void mat2Clear(Mat2 *C) {
   if (C->rows == 0 || C->cols == 0)
     return;
-  Mat2ClearRange range = {C, C->cols};
-  mat2ParallelRowsChunked(C->rows, 16, (uint64_t)C->rows * C->cols,
+  const uint64_t total_work = (uint64_t)C->rows * (uint64_t)C->cols;
+  const int use_nt =
+      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
+  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
+  Mat2ClearRange range = {C, C->cols, use_nt};
+  mat2ParallelRowsChunked(C->rows, min_chunk, total_work,
                           MATMUL_EPILOGUE_THREAD_MIN_WORK, mat2ClearApply,
                           &range);
 }
@@ -138,8 +146,14 @@ void mat2Scale(Mat2 *C, const Mat2 *D, float beta) {
   int in_place = mat2SameView(C, D);
   if (in_place && beta == 1.0f)
     return;
-  Mat2ScaleRange range = {C, D, beta, C->cols, in_place};
-  mat2ParallelRowsChunked(C->rows, 16, (uint64_t)C->rows * C->cols,
+  const uint64_t total_work = (uint64_t)C->rows * (uint64_t)C->cols;
+  const int use_nt = in_place
+                         ? 0
+                         : mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK,
+                                             mat2ActiveThreads());
+  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
+  Mat2ScaleRange range = {C, D, beta, C->cols, in_place, use_nt};
+  mat2ParallelRowsChunked(C->rows, min_chunk, total_work,
                           MATMUL_EPILOGUE_THREAD_MIN_WORK, mat2ScaleApply,
                           &range);
 }

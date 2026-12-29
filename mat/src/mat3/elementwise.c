@@ -12,6 +12,7 @@ typedef struct {
   const Mat3 *B;
   uint32_t M;
   uint32_t N;
+  int use_nt;
 } Add3Context;
 
 static void add3FlatRows(void *context, uint32_t r0, uint32_t r1) {
@@ -40,7 +41,7 @@ static void add3FlatRows(void *context, uint32_t r0, uint32_t r1) {
 
     if (contig) {
       mat2EwAddContiguous(c_base, a_base, b_base, N, i0, i1, C->row_stride,
-                          A->row_stride, B->row_stride);
+                          A->row_stride, B->row_stride, ctx->use_nt);
     } else {
       mat2EwAddStrided(c_base, a_base, b_base, N, i0, i1, C->row_stride,
                        C->col_stride, A->row_stride, A->col_stride,
@@ -68,8 +69,12 @@ void addMat3(Mat3 *C, const Mat3 *A, const Mat3 *B) {
     }
     return;
   }
-  Add3Context ctx = {C, A, B, C->rows, C->cols};
-  mat2ParallelRowsChunked((uint32_t)total_rows, 16, total_rows * C->cols,
+  const uint64_t total_work = total_rows * (uint64_t)C->cols;
+  const int use_nt =
+      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
+  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
+  Add3Context ctx = {C, A, B, C->rows, C->cols, use_nt};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, add3FlatRows, &ctx);
 }
 
