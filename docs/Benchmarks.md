@@ -356,7 +356,10 @@ rm -f /tmp/test_mat_x86_rt /tmp/test_mat_x86_static /tmp/test_mat_x86_forced \
       /tmp/gemm_avx2_rt.o /tmp/ew_avx2_rt.o
 ```
 
-*(On native x86-64 Linux, drop `-arch x86_64` and add `-D_POSIX_C_SOURCE=200809L`.)*
+*(On native x86-64 Linux, drop `-arch x86_64`, add
+`-D_POSIX_C_SOURCE=200809L`, and pass `-march=x86-64` on the non-AVX2 TUs in
+check C when the system compiler defaults to `x86-64-v3`, such as Ubuntu 26.04
+GCC.)*
 
 #### C++17 `extern "C"` linkage check
 

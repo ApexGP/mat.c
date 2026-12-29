@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install clang-format 23.x and verify formatting
         run: |
@@ -52,7 +52,7 @@ jobs:
             cxx: clang++
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify toolchain and CPU info
         run: |
@@ -99,14 +99,14 @@ jobs:
             -c mat/src/kernels/gemm_avx2.c -o /tmp/gemm_avx2_rt.o
           ${{ matrix.cc }} -mavx2 -mfma -DMAT2_FORCE_RUNTIME_AVX2 $CFLAGS_COMMON \
             -c mat/src/kernels/ew_avx2.c -o /tmp/ew_avx2_rt.o
-          ${{ matrix.cc }} $CFLAGS_COMMON \
+          ${{ matrix.cc }} -march=x86-64 $CFLAGS_COMMON \
             /tmp/gemm_avx2_rt.o /tmp/ew_avx2_rt.o \
             mat/src/runtime/*.c \
             mat/src/kernels/gemm_neon.c mat/src/kernels/gemm_scalar.c \
             mat/src/kernels/ew_neon.c mat/src/kernels/ew_scalar.c \
             mat/src/mat2/*.c mat/src/mat3/*.c \
             vendor/rng/rng.c tests/test_mat.c -lm -o /tmp/test_mat_forced
-          ${{ matrix.cc }} $CFLAGS_COMMON \
+          ${{ matrix.cc }} -march=x86-64 $CFLAGS_COMMON \
             /tmp/gemm_avx2_rt.o /tmp/ew_avx2_rt.o \
             mat/src/runtime/*.c \
             mat/src/kernels/gemm_neon.c mat/src/kernels/gemm_scalar.c \
@@ -128,7 +128,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Print toolchain and CPU info
         run: |
@@ -165,7 +165,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Print toolchain and CPU info
         run: |
@@ -249,7 +249,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configure MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -410,7 +410,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup MSYS2 UCRT64
         uses: msys2/setup-msys2@v2
