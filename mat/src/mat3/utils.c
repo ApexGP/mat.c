@@ -219,9 +219,10 @@ static void copyMat3Disjoint(Mat3 *dst, const Mat3 *src) {
   int use_nt = 0;
   if (kind == COPY_MAT3_TRANSPOSED) {
     use_nt = (total_work >= MAT2_TRANSPOSE_NT_MIN_WORK);
-  } else if (kind == COPY_MAT3_PACKED || kind == COPY_MAT3_CONTIGUOUS) {
-    use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_COPY_NT_MIN_WORK,
-                               mat2ActiveThreads());
+  } else if (kind == COPY_MAT3_PACKED ||
+             (kind == COPY_MAT3_CONTIGUOUS &&
+              (uint64_t)M * (uint64_t)N >= MAT2_EW_SLICE_NT_MIN_ELEMS)) {
+    use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_COPY_NT_MIN_WORK);
   }
   CopyMat3Context cc = {
       .dst = dst->data,
@@ -365,8 +366,8 @@ void copyMat3(Mat3 *dst, const Mat3 *src) {
       dst_off_ok && src_off_ok && dst_rc_off < dst->batch_stride &&
       src_rc_off < src->batch_stride) {
     const uint64_t slice_work = (uint64_t)M * (uint64_t)N;
-    if (B >= mat2ActiveThreads() ||
-        slice_work < MAT2_ELEMENTWISE_THREAD_MIN_WORK) {
+    if (slice_work < MAT2_ELEMENTWISE_THREAD_MIN_WORK ||
+        B >= mat2ActiveThreads()) {
       CopyMat3SlicesContext sc = {dst, src};
       uint64_t total_work =
           slice_work <= UINT64_MAX / B ? slice_work * B : UINT64_MAX;
@@ -464,6 +465,7 @@ typedef struct {
   float value;
   uint32_t M;
   uint32_t N;
+  int packed;
   int use_nt;
 } FillMat3Context;
 
@@ -472,6 +474,12 @@ static void fillMat3FlatRows(void *context, uint32_t r0, uint32_t r1) {
   const Mat3 *m = c->m;
   const uint32_t M = c->M;
   const uint32_t N = c->N;
+
+  if (c->packed) {
+    mat2EwFillContiguous(m->data, c->value, N, r0, r1, N, c->use_nt);
+    return;
+  }
+
   const int contig = (m->col_stride == 1);
 
   uint32_t r = r0;
@@ -505,11 +513,18 @@ void fillMat3(Mat3 *m, float value) {
     }
     return;
   }
-  const uint64_t total_work = total_rows * (uint64_t)m->cols;
-  const int use_nt =
-      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
-  FillMat3Context fc = {m, value, m->rows, m->cols, use_nt};
-  uint32_t min_chunk = m->cols >= 128u ? 1u : 16u;
+  const uint32_t B = m->batch;
+  const uint32_t M = m->rows;
+  const uint32_t N = m->cols;
+  const int packed = m->col_stride == 1u && (M == 1u || m->row_stride == N) &&
+                     (B == 1u || m->batch_stride == (uint64_t)M * (uint64_t)N);
+  const uint64_t total_work = total_rows * (uint64_t)N;
+  const uint64_t slice_elems = (uint64_t)M * (uint64_t)N;
+  const int use_nt = (packed || slice_elems >= MAT2_EW_SLICE_NT_MIN_ELEMS)
+                         ? mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK)
+                         : 0;
+  FillMat3Context fc = {m, value, M, N, packed, use_nt};
+  uint32_t min_chunk = N >= 128u ? 1u : 16u;
   mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, fillMat3FlatRows,
                           &fc);

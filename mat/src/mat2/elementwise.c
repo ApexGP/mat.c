@@ -36,8 +36,7 @@ void addMat2(Mat2 *C, const Mat2 *A, const Mat2 *B) {
   if (C->rows == 0 || C->cols == 0)
     return;
   const uint64_t total_work = (uint64_t)C->rows * (uint64_t)C->cols;
-  const int use_nt =
-      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
+  const int use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK);
   const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
   AddContext ctx = {C, A, B, C->cols, use_nt};
   mat2ParallelRowsChunked(C->rows, min_chunk, total_work,
@@ -69,8 +68,9 @@ void addMat2InPlace(Mat2 *A, const Mat2 *B) {
   assert(A->rows == B->rows && A->cols == B->cols);
   if (A->rows == 0 || A->cols == 0)
     return;
+  const uint32_t min_chunk = A->cols >= 128u ? 1u : 16u;
   AddInPlaceContext ctx = {A, B, A->cols};
-  mat2ParallelRowsChunked(A->rows, 16, (uint64_t)A->rows * A->cols,
+  mat2ParallelRowsChunked(A->rows, min_chunk, (uint64_t)A->rows * A->cols,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, addInPlaceRows,
                           &ctx);
 }
@@ -101,8 +101,9 @@ void axpyMat2(Mat2 *Y, float alpha, const Mat2 *X) {
   assert(Y->rows == X->rows && Y->cols == X->cols);
   if (Y->rows == 0 || Y->cols == 0)
     return;
+  const uint32_t min_chunk = Y->cols >= 128u ? 1u : 16u;
   AxpyContext ctx = {Y, X, alpha, Y->cols};
-  mat2ParallelRowsChunked(Y->rows, 16, (uint64_t)Y->rows * Y->cols,
+  mat2ParallelRowsChunked(Y->rows, min_chunk, (uint64_t)Y->rows * Y->cols,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, axpyRows, &ctx);
 }
 

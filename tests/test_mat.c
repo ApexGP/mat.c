@@ -4294,6 +4294,279 @@ static void test_large_nt_streaming2(void) {
   free(gb_buf);
 }
 
+// ============================================================================
+// Wide-short MT in-place & tall-skinny compact 1D flattening coverage
+// ============================================================================
+
+static void verify_ew2_inplace_flat_case(const char *tag, uint32_t M,
+                                         uint32_t N, uint32_t pad, size_t off_a,
+                                         size_t off_b, float scale_beta,
+                                         float *base_a, float *base_b,
+                                         const float *pat_a, const float *pat_b,
+                                         float *nan_buf, size_t guard) {
+  const float SENTINEL = 12345.625f;
+  const float AXPY_ALPHA = -1.5f;
+  const uint32_t rs = N + pad;
+  const size_t span = (size_t)M * rs;
+  float *ap = base_a + off_a;
+  float *bp = base_b + off_b;
+  char step_tag[96];
+
+  nt2_fill_repeat(ap, span, pat_a, NT2_PAT_LEN);
+  nt2_fill_repeat(bp, span, pat_b, NT2_PAT_LEN);
+  nt2_set_guards(ap, span, guard, SENTINEL);
+  nt2_set_guards(bp, span, guard, SENTINEL);
+  if (pad > 0u) {
+    nt2_set_row_pad(ap, M, N, rs, SENTINEL);
+    nt2_set_row_pad(bp, M, N, rs, SENTINEL);
+  }
+
+  Mat2 A = {M, N, rs, 1u, ap};
+  Mat2 B = {M, N, rs, 1u, bp};
+  Mat2 Ga = {M, 1u, 1u, 1u, nan_buf};
+  Mat2 Gb = {1u, N, N, 1u, nan_buf};
+
+  // 1) addMat2InPlace: A = a0 + b0
+  addMat2InPlace(&A, &B);
+  snprintf(step_tag, sizeof(step_tag), "%s_add_ip_guard", tag);
+  nt2_check_guards(step_tag, ap, span, guard, SENTINEL);
+  nt2_check_guards(step_tag, bp, span, guard, SENTINEL);
+  if (pad > 0u) {
+    snprintf(step_tag, sizeof(step_tag), "%s_add_ip_pad", tag);
+    nt2_check_row_pad(step_tag, ap, M, N, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_add_ip", tag);
+  {
+    size_t idx = 0u;
+    int errs = 0;
+    for (uint32_t i = 0; i < M; ++i) {
+      const float *row = ap + (size_t)i * rs;
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = pat_a[idx] + pat_b[idx];
+        if (!float_bits_eq(row[j], exp)) {
+          if (errs < 6)
+            check_fail(step_tag, row[j], exp, i, j);
+          else
+            ++g_failures;
+          ++errs;
+        }
+        if (++idx == NT2_PAT_LEN)
+          idx = 0u;
+      }
+      idx += pad;
+      if (idx >= NT2_PAT_LEN)
+        idx -= NT2_PAT_LEN;
+    }
+  }
+
+  // 2) axpyMat2: A = (a0 + b0) + (-1.5f) * b0
+  axpyMat2(&A, AXPY_ALPHA, &B);
+  snprintf(step_tag, sizeof(step_tag), "%s_axpy_guard", tag);
+  nt2_check_guards(step_tag, ap, span, guard, SENTINEL);
+  if (pad > 0u) {
+    snprintf(step_tag, sizeof(step_tag), "%s_axpy_pad", tag);
+    nt2_check_row_pad(step_tag, ap, M, N, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_axpy", tag);
+  {
+    size_t idx = 0u;
+    int errs = 0;
+    for (uint32_t i = 0; i < M; ++i) {
+      const float *row = ap + (size_t)i * rs;
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = (pat_a[idx] + pat_b[idx]) + AXPY_ALPHA * pat_b[idx];
+        if (!float_bits_eq(row[j], exp)) {
+          if (errs < 6)
+            check_fail(step_tag, row[j], exp, i, j);
+          else
+            ++g_failures;
+          ++errs;
+        }
+        if (++idx == NT2_PAT_LEN)
+          idx = 0u;
+      }
+      idx += pad;
+      if (idx >= NT2_PAT_LEN)
+        idx -= NT2_PAT_LEN;
+    }
+  }
+
+  // 3) gemmMat2(alpha=0, D==C, beta=scale_beta): in-place scale
+  gemmMat2(&A, &Ga, &Gb, 0.0f, &A, scale_beta);
+  snprintf(step_tag, sizeof(step_tag), "%s_scale_ip_guard", tag);
+  nt2_check_guards(step_tag, ap, span, guard, SENTINEL);
+  if (pad > 0u) {
+    snprintf(step_tag, sizeof(step_tag), "%s_scale_ip_pad", tag);
+    nt2_check_row_pad(step_tag, ap, M, N, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_scale_ip", tag);
+  {
+    size_t idx = 0u;
+    int errs = 0;
+    for (uint32_t i = 0; i < M; ++i) {
+      const float *row = ap + (size_t)i * rs;
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp =
+            ((pat_a[idx] + pat_b[idx]) + AXPY_ALPHA * pat_b[idx]) * scale_beta;
+        if (!float_bits_eq(row[j], exp)) {
+          if (errs < 6)
+            check_fail(step_tag, row[j], exp, i, j);
+          else
+            ++g_failures;
+          ++errs;
+        }
+        if (++idx == NT2_PAT_LEN)
+          idx = 0u;
+      }
+      idx += pad;
+      if (idx >= NT2_PAT_LEN)
+        idx -= NT2_PAT_LEN;
+    }
+  }
+}
+
+static void test_ew2_wide_and_tall_flat(void) {
+  const uint32_t WIDE_M = 8u;
+  const uint32_t WIDE_N = 131072u;
+  const uint32_t WIDE_PAD = 5u;
+  const size_t MAX_SPAN = (size_t)WIDE_M * (WIDE_N + WIDE_PAD);
+  const size_t GUARD = 64u;
+  const size_t MAX_OFF = 4u;
+  const size_t RAW_CAP = GUARD + 16u + MAX_OFF + MAX_SPAN + GUARD;
+
+  float *raw_a = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_b = (float *)malloc(RAW_CAP * sizeof(float));
+  float *pat_a = (float *)malloc((size_t)NT2_PAT_LEN * sizeof(float));
+  float *pat_b = (float *)malloc((size_t)NT2_PAT_LEN * sizeof(float));
+  float *nan_buf = (float *)malloc((size_t)WIDE_N * sizeof(float));
+  if (!raw_a || !raw_b || !pat_a || !pat_b || !nan_buf) {
+    fprintf(stderr, "FAIL [test_ew2_wide_and_tall_flat]: allocation failed\n");
+    ++g_failures;
+    free(raw_a);
+    free(raw_b);
+    free(pat_a);
+    free(pat_b);
+    free(nan_buf);
+    return;
+  }
+
+  // Exact dyadic patterns (odd/16 and non-zero halves) guarantee bit-exact
+  // results across addInPlace, axpy(-1.5f), and scaleInPlace(1.75f / -2.25f)
+  // regardless of FMA contraction.
+  for (uint32_t k = 0; k < NT2_PAT_LEN; ++k) {
+    uint64_t ha = nt2_splitmix64((uint64_t)k ^ 0x55AA33CC11EE7799ULL);
+    int32_t qa = (int32_t)(ha % 512u) - 256;
+    pat_a[k] = (float)(2 * qa + 1) * 0.0625f;
+
+    uint64_t hb = nt2_splitmix64((uint64_t)k ^ 0x9977EE11CC33AA55ULL);
+    int32_t qb = (int32_t)(hb % 64u) - 32;
+    if (qb >= 0)
+      ++qb;
+    pat_b[k] = (float)qb * 0.5f;
+  }
+  for (uint32_t i = 0; i < WIDE_N; ++i)
+    nan_buf[i] = NAN;
+
+  float *base_a = nt2_align64_guard_base(raw_a, GUARD);
+  float *base_b = nt2_align64_guard_base(raw_b, GUARD);
+
+  // 1) Wide-short matrices (8 x 131072 = 1M > MAT2_ELEMENTWISE_THREAD_MIN_WORK)
+  //    in both compact and row-padded layouts.
+  verify_ew2_inplace_flat_case("ew2_wide_compact_8x131072", WIDE_M, WIDE_N, 0u,
+                               1u, 4u, 1.75f, base_a, base_b, pat_a, pat_b,
+                               nan_buf, GUARD);
+  verify_ew2_inplace_flat_case("ew2_wide_padded_8x131072", WIDE_M, WIDE_N,
+                               WIDE_PAD, 1u, 4u, 1.75f, base_a, base_b, pat_a,
+                               pat_b, nan_buf, GUARD);
+
+  // 2) Compact tall-skinny matrices with odd short columns (> 512K -> MT)
+  //    exercising 1D flattening and unaligned starts / odd scalar tails.
+  verify_ew2_inplace_flat_case("ew2_tall_131072x5", 131072u, 5u, 0u, 1u, 1u,
+                               -2.25f, base_a, base_b, pat_a, pat_b, nan_buf,
+                               GUARD);
+  verify_ew2_inplace_flat_case("ew2_tall_131072x7", 131072u, 7u, 0u, 4u, 1u,
+                               -2.25f, base_a, base_b, pat_a, pat_b, nan_buf,
+                               GUARD);
+  verify_ew2_inplace_flat_case("ew2_tall_65537x9_odd", 65537u, 9u, 0u, 3u, 2u,
+                               -2.25f, base_a, base_b, pat_a, pat_b, nan_buf,
+                               GUARD);
+
+  free(raw_a);
+  free(raw_b);
+  free(pat_a);
+  free(pat_b);
+  free(nan_buf);
+}
+
+static void test_env_num_threads_parsing(Rng *rng) {
+  const char *prev_env = getenv("MAT2_NUM_THREADS");
+  char *saved_env = NULL;
+  if (prev_env) {
+    size_t len = strlen(prev_env) + 1u;
+    saved_env = (char *)malloc(len);
+    if (saved_env)
+      memcpy(saved_env, prev_env, len);
+  }
+
+  // Record default thread count with MAT2_NUM_THREADS unset.
+  test_set_env("MAT2_NUM_THREADS", NULL);
+  mat2SetNumThreads(0);
+  const uint32_t def_threads = mat2GetNumThreads();
+  if (def_threads < 1u || def_threads > 16u) {
+    fprintf(stderr, "FAIL [env MAT2_NUM_THREADS default]: got=%u\n",
+            def_threads);
+    ++g_failures;
+  }
+
+  // Invalid / boundary strings must safely fall back to def_threads.
+  const char *invalid_vals[] = {
+      "-1", "-16", "0", "", "abc", "4abc", "+2",
+  };
+  for (size_t i = 0; i < sizeof(invalid_vals) / sizeof(invalid_vals[0]); ++i) {
+    test_set_env("MAT2_NUM_THREADS", invalid_vals[i]);
+    mat2SetNumThreads(0);
+    uint32_t got = mat2GetNumThreads();
+    if (got != def_threads) {
+      fprintf(stderr, "FAIL [env MAT2_NUM_THREADS=\"%s\"]: got=%u exp=%u\n",
+              invalid_vals[i], got, def_threads);
+      ++g_failures;
+    }
+  }
+
+  // Overflow string (ERANGE) must clamp to a valid positive upper bound.
+  test_set_env("MAT2_NUM_THREADS", "999999999999999999999999999");
+  mat2SetNumThreads(0);
+  {
+    uint32_t got = mat2GetNumThreads();
+    if (got < 1u || got > 16u || got < def_threads) {
+      fprintf(stderr, "FAIL [env MAT2_NUM_THREADS overflow]: got=%u (def=%u)\n",
+              got, def_threads);
+      ++g_failures;
+    }
+  }
+
+  // Valid whitespace-padded value " 2 " must parse to 2 pre- and post-init.
+  test_set_env("MAT2_NUM_THREADS", " 2 ");
+  mat2SetNumThreads(0);
+  if (mat2GetNumThreads() != 2u) {
+    fprintf(stderr, "FAIL [env MAT2_NUM_THREADS=\" 2 \"]: got=%u exp=2\n",
+            mat2GetNumThreads());
+    ++g_failures;
+  }
+  verify_gemm_case("env_threads_ws_2", 128, 128, 128, 0, 0, 0, 0, 0, 1.0f, 0.0f,
+                   rng);
+  if (mat2GetNumThreads() != 2u) {
+    fprintf(stderr,
+            "FAIL [env MAT2_NUM_THREADS=\" 2 \" post-init]: got=%u exp=2\n",
+            mat2GetNumThreads());
+    ++g_failures;
+  }
+
+  test_set_env("MAT2_NUM_THREADS", saved_env);
+  free(saved_env);
+  mat2SetNumThreads(0);
+}
+
 typedef struct {
   int tid;
   int errors;
@@ -4489,6 +4762,7 @@ int main(void) {
   test_gemm_precision(&rng);
   test_gemm2_same_view_degenerate();
   test_large_nt_streaming2();
+  test_ew2_wide_and_tall_flat();
 
   // Arbitrary double-non-1 strides (both inline and multi-threaded paths).
   {
@@ -4589,6 +4863,7 @@ int main(void) {
   }
 
   // MAT2_NUM_THREADS env var + repeated thread-pool teardown/rebuild.
+  test_env_num_threads_parsing(&rng);
   {
     const char *prev_env = getenv("MAT2_NUM_THREADS");
     char *saved_env = NULL;

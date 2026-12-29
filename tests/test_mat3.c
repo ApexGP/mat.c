@@ -3822,6 +3822,640 @@ static void test_large_nt_streaming3(void) {
   free(gb_buf);
 }
 
+// ============================================================================
+// P2.5 Mat3 packed 1D flatten + NT, small-slice non-packed/broadcast &
+// wide-short
+// ============================================================================
+
+static void ew3_init_dyadic_patterns(float *pat_a, float *pat_b) {
+  // Exact dyadic values:
+  //   pat_a: odd/16 in [-31.9375, 31.9375] (never 0)
+  //   pat_b: non-zero halves in [-16.0, 16.0] \ {0}
+  // Guarantees every intermediate/final value in fill, clear, copy, add,
+  // addInPlace, axpy(-1.25f / -1.5f), scale(+/-1.5f), scaleInPlace(-0.75f)
+  // is bit-exact under FMA and non-FMA and distinct from SENTINEL.
+  for (uint32_t k = 0; k < NT3_PAT_LEN; ++k) {
+    uint64_t ha = nt3_splitmix64((uint64_t)k ^ 0xA1B2C3D4E5F60718ULL);
+    int32_t qa = (int32_t)(ha % 512u) - 256;
+    pat_a[k] = (float)(2 * qa + 1) * 0.0625f;
+
+    uint64_t hb = nt3_splitmix64((uint64_t)k ^ 0x1807F6E5D4C3B2A1ULL);
+    int32_t qb = (int32_t)(hb % 64u) - 32;
+    if (qb >= 0)
+      ++qb;
+    pat_b[k] = (float)qb * 0.5f;
+  }
+}
+
+// mode:
+//   0 = fill(scalar)
+//   1 = clear(+0.0f)
+//   2 = copy(a_src)
+//   3 = scale(scalar * b)
+//   4 = add(a + b)
+//   5 = addInPlace after add: (a + b) + b
+//   6 = axpy(-1.25f) after addInPlace: ((a + b) + b) + (-1.25f) * b
+//   7 = scaleInPlace(scalar) after axpy: (((a + b) + b) + (-1.25f) * b) *
+//   scalar
+static void ew3_verify_all(const char *tag, const Mat3 *C, int mode,
+                           float scalar, const float *a_src, const float *pat_a,
+                           const float *pat_b, size_t b1_pat_base, uint32_t bs,
+                           uint32_t rs, int b_bcast) {
+  const uint32_t B = C->batch;
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const uint32_t rpad = rs - N;
+  const uint32_t bpad = bs - M * rs;
+  size_t ia = 0u;
+  int errs = 0;
+
+  for (uint32_t b = 0; b < B; ++b) {
+    const float *cb = C->data + (size_t)b * bs;
+    const float *ab = (mode == 2) ? (a_src + (size_t)b * bs) : NULL;
+    size_t ib = b_bcast ? b1_pat_base : ia;
+    for (uint32_t i = 0; i < M; ++i) {
+      const float *cr = cb + (size_t)i * rs;
+      const float *ar = (mode == 2) ? (ab + (size_t)i * rs) : NULL;
+      for (uint32_t j = 0; j < N; ++j) {
+        float got = cr[j];
+        float exp;
+        if (mode == 0) {
+          exp = scalar;
+        } else if (mode == 1) {
+          exp = 0.0f;
+        } else if (mode == 2) {
+          exp = ar[j];
+        } else if (mode == 3) {
+          exp = scalar * pat_b[ib];
+        } else if (mode == 4) {
+          exp = pat_a[ia] + pat_b[ib];
+        } else if (mode == 5) {
+          exp = (pat_a[ia] + pat_b[ib]) + pat_b[ib];
+        } else if (mode == 6) {
+          exp = ((pat_a[ia] + pat_b[ib]) + pat_b[ib]) + (-1.25f) * pat_b[ib];
+        } else {
+          exp = (((pat_a[ia] + pat_b[ib]) + pat_b[ib]) + (-1.25f) * pat_b[ib]) *
+                scalar;
+        }
+        if (!float_bit_eq(got, exp)) {
+          if (errs < 6)
+            check_fail(tag, got, exp, b, i, j);
+          else
+            ++g_failures;
+          ++errs;
+        }
+        if (++ia == NT3_PAT_LEN)
+          ia = 0u;
+        if (++ib == NT3_PAT_LEN)
+          ib = 0u;
+      }
+      ia += rpad;
+      if (ia >= NT3_PAT_LEN)
+        ia -= NT3_PAT_LEN;
+      ib += rpad;
+      if (ib >= NT3_PAT_LEN)
+        ib -= NT3_PAT_LEN;
+    }
+    ia += bpad;
+    if (ia >= NT3_PAT_LEN)
+      ia -= NT3_PAT_LEN;
+  }
+}
+
+static void test_large_batch_packed_nt3(void) {
+  // Large-batch, small-slice packed 3D tensor: [65536, 16, 9] = 9,437,184
+  // floats (>= 8M NT threshold, odd N = 9) exercising cross-batch 1D
+  // flattening, single alignment peel/sfence, and scalar tail cleanup.
+  const uint32_t B = 65536u;
+  const uint32_t M = 16u;
+  const uint32_t N = 9u;
+  const uint32_t RS = N;
+  const uint32_t BS = M * N;
+  const size_t SPAN = (size_t)B * BS;
+  const size_t GUARD = 64u;
+  const size_t MAX_OFF = 4u;
+  const size_t RAW_CAP = GUARD + 16u + MAX_OFF + SPAN + GUARD;
+
+  const float SENTINEL = 12345.625f;
+  const float QNAN = make_float_bits(0x7FC12345u);
+
+  float *raw_a = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_b = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_c = (float *)malloc(RAW_CAP * sizeof(float));
+  float *pat_a = (float *)malloc((size_t)NT3_PAT_LEN * sizeof(float));
+  float *pat_b = (float *)malloc((size_t)NT3_PAT_LEN * sizeof(float));
+  if (!raw_a || !raw_b || !raw_c || !pat_a || !pat_b) {
+    fprintf(stderr, "FAIL [test_large_batch_packed_nt3]: allocation failed\n");
+    ++g_failures;
+    free(raw_a);
+    free(raw_b);
+    free(raw_c);
+    free(pat_a);
+    free(pat_b);
+    return;
+  }
+
+  ew3_init_dyadic_patterns(pat_a, pat_b);
+
+  float ga_buf[16];
+  float gb_buf[9];
+  for (uint32_t i = 0; i < M; ++i)
+    ga_buf[i] = NAN;
+  for (uint32_t j = 0; j < N; ++j)
+    gb_buf[j] = NAN;
+  Mat3 Ga = {1u, M, 1u, M, 1u, 1u, ga_buf};
+  Mat3 Gb = {1u, 1u, N, N, N, 1u, gb_buf};
+
+  float *base_a = nt3_align64_guard_base(raw_a, GUARD);
+  float *base_b = nt3_align64_guard_base(raw_b, GUARD);
+  float *base_c = nt3_align64_guard_base(raw_c, GUARD);
+
+  const size_t offs[2] = {1u, 4u}; // +4B (non-16B) and +16B (peel path)
+  for (size_t oi = 0; oi < 2u; ++oi) {
+    const size_t off = offs[oi];
+    float *ap = base_a + off;
+    float *bp = base_b + off;
+    float *cp = base_c + off;
+
+    nt3_fill_repeat(ap, SPAN, pat_a, NT3_PAT_LEN);
+    nt3_fill_repeat(bp, SPAN, pat_b, NT3_PAT_LEN);
+    nt3_set_guards(ap, SPAN, GUARD, SENTINEL);
+    nt3_set_guards(bp, SPAN, GUARD, SENTINEL);
+    nt3_set_guards(cp, SPAN, GUARD, SENTINEL);
+    cp[0] = SENTINEL;
+    cp[SPAN - 1u] = SENTINEL;
+
+    Mat3 A = {B, M, N, BS, RS, 1u, ap};
+    Mat3 Bm = {B, M, N, BS, RS, 1u, bp};
+    Mat3 C = {B, M, N, BS, RS, 1u, cp};
+
+    // 1) fillMat3(qNaN)
+    fillMat3(&C, QNAN);
+    nt3_check_guards("lb_packed_fill_qnan_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_fill_qnan", &C, 0, QNAN, NULL, pat_a, pat_b, 0u,
+                   BS, RS, 0);
+
+    // 2) gemmMat3(alpha=0, D=NULL) -> clearMat3 (+0.0f clobbers qNaN)
+    gemmMat3(&C, &Ga, &Gb, 0.0f, NULL, 0.0f);
+    nt3_check_guards("lb_packed_clear_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_clear", &C, 1, 0.0f, NULL, pat_a, pat_b, 0u, BS,
+                   RS, 0);
+
+    // 3) fillMat3(-0.0f) preserves sign bit over +0.0f
+    fillMat3(&C, -0.0f);
+    nt3_check_guards("lb_packed_fill_negzero_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_fill_negzero", &C, 0, -0.0f, NULL, pat_a, pat_b,
+                   0u, BS, RS, 0);
+
+    // 4) gemmMat3(alpha=0, D!=C, beta=1.5f) -> scaleMat3 out-of-place
+    gemmMat3(&C, &Ga, &Gb, 0.0f, &Bm, 1.5f);
+    nt3_check_guards("lb_packed_scale_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_scale", &C, 3, 1.5f, NULL, pat_a, pat_b, 0u, BS,
+                   RS, 0);
+
+    // 5) addMat3 (non-broadcast)
+    addMat3(&C, &A, &Bm);
+    nt3_check_guards("lb_packed_add_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_add", &C, 4, 0.0f, NULL, pat_a, pat_b, 0u, BS, RS,
+                   0);
+
+    // 6) addMat3InPlace (non-broadcast)
+    addMat3InPlace(&C, &Bm);
+    nt3_check_guards("lb_packed_add_ip_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_add_ip", &C, 5, 0.0f, NULL, pat_a, pat_b, 0u, BS,
+                   RS, 0);
+
+    // 7) axpyMat3 (non-broadcast)
+    axpyMat3(&C, -1.25f, &Bm);
+    nt3_check_guards("lb_packed_axpy_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_axpy", &C, 6, 0.0f, NULL, pat_a, pat_b, 0u, BS,
+                   RS, 0);
+
+    // 8) gemmMat3(alpha=0, D==C, beta=-0.75f) -> scaleMat3 in-place
+    gemmMat3(&C, &Ga, &Gb, 0.0f, &C, -0.75f);
+    nt3_check_guards("lb_packed_scale_ip_guard", cp, SPAN, GUARD, SENTINEL);
+    nt3_check_guards("lb_packed_src_a_guard", ap, SPAN, GUARD, SENTINEL);
+    nt3_check_guards("lb_packed_src_b_guard", bp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_scale_ip", &C, 7, -0.75f, NULL, pat_a, pat_b, 0u,
+                   BS, RS, 0);
+  }
+
+  free(raw_a);
+  free(raw_b);
+  free(raw_c);
+  free(pat_a);
+  free(pat_b);
+}
+
+static void verify_small_slice3_case(const char *prefix, uint32_t B, uint32_t M,
+                                     uint32_t N, uint32_t rpad, uint32_t bpad,
+                                     size_t off_a, size_t off_bc, float *base_a,
+                                     float *base_b, float *base_c,
+                                     const float *pat_a, const float *pat_b,
+                                     size_t guard) {
+  if (M > 32u || N > 32u)
+    return;
+
+  const float SENTINEL = 12345.625f;
+  const float QNAN = make_float_bits(0x7FC12345u);
+  const float NQNAN = make_float_bits(0xFFC54321u);
+  const uint32_t rs = N + rpad;
+  const uint32_t bs = M * rs + bpad;
+  const size_t span = (size_t)B * bs;
+  const int padded = (rpad > 0u || bpad > 0u);
+  const size_t b1_slice = 7u;
+  const size_t b1_pat_base = (b1_slice * (size_t)bs) % NT3_PAT_LEN;
+  char tag[96];
+
+  float *ap = base_a + off_a;
+  float *bp = base_b + off_bc;
+  float *cp = base_c + off_bc;
+
+  nt3_fill_repeat(ap, span, pat_a, NT3_PAT_LEN);
+  nt3_fill_repeat(bp, span, pat_b, NT3_PAT_LEN);
+  nt3_set_guards(ap, span, guard, SENTINEL);
+  nt3_set_guards(bp, span, guard, SENTINEL);
+  nt3_set_guards(cp, span, guard, SENTINEL);
+  if (padded) {
+    nt3_set_padding(ap, B, M, N, bs, rs, SENTINEL);
+    nt3_set_padding(bp, B, M, N, bs, rs, SENTINEL);
+    nt3_set_padding(cp, B, M, N, bs, rs, SENTINEL);
+  }
+
+  float ga_buf[32];
+  float gb_buf[32];
+  for (uint32_t i = 0; i < M; ++i)
+    ga_buf[i] = NAN;
+  for (uint32_t j = 0; j < N; ++j)
+    gb_buf[j] = NAN;
+
+  Mat3 Ga = {1u, M, 1u, M, 1u, 1u, ga_buf};
+  Mat3 Gb = {1u, 1u, N, N, N, 1u, gb_buf};
+  Mat3 A = {B, M, N, bs, rs, 1u, ap};
+  Mat3 Bm = {B, M, N, bs, rs, 1u, bp};
+  Mat3 B1 = {1u, M, N, bs + 19u, rs, 1u, bp + b1_slice * (size_t)bs};
+  Mat3 C = {B, M, N, bs, rs, 1u, cp};
+
+  if (!padded) {
+    // Compact C/A with B[1]/D[1] broadcast: broadcast must disable cross-batch
+    // 1D flattening even though strides are packed.
+    gemmMat3(&C, &Ga, &Gb, 0.0f, &B1, 1.5f);
+    snprintf(tag, sizeof(tag), "%s_scale_d1_guard", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_scale_d1", prefix);
+    ew3_verify_all(tag, &C, 3, 1.5f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   1);
+
+    addMat3(&C, &A, &B1);
+    snprintf(tag, sizeof(tag), "%s_add_b1_guard", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_add_b1", prefix);
+    ew3_verify_all(tag, &C, 4, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   1);
+
+    addMat3InPlace(&C, &B1);
+    snprintf(tag, sizeof(tag), "%s_add_ip_b1_guard", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_add_ip_b1", prefix);
+    ew3_verify_all(tag, &C, 5, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   1);
+
+    axpyMat3(&C, -1.25f, &B1);
+    snprintf(tag, sizeof(tag), "%s_axpy_b1_guard", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_axpy_b1", prefix);
+    ew3_verify_all(tag, &C, 6, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   1);
+    return;
+  }
+
+  // Padded non-packed path (packed == 0): verify all ops preserve row/batch
+  // padding sentinels and produce exact results.
+  fillMat3(&C, QNAN);
+  snprintf(tag, sizeof(tag), "%s_fill_qnan_guard", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_fill_qnan_pad", prefix);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_fill_qnan", prefix);
+  ew3_verify_all(tag, &C, 0, QNAN, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 0);
+
+  gemmMat3(&C, &Ga, &Gb, 0.0f, NULL, 0.0f);
+  snprintf(tag, sizeof(tag), "%s_clear_guard", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_clear_pad", prefix);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_clear", prefix);
+  ew3_verify_all(tag, &C, 1, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 0);
+
+  fillMat3(&C, -0.0f);
+  snprintf(tag, sizeof(tag), "%s_fill_negzero_guard", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_fill_negzero_pad", prefix);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_fill_negzero", prefix);
+  ew3_verify_all(tag, &C, 0, -0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 0);
+
+  // copyMat3 padded with planted special IEEE-754 bit patterns
+  {
+    const size_t sp_idx[3] = {
+        1u,
+        (size_t)(B / 2u) * bs + (size_t)(M / 2u) * rs + (N / 2u),
+        (size_t)(B - 1u) * bs + (size_t)(M - 1u) * rs + (N - 2u),
+    };
+    const float sp_val[3] = {QNAN, NQNAN, -0.0f};
+    float saved[3];
+    for (int s = 0; s < 3; ++s) {
+      saved[s] = ap[sp_idx[s]];
+      ap[sp_idx[s]] = sp_val[s];
+    }
+    copyMat3(&C, &A);
+    snprintf(tag, sizeof(tag), "%s_copy_guard", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_copy_pad", prefix);
+    nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_copy", prefix);
+    ew3_verify_all(tag, &C, 2, 0.0f, ap, pat_a, pat_b, b1_pat_base, bs, rs, 0);
+    for (int s = 0; s < 3; ++s) {
+      if (!float_bit_eq(cp[sp_idx[s]], sp_val[s])) {
+        snprintf(tag, sizeof(tag), "%s_copy_special", prefix);
+        check_fail(tag, cp[sp_idx[s]], sp_val[s], (uint32_t)s, 0u, 0u);
+      }
+      ap[sp_idx[s]] = saved[s];
+    }
+  }
+
+  // scaleMat3 padded: regular (-1.5f) and D[1] broadcast (+1.5f)
+  gemmMat3(&C, &Ga, &Gb, 0.0f, &Bm, -1.5f);
+  snprintf(tag, sizeof(tag), "%s_scale_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_scale", prefix);
+  ew3_verify_all(tag, &C, 3, -1.5f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 0);
+
+  gemmMat3(&C, &Ga, &Gb, 0.0f, &B1, 1.5f);
+  snprintf(tag, sizeof(tag), "%s_scale_d1_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_scale_d1", prefix);
+  ew3_verify_all(tag, &C, 3, 1.5f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 1);
+
+  // addMat3 padded non-broadcast (+ in-place non-broadcast on smaller batch)
+  addMat3(&C, &A, &Bm);
+  snprintf(tag, sizeof(tag), "%s_add_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_add", prefix);
+  ew3_verify_all(tag, &C, 4, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 0);
+
+  if (B <= 4096u) {
+    addMat3InPlace(&C, &Bm);
+    snprintf(tag, sizeof(tag), "%s_add_ip_pad", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_add_ip", prefix);
+    ew3_verify_all(tag, &C, 5, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   0);
+
+    axpyMat3(&C, -1.25f, &Bm);
+    snprintf(tag, sizeof(tag), "%s_axpy_pad", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_axpy", prefix);
+    ew3_verify_all(tag, &C, 6, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   0);
+  }
+
+  // B[1] broadcast chain: addMat3 -> addMat3InPlace -> axpyMat3 -> scaleInPlace
+  addMat3(&C, &A, &B1);
+  snprintf(tag, sizeof(tag), "%s_add_b1_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_add_b1", prefix);
+  ew3_verify_all(tag, &C, 4, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 1);
+
+  addMat3InPlace(&C, &B1);
+  snprintf(tag, sizeof(tag), "%s_add_ip_b1_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_add_ip_b1", prefix);
+  ew3_verify_all(tag, &C, 5, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 1);
+
+  axpyMat3(&C, -1.25f, &B1);
+  snprintf(tag, sizeof(tag), "%s_axpy_b1_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_axpy_b1", prefix);
+  ew3_verify_all(tag, &C, 6, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 1);
+
+  gemmMat3(&C, &Ga, &Gb, 0.0f, &C, -0.75f);
+  snprintf(tag, sizeof(tag), "%s_scale_ip_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_scale_ip", prefix);
+  ew3_verify_all(tag, &C, 7, -0.75f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                 1);
+}
+
+static void test_small_slice_nonpacked_bcast3(void) {
+  // Small-slice (M*N < 4096) non-packed & broadcast tests:
+  //   1) [4096, 8, 9] (M*N = 72) compact B[1]/D[1] broadcast + padded
+  //   2) [32768, 16, 17] (8,912,896 >= 8M, M*N = 272 < 4096) compact B[1]/D[1]
+  //      broadcast + padded (rpad=3, bpad=5 -> span = 10,649,600)
+  const uint32_t BIG_B = 32768u;
+  const uint32_t BIG_M = 16u;
+  const uint32_t BIG_N = 17u;
+  const uint32_t BIG_RPAD = 3u;
+  const uint32_t BIG_BPAD = 5u;
+  const uint32_t BIG_RS = BIG_N + BIG_RPAD;
+  const uint32_t BIG_BS = BIG_M * BIG_RS + BIG_BPAD;
+  const size_t MAX_SPAN = (size_t)BIG_B * BIG_BS; // 10,649,600
+  const size_t GUARD = 64u;
+  const size_t MAX_OFF = 4u;
+  const size_t RAW_CAP = GUARD + 16u + MAX_OFF + MAX_SPAN + GUARD;
+
+  float *raw_a = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_b = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_c = (float *)malloc(RAW_CAP * sizeof(float));
+  float *pat_a = (float *)malloc((size_t)NT3_PAT_LEN * sizeof(float));
+  float *pat_b = (float *)malloc((size_t)NT3_PAT_LEN * sizeof(float));
+  if (!raw_a || !raw_b || !raw_c || !pat_a || !pat_b) {
+    fprintf(stderr,
+            "FAIL [test_small_slice_nonpacked_bcast3]: allocation failed\n");
+    ++g_failures;
+    free(raw_a);
+    free(raw_b);
+    free(raw_c);
+    free(pat_a);
+    free(pat_b);
+    return;
+  }
+
+  ew3_init_dyadic_patterns(pat_a, pat_b);
+
+  float *base_a = nt3_align64_guard_base(raw_a, GUARD);
+  float *base_b = nt3_align64_guard_base(raw_b, GUARD);
+  float *base_c = nt3_align64_guard_base(raw_c, GUARD);
+
+  // 1) [4096, 8, 9] (M*N = 72 < 4096)
+  verify_small_slice3_case("ss4k_compact_bcast", 4096u, 8u, 9u, 0u, 0u, 1u, 4u,
+                           base_a, base_b, base_c, pat_a, pat_b, GUARD);
+  verify_small_slice3_case("ss4k_padded", 4096u, 8u, 9u, 5u, 7u, 4u, 1u, base_a,
+                           base_b, base_c, pat_a, pat_b, GUARD);
+
+  // 2) [32768, 16, 17] (8.9M >= 8M, M*N = 272 < 4096)
+  verify_small_slice3_case("ss32k_compact_bcast", BIG_B, BIG_M, BIG_N, 0u, 0u,
+                           1u, 4u, base_a, base_b, base_c, pat_a, pat_b, GUARD);
+  verify_small_slice3_case("ss32k_padded", BIG_B, BIG_M, BIG_N, BIG_RPAD,
+                           BIG_BPAD, 4u, 1u, base_a, base_b, base_c, pat_a,
+                           pat_b, GUARD);
+
+  free(raw_a);
+  free(raw_b);
+  free(raw_c);
+  free(pat_a);
+  free(pat_b);
+}
+
+static void verify_wide_short_inplace3_case(const char *tag, uint32_t rpad,
+                                            uint32_t bpad, size_t off_a,
+                                            size_t off_b, int b_bcast,
+                                            float *base_a, float *base_b,
+                                            const float *pat_a,
+                                            const float *pat_b, size_t guard) {
+  const uint32_t B = 2u;
+  const uint32_t M = 4u;
+  const uint32_t N = 131072u;
+  const float SENTINEL = 12345.625f;
+  const float AXPY_ALPHA = -1.5f;
+  const uint32_t rs = N + rpad;
+  const uint32_t bs = M * rs + bpad;
+  const size_t span = (size_t)B * bs;
+  const int padded = (rpad > 0u || bpad > 0u);
+  const size_t b1_pat_base = (size_t)bs % NT3_PAT_LEN;
+  char step_tag[96];
+
+  float *ap = base_a + off_a;
+  float *bp = base_b + off_b;
+  nt3_fill_repeat(ap, span, pat_a, NT3_PAT_LEN);
+  nt3_fill_repeat(bp, span, pat_b, NT3_PAT_LEN);
+  nt3_set_guards(ap, span, guard, SENTINEL);
+  nt3_set_guards(bp, span, guard, SENTINEL);
+  if (padded) {
+    nt3_set_padding(ap, B, M, N, bs, rs, SENTINEL);
+    nt3_set_padding(bp, B, M, N, bs, rs, SENTINEL);
+  }
+
+  Mat3 A = {B, M, N, bs, rs, 1u, ap};
+  Mat3 Bm = {B, M, N, bs, rs, 1u, bp};
+  Mat3 B1 = {1u, M, N, bs + 13u, rs, 1u, bp + (size_t)bs};
+  const Mat3 *B_op = b_bcast ? &B1 : &Bm;
+
+  // 1) addMat3InPlace: A = a0 + b0
+  addMat3InPlace(&A, B_op);
+  snprintf(step_tag, sizeof(step_tag), "%s_add_ip_guard", tag);
+  nt3_check_guards(step_tag, ap, span, guard, SENTINEL);
+  nt3_check_guards(step_tag, bp, span, guard, SENTINEL);
+  if (padded) {
+    snprintf(step_tag, sizeof(step_tag), "%s_add_ip_pad", tag);
+    nt3_check_padding(step_tag, ap, B, M, N, bs, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_add_ip", tag);
+  ew3_verify_all(step_tag, &A, 4, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                 b_bcast);
+
+  // 2) axpyMat3: A = (a0 + b0) + (-1.5f) * b0
+  axpyMat3(&A, AXPY_ALPHA, B_op);
+  snprintf(step_tag, sizeof(step_tag), "%s_axpy_guard", tag);
+  nt3_check_guards(step_tag, ap, span, guard, SENTINEL);
+  if (padded) {
+    snprintf(step_tag, sizeof(step_tag), "%s_axpy_pad", tag);
+    nt3_check_padding(step_tag, ap, B, M, N, bs, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_axpy", tag);
+  {
+    size_t ia = 0u;
+    int errs = 0;
+    for (uint32_t b = 0; b < B; ++b) {
+      const float *ab = ap + (size_t)b * bs;
+      size_t ib = b_bcast ? b1_pat_base : ia;
+      for (uint32_t i = 0; i < M; ++i) {
+        const float *ar = ab + (size_t)i * rs;
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = (pat_a[ia] + pat_b[ib]) + AXPY_ALPHA * pat_b[ib];
+          if (!float_bit_eq(ar[j], exp)) {
+            if (errs < 6)
+              check_fail(step_tag, ar[j], exp, b, i, j);
+            else
+              ++g_failures;
+            ++errs;
+          }
+          if (++ia == NT3_PAT_LEN)
+            ia = 0u;
+          if (++ib == NT3_PAT_LEN)
+            ib = 0u;
+        }
+        ia += rpad;
+        if (ia >= NT3_PAT_LEN)
+          ia -= NT3_PAT_LEN;
+        ib += rpad;
+        if (ib >= NT3_PAT_LEN)
+          ib -= NT3_PAT_LEN;
+      }
+      ia += bpad;
+      if (ia >= NT3_PAT_LEN)
+        ia -= NT3_PAT_LEN;
+    }
+  }
+}
+
+static void test_wide_short_inplace3(void) {
+  // Wide-short [2, 4, 131072] (1,048,576 > 512K, 8 flat rows):
+  // exercises min_chunk = 1 parallel partitioning in addMat3InPlace & axpyMat3
+  // across compact/padded and regular/B[1]-broadcast layouts.
+  const uint32_t B = 2u;
+  const uint32_t M = 4u;
+  const uint32_t N = 131072u;
+  const uint32_t RPAD = 5u;
+  const uint32_t BPAD = 7u;
+  const size_t MAX_SPAN = (size_t)B * ((size_t)M * (N + RPAD) + BPAD);
+  const size_t GUARD = 64u;
+  const size_t MAX_OFF = 4u;
+  const size_t RAW_CAP = GUARD + 16u + MAX_OFF + MAX_SPAN + GUARD;
+
+  float *raw_a = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_b = (float *)malloc(RAW_CAP * sizeof(float));
+  float *pat_a = (float *)malloc((size_t)NT3_PAT_LEN * sizeof(float));
+  float *pat_b = (float *)malloc((size_t)NT3_PAT_LEN * sizeof(float));
+  if (!raw_a || !raw_b || !pat_a || !pat_b) {
+    fprintf(stderr, "FAIL [test_wide_short_inplace3]: allocation failed\n");
+    ++g_failures;
+    free(raw_a);
+    free(raw_b);
+    free(pat_a);
+    free(pat_b);
+    return;
+  }
+
+  ew3_init_dyadic_patterns(pat_a, pat_b);
+
+  float *base_a = nt3_align64_guard_base(raw_a, GUARD);
+  float *base_b = nt3_align64_guard_base(raw_b, GUARD);
+
+  verify_wide_short_inplace3_case("ws3_compact", 0u, 0u, 1u, 4u, 0, base_a,
+                                  base_b, pat_a, pat_b, GUARD);
+  verify_wide_short_inplace3_case("ws3_compact_b1", 0u, 0u, 4u, 1u, 1, base_a,
+                                  base_b, pat_a, pat_b, GUARD);
+  verify_wide_short_inplace3_case("ws3_padded", RPAD, BPAD, 1u, 4u, 0, base_a,
+                                  base_b, pat_a, pat_b, GUARD);
+  verify_wide_short_inplace3_case("ws3_padded_b1", RPAD, BPAD, 4u, 1u, 1,
+                                  base_a, base_b, pat_a, pat_b, GUARD);
+
+  free(raw_a);
+  free(raw_b);
+  free(pat_a);
+  free(pat_b);
+}
+
 typedef struct {
   int tid;
   int errors;
@@ -4053,6 +4687,12 @@ int main(void) {
 
   // 12d. Large 3D non-temporal streaming write paths (>= 8M elements)
   test_large_nt_streaming3();
+
+  // 12e. P2.5 large-batch packed 1D flatten + NT, small-slice non-packed/bcast,
+  //      and wide-short in-place Mat3 elementwise coverage
+  test_large_batch_packed_nt3();
+  test_small_slice_nonpacked_bcast3();
+  test_wide_short_inplace3();
 
   // 13. Concurrent multi-caller reentrancy
   test_thread_t tids[6];

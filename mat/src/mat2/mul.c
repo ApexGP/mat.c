@@ -127,8 +127,7 @@ void mat2Clear(Mat2 *C) {
   if (C->rows == 0 || C->cols == 0)
     return;
   const uint64_t total_work = (uint64_t)C->rows * (uint64_t)C->cols;
-  const int use_nt =
-      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
+  const int use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK);
   const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
   Mat2ClearRange range = {C, C->cols, use_nt};
   mat2ParallelRowsChunked(C->rows, min_chunk, total_work,
@@ -147,10 +146,8 @@ void mat2Scale(Mat2 *C, const Mat2 *D, float beta) {
   if (in_place && beta == 1.0f)
     return;
   const uint64_t total_work = (uint64_t)C->rows * (uint64_t)C->cols;
-  const int use_nt = in_place
-                         ? 0
-                         : mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK,
-                                             mat2ActiveThreads());
+  const int use_nt =
+      in_place ? 0 : mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK);
   const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
   Mat2ScaleRange range = {C, D, beta, C->cols, in_place, use_nt};
   mat2ParallelRowsChunked(C->rows, min_chunk, total_work,

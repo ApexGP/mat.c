@@ -29,10 +29,18 @@ static int mat3SameView(const Mat3 *x, const Mat3 *y) {
          (x->cols == 1u || x->col_stride == y->col_stride);
 }
 
+static inline int mat3IsPacked(const Mat3 *x, uint32_t B, uint32_t M,
+                               uint32_t N) {
+  return x->batch == B && x->col_stride == 1u &&
+         (M == 1u || x->row_stride == N) &&
+         (B == 1u || x->batch_stride == (uint64_t)M * (uint64_t)N);
+}
+
 typedef struct {
   Mat3 *C;
   uint32_t M;
   uint32_t N;
+  int packed;
   int use_nt;
 } Mat3ClearCtx;
 
@@ -41,6 +49,12 @@ static void clear3FlatRows(void *context, uint32_t r0, uint32_t r1) {
   const Mat3 *C = ctx->C;
   const uint32_t M = ctx->M;
   const uint32_t N = ctx->N;
+
+  if (ctx->packed) {
+    mat2EwClearContiguous(C->data, N, r0, r1, N, ctx->use_nt);
+    return;
+  }
+
   const int contig = (C->col_stride == 1);
 
   uint32_t r = r0;
@@ -71,11 +85,16 @@ static void clearMat3(Mat3 *C) {
     }
     return;
   }
-  const uint64_t total_work = total_rows * (uint64_t)C->cols;
-  const int use_nt =
-      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
-  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
-  Mat3ClearCtx ctx = {C, C->rows, C->cols, use_nt};
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const int packed = mat3IsPacked(C, C->batch, M, N);
+  const uint64_t total_work = total_rows * (uint64_t)N;
+  const uint64_t slice_elems = (uint64_t)M * (uint64_t)N;
+  const int use_nt = (packed || slice_elems >= MAT2_EW_SLICE_NT_MIN_ELEMS)
+                         ? mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK)
+                         : 0;
+  const uint32_t min_chunk = N >= 128u ? 1u : 16u;
+  Mat3ClearCtx ctx = {C, M, N, packed, use_nt};
   mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
                           MATMUL_EPILOGUE_THREAD_MIN_WORK, clear3FlatRows,
                           &ctx);
@@ -88,6 +107,7 @@ typedef struct {
   uint32_t M;
   uint32_t N;
   int in_place;
+  int packed;
   int use_nt;
 } Mat3ScaleCtx;
 
@@ -97,6 +117,15 @@ static void scale3FlatRows(void *context, uint32_t r0, uint32_t r1) {
   const Mat3 *D = ctx->D;
   const uint32_t M = ctx->M;
   const uint32_t N = ctx->N;
+
+  if (ctx->packed) {
+    if (ctx->in_place)
+      mat2EwScaleInPlaceContiguous(C->data, ctx->beta, N, r0, r1, N);
+    else
+      mat2EwScaleContiguous(C->data, D->data, ctx->beta, N, r0, r1, N, N,
+                            ctx->use_nt);
+    return;
+  }
 
   uint32_t r = r0;
   while (r < r1) {
@@ -147,13 +176,20 @@ static void scaleMat3(Mat3 *C, const Mat3 *D, float beta) {
     }
     return;
   }
-  const uint64_t total_work = total_rows * (uint64_t)C->cols;
-  const int use_nt = in_place
-                         ? 0
-                         : mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK,
-                                             mat2ActiveThreads());
-  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
-  Mat3ScaleCtx ctx = {C, D, beta, C->rows, C->cols, in_place, use_nt};
+  const uint32_t batch = C->batch;
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const int packed =
+      in_place ? mat3IsPacked(C, batch, M, N)
+               : (mat3IsPacked(C, batch, M, N) && mat3IsPacked(D, batch, M, N));
+  const uint64_t total_work = total_rows * (uint64_t)N;
+  const uint64_t slice_elems = (uint64_t)M * (uint64_t)N;
+  const int use_nt =
+      (!in_place && (packed || slice_elems >= MAT2_EW_SLICE_NT_MIN_ELEMS))
+          ? mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK)
+          : 0;
+  const uint32_t min_chunk = N >= 128u ? 1u : 16u;
+  Mat3ScaleCtx ctx = {C, D, beta, M, N, in_place, packed, use_nt};
   mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
                           MATMUL_EPILOGUE_THREAD_MIN_WORK, scale3FlatRows,
                           &ctx);

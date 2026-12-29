@@ -2,6 +2,7 @@
 #define MAT2_KERNELS_EW_KERNEL_H
 
 #include "internal.h"
+#include "runtime/parallel.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -63,16 +64,13 @@ void mat2EwCopyNtContiguous(float *restrict dst, const float *restrict src,
 // Neoverse) and aligns with `copyMat{2,3}Disjoint`'s `min_chunk = 32`.
 #define MAT2_TRANSPOSE_TILE 32u
 
-// Element-count threshold above which disjoint 2-D transpose enables
-// cache-line-aligned non-temporal stores to eliminate write-allocate (RFO)
-// DRAM traffic without hurting cache-resident readback on smaller matrices:
-// 16 MB/buf on ARM64 NEON, 32 MB/buf on x86-64 (preserving 32 MB L3 hits).
+// Element-count threshold (4M floats = 16 MB/buf) above which disjoint 2-D
+// transpose enables cache-line-aligned non-temporal stores. Two-buffer strided
+// transpose (src + dst = 32 MB) already evicts L2/L3 at 16 MB/buf and triggers
+// write-allocate (RFO) DRAM traffic, whereas 1-D streaming ops below stay at
+// 32 MB/buf.
 #ifndef MAT2_TRANSPOSE_NT_MIN_WORK
-#if MAT2_HAVE_NEON
 #define MAT2_TRANSPOSE_NT_MIN_WORK (1u << 22)
-#else
-#define MAT2_TRANSPOSE_NT_MIN_WORK (1u << 23)
-#endif
 #endif
 
 // Element-count threshold (8M floats = 32 MB/buf) above which pure-write 1-D
@@ -80,6 +78,15 @@ void mat2EwCopyNtContiguous(float *restrict dst, const float *restrict src,
 // above Apple Silicon 16 MB P-L2 and x86-64 32 MB L3.
 #ifndef MAT2_EW_NT_MIN_WORK
 #define MAT2_EW_NT_MIN_WORK (1u << 23)
+#endif
+
+// Minimum per-slice element count for non-packed 3-D pure-write kernels to
+// enable NT stores. Prevents tiny-slice broadcast or padded-batch tensors
+// (e.g. [16384, 8, 8]) from repeatedly paying alignment peeling and x86
+// `_mm_sfence()` per slice; packed 3-D tensors flatten across batches and are
+// not subject to this floor.
+#ifndef MAT2_EW_SLICE_NT_MIN_ELEMS
+#define MAT2_EW_SLICE_NT_MIN_ELEMS 4096u
 #endif
 
 // Element-count threshold for contiguous copy NT stores. Disabled on Apple
@@ -95,15 +102,12 @@ void mat2EwCopyNtContiguous(float *restrict dst, const float *restrict src,
 // Unified NT store gate for 1-D pure-write elementwise kernels. On ARM64 NEON,
 // single-threaded runs keep regular stores so subsequent single-core reads
 // benefit from cache residency; multi-threaded runs and x86-64 bypass RFO.
-static inline int mat2EwShouldUseNt(uint64_t total_elems, uint64_t min_elems,
-                                    uint32_t active_threads) {
+static inline int mat2EwShouldUseNt(uint64_t total_elems, uint64_t min_elems) {
   if (min_elems == UINT64_MAX || total_elems < min_elems)
     return 0;
 #if MAT2_HAVE_NEON
-  if (active_threads <= 1u)
+  if (mat2ActiveThreads() <= 1u)
     return 0;
-#else
-  (void)active_threads;
 #endif
   return 1;
 }

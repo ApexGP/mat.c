@@ -118,8 +118,7 @@ static void copyMat2Disjoint(Mat2 *dst, const Mat2 *src) {
         .src_row_stride = 1,
         .src_col_stride = src->col_stride,
         .kind = COPY_MAT2_CONTIGUOUS,
-        .use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_COPY_NT_MIN_WORK,
-                                    mat2ActiveThreads()),
+        .use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_COPY_NT_MIN_WORK),
     };
     uint32_t min_chunk = M >= 128u ? 1u : 16u;
     mat2ParallelRowsChunked(N, min_chunk, total_work,
@@ -133,8 +132,7 @@ static void copyMat2Disjoint(Mat2 *dst, const Mat2 *src) {
   if (dst->col_stride == 1 && src->col_stride == 1) {
     kind = COPY_MAT2_CONTIGUOUS;
     min_chunk = N >= 128u ? 1u : 16u;
-    use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_COPY_NT_MIN_WORK,
-                               mat2ActiveThreads());
+    use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_COPY_NT_MIN_WORK);
   } else if ((dst->col_stride == 1 && src->row_stride == 1) ||
              (dst->row_stride == 1 && src->col_stride == 1)) {
     kind = COPY_MAT2_TRANSPOSED;
@@ -408,8 +406,7 @@ void fillMat2(Mat2 *m, float value) {
   if (m->rows == 0 || m->cols == 0)
     return;
   const uint64_t total_work = (uint64_t)m->rows * (uint64_t)m->cols;
-  const int use_nt =
-      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
+  const int use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK);
   FillMat2Context fc = {m, value, use_nt};
   uint32_t min_chunk = m->cols >= 128u ? 1u : 16u;
   mat2ParallelRowsChunked(m->rows, min_chunk, total_work,

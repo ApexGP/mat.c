@@ -2,6 +2,7 @@
 #include "internal.h"
 #include "runtime/platform.h"
 #include "utils.h"
+#include <errno.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +63,7 @@ struct Mat2Pool {
 static mat2_mutex_t g_global_lock = MAT2_STATIC_MUTEX_INIT;
 static Mat2Pool *g_pool = NULL;
 static mat2_atomic_u32 g_pool_initialized = 0;
+static mat2_atomic_u32 g_active_threads = 0;
 static int g_atexit_registered = 0;
 static uint32_t g_configured_threads = 0; // 0 = auto
 static mat2_atomic_u32 g_pool_busy = 0;
@@ -154,6 +156,7 @@ static void pool_atexit_cleanup(void) {
   mat2_mutex_lock(&g_global_lock);
   Mat2Pool *pool = g_pool;
   g_pool = NULL;
+  mat2_store_rel(&g_active_threads, 0);
   mat2_store_rel(&g_pool_initialized, 0);
   mat2_mutex_unlock(&g_global_lock);
   pool_destroy(pool);
@@ -163,10 +166,25 @@ static uint32_t resolve_target_threads(void) {
   uint32_t threads = g_configured_threads;
   if (threads == 0) {
     const char *env = getenv("MAT2_NUM_THREADS");
-    if (env && env[0] != '\0') {
-      unsigned long parsed = strtoul(env, NULL, 10);
-      if (parsed > 0)
-        threads = (uint32_t)parsed;
+    if (env) {
+      const char *p = env;
+      while (*p == ' ' || *p == '\t')
+        ++p;
+      if (*p >= '0' && *p <= '9') {
+        errno = 0;
+        char *end = NULL;
+        unsigned long parsed = strtoul(p, &end, 10);
+        if (end != p) {
+          while (*end == ' ' || *end == '\t')
+            ++end;
+          if (*end == '\0') {
+            if (errno == ERANGE || parsed > MAT2_MAX_THREADS)
+              threads = MAT2_MAX_THREADS;
+            else if (parsed > 0)
+              threads = (uint32_t)parsed;
+          }
+        }
+      }
     }
   }
   if (threads == 0)
@@ -225,6 +243,8 @@ static Mat2Pool *pool_get_or_init(void) {
       atexit(pool_atexit_cleanup);
       g_atexit_registered = 1;
     }
+    mat2_store_rel(&g_active_threads,
+                   g_pool ? (g_pool->worker_count + 1u) : 1u);
     mat2_store_rel(&g_pool_initialized, 1);
   }
   Mat2Pool *pool = g_pool;
@@ -298,12 +318,16 @@ void mat2SetNumThreads(uint32_t num_threads) {
   g_configured_threads = num_threads;
   Mat2Pool *old = g_pool;
   g_pool = NULL;
+  mat2_store_rel(&g_active_threads, 0);
   mat2_store_rel(&g_pool_initialized, 0);
   mat2_mutex_unlock(&g_global_lock);
   pool_destroy(old);
 }
 
 uint32_t mat2GetNumThreads(void) {
+  uint32_t cached = mat2_load_acq(&g_active_threads);
+  if (cached != 0u)
+    return cached;
   mat2_mutex_lock(&g_global_lock);
   uint32_t n;
   if (mat2_load_acq(&g_pool_initialized) != 0)

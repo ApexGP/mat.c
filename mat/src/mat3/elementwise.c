@@ -4,6 +4,13 @@
 #include <assert.h>
 #include <stddef.h>
 
+static inline int mat3IsPacked(const Mat3 *x, uint32_t B, uint32_t M,
+                               uint32_t N) {
+  return x->batch == B && x->col_stride == 1u &&
+         (M == 1u || x->row_stride == N) &&
+         (B == 1u || x->batch_stride == (uint64_t)M * (uint64_t)N);
+}
+
 // =============================== C = A + B ==================================
 
 typedef struct {
@@ -12,6 +19,7 @@ typedef struct {
   const Mat3 *B;
   uint32_t M;
   uint32_t N;
+  int packed;
   int use_nt;
 } Add3Context;
 
@@ -22,6 +30,13 @@ static void add3FlatRows(void *context, uint32_t r0, uint32_t r1) {
   const Mat3 *B = ctx->B;
   const uint32_t M = ctx->M;
   const uint32_t N = ctx->N;
+
+  if (ctx->packed) {
+    mat2EwAddContiguous(C->data, A->data, B->data, N, r0, r1, N, N, N,
+                        ctx->use_nt);
+    return;
+  }
+
   const int contig =
       (C->col_stride == 1 && A->col_stride == 1 && B->col_stride == 1);
 
@@ -69,11 +84,19 @@ void addMat3(Mat3 *C, const Mat3 *A, const Mat3 *B) {
     }
     return;
   }
-  const uint64_t total_work = total_rows * (uint64_t)C->cols;
-  const int use_nt =
-      mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK, mat2ActiveThreads());
-  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
-  Add3Context ctx = {C, A, B, C->rows, C->cols, use_nt};
+  const uint32_t batch = C->batch;
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const int packed = mat3IsPacked(C, batch, M, N) &&
+                     mat3IsPacked(A, batch, M, N) &&
+                     mat3IsPacked(B, batch, M, N);
+  const uint64_t total_work = total_rows * (uint64_t)N;
+  const uint64_t slice_elems = (uint64_t)M * (uint64_t)N;
+  const int use_nt = (packed || slice_elems >= MAT2_EW_SLICE_NT_MIN_ELEMS)
+                         ? mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK)
+                         : 0;
+  const uint32_t min_chunk = N >= 128u ? 1u : 16u;
+  Add3Context ctx = {C, A, B, M, N, packed, use_nt};
   mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, add3FlatRows, &ctx);
 }
@@ -85,6 +108,7 @@ typedef struct {
   const Mat3 *B;
   uint32_t M;
   uint32_t N;
+  int packed;
 } Add3InPlaceContext;
 
 static void add3InPlaceFlatRows(void *context, uint32_t r0, uint32_t r1) {
@@ -93,6 +117,12 @@ static void add3InPlaceFlatRows(void *context, uint32_t r0, uint32_t r1) {
   const Mat3 *B = ctx->B;
   const uint32_t M = ctx->M;
   const uint32_t N = ctx->N;
+
+  if (ctx->packed) {
+    mat2EwAddInPlaceContiguous(A->data, B->data, N, r0, r1, N, N);
+    return;
+  }
+
   const int contig = (A->col_stride == 1 && B->col_stride == 1);
 
   uint32_t r = r0;
@@ -133,8 +163,14 @@ void addMat3InPlace(Mat3 *A, const Mat3 *B) {
     }
     return;
   }
-  Add3InPlaceContext ctx = {A, B, A->rows, A->cols};
-  mat2ParallelRowsChunked((uint32_t)total_rows, 16, total_rows * A->cols,
+  const uint32_t batch = A->batch;
+  const uint32_t M = A->rows;
+  const uint32_t N = A->cols;
+  const int packed =
+      mat3IsPacked(A, batch, M, N) && mat3IsPacked(B, batch, M, N);
+  const uint32_t min_chunk = N >= 128u ? 1u : 16u;
+  Add3InPlaceContext ctx = {A, B, M, N, packed};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_rows * N,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, add3InPlaceFlatRows,
                           &ctx);
 }
@@ -147,6 +183,7 @@ typedef struct {
   float alpha;
   uint32_t M;
   uint32_t N;
+  int packed;
 } Axpy3Context;
 
 static void axpy3FlatRows(void *context, uint32_t r0, uint32_t r1) {
@@ -155,6 +192,12 @@ static void axpy3FlatRows(void *context, uint32_t r0, uint32_t r1) {
   const Mat3 *X = ctx->X;
   const uint32_t M = ctx->M;
   const uint32_t N = ctx->N;
+
+  if (ctx->packed) {
+    mat2EwAxpyContiguous(Y->data, X->data, ctx->alpha, N, r0, r1, N, N);
+    return;
+  }
+
   const int contig = (Y->col_stride == 1 && X->col_stride == 1);
 
   uint32_t r = r0;
@@ -195,8 +238,14 @@ void axpyMat3(Mat3 *Y, float alpha, const Mat3 *X) {
     }
     return;
   }
-  Axpy3Context ctx = {Y, X, alpha, Y->rows, Y->cols};
-  mat2ParallelRowsChunked((uint32_t)total_rows, 16, total_rows * Y->cols,
+  const uint32_t batch = Y->batch;
+  const uint32_t M = Y->rows;
+  const uint32_t N = Y->cols;
+  const int packed =
+      mat3IsPacked(Y, batch, M, N) && mat3IsPacked(X, batch, M, N);
+  const uint32_t min_chunk = N >= 128u ? 1u : 16u;
+  Axpy3Context ctx = {Y, X, alpha, M, N, packed};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_rows * N,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, axpy3FlatRows,
                           &ctx);
 }

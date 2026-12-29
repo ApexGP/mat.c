@@ -21,6 +21,17 @@ MAT2_SIMD
 static void ewAddInPlaceScalar(float *restrict a, const float *restrict b,
                                uint32_t N, uint32_t m0, uint32_t m1,
                                uint32_t a_row_stride, uint32_t b_row_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (a_row_stride == N && b_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *restrict ar = a + off;
+    const float *br = b + off;
+    for (size_t j = 0; j < count; ++j)
+      ar[j] += br[j];
+    return;
+  }
   for (uint32_t i = m0; i < m1; ++i) {
     float *restrict ar = a + (size_t)i * a_row_stride;
     const float *br = b + (size_t)i * b_row_stride;
@@ -33,6 +44,17 @@ MAT2_SIMD
 static void ewAxpyScalar(float *restrict y, const float *restrict x,
                          float alpha, uint32_t N, uint32_t m0, uint32_t m1,
                          uint32_t y_row_stride, uint32_t x_row_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (y_row_stride == N && x_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *restrict yr = y + off;
+    const float *xr = x + off;
+    for (size_t j = 0; j < count; ++j)
+      yr[j] += alpha * xr[j];
+    return;
+  }
   for (uint32_t i = m0; i < m1; ++i) {
     float *restrict yr = y + (size_t)i * y_row_stride;
     const float *xr = x + (size_t)i * x_row_stride;
@@ -56,6 +78,16 @@ static void ewScaleScalar(float *restrict c, const float *restrict d,
 MAT2_SIMD
 static void ewScaleInPlaceScalar(float *c, float beta, uint32_t N, uint32_t m0,
                                  uint32_t m1, uint32_t c_row_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (c_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *cr = c + off;
+    for (size_t j = 0; j < count; ++j)
+      cr[j] *= beta;
+    return;
+  }
   for (uint32_t i = m0; i < m1; ++i) {
     float *cr = c + (size_t)i * c_row_stride;
     for (uint32_t j = 0; j < N; ++j)
