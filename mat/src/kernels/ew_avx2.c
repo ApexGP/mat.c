@@ -16,6 +16,8 @@
 #define MAT2_EW_SCALE_NAME mat2EwScaleAvx2
 #define MAT2_EW_SCALE_IP_NAME mat2EwScaleInPlaceAvx2
 #define MAT2_EW_FILL_NAME mat2EwFillAvx2
+#define MAT2_EW_COPY_TRANS_NAME mat2EwCopyTransposedAvx2
+#define MAT2_EW_TRANS_SQ_IP_NAME mat2EwTransposeSquareInPlaceBlockRowAvx2
 #else
 #define MAT2_AVX2_ATTR
 #define MAT2_EW_ADD_NAME mat2EwAddContiguous
@@ -24,6 +26,8 @@
 #define MAT2_EW_SCALE_NAME mat2EwScaleContiguous
 #define MAT2_EW_SCALE_IP_NAME mat2EwScaleInPlaceContiguous
 #define MAT2_EW_FILL_NAME mat2EwFillContiguous
+#define MAT2_EW_COPY_TRANS_NAME mat2EwCopyTransposed
+#define MAT2_EW_TRANS_SQ_IP_NAME mat2EwTransposeSquareInPlaceBlockRow
 #endif
 
 #if MAT2_HAVE_AVX2_RUNTIME && defined(_MSC_VER) && !defined(__clang__)
@@ -196,6 +200,245 @@ void MAT2_EW_FILL_NAME(float *c, float value, uint32_t N, uint32_t m0,
       _mm256_storeu_ps(cr + j, vv);
     for (; j < N; ++j)
       cr[j] = value;
+  }
+  MAT2_AVX2_EXIT();
+}
+
+// In-register 8x8 AVX2 float transpose from 8 strided source rows into a
+// 32-stride staging buffer `buf`, writing `buf[(v + k) * 32 + u + m]`.
+// Keeps peak live YMM registers <= 10/16 to avoid stack spills on MSVC.
+MAT2_AVX2_ATTR
+static inline void avx2_transpose_8x8_to_buf(float *restrict buf, uint32_t v,
+                                             uint32_t u, const float *r0,
+                                             const float *r4, size_t s1,
+                                             size_t s2, size_t s3) {
+  __m256 a0 = _mm256_loadu_ps(r0 + v);
+  __m256 a1 = _mm256_loadu_ps(r0 + s1 + v);
+  __m256 t0 = _mm256_unpacklo_ps(a0, a1);
+  __m256 t1 = _mm256_unpackhi_ps(a0, a1);
+  __m256 a2 = _mm256_loadu_ps(r0 + s2 + v);
+  __m256 a3 = _mm256_loadu_ps(r0 + s3 + v);
+  __m256 t2 = _mm256_unpacklo_ps(a2, a3);
+  __m256 t3 = _mm256_unpackhi_ps(a2, a3);
+  __m256 s0_v = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+  __m256 s1_v = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+  __m256 s2_v = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+  __m256 s3_v = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+
+  __m256 a4 = _mm256_loadu_ps(r4 + v);
+  __m256 a5 = _mm256_loadu_ps(r4 + s1 + v);
+  __m256 t4 = _mm256_unpacklo_ps(a4, a5);
+  __m256 t5 = _mm256_unpackhi_ps(a4, a5);
+  __m256 a6 = _mm256_loadu_ps(r4 + s2 + v);
+  __m256 a7 = _mm256_loadu_ps(r4 + s3 + v);
+  __m256 t6 = _mm256_unpacklo_ps(a6, a7);
+  __m256 t7 = _mm256_unpackhi_ps(a6, a7);
+  __m256 s4_v = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+  __m256 s5_v = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+  __m256 s6_v = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+  __m256 s7_v = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+
+  _mm256_storeu_ps(buf + (size_t)(v + 0u) * 32u + u,
+                   _mm256_permute2f128_ps(s0_v, s4_v, 0x20));
+  _mm256_storeu_ps(buf + (size_t)(v + 4u) * 32u + u,
+                   _mm256_permute2f128_ps(s0_v, s4_v, 0x31));
+  _mm256_storeu_ps(buf + (size_t)(v + 1u) * 32u + u,
+                   _mm256_permute2f128_ps(s1_v, s5_v, 0x20));
+  _mm256_storeu_ps(buf + (size_t)(v + 5u) * 32u + u,
+                   _mm256_permute2f128_ps(s1_v, s5_v, 0x31));
+  _mm256_storeu_ps(buf + (size_t)(v + 2u) * 32u + u,
+                   _mm256_permute2f128_ps(s2_v, s6_v, 0x20));
+  _mm256_storeu_ps(buf + (size_t)(v + 6u) * 32u + u,
+                   _mm256_permute2f128_ps(s2_v, s6_v, 0x31));
+  _mm256_storeu_ps(buf + (size_t)(v + 3u) * 32u + u,
+                   _mm256_permute2f128_ps(s3_v, s7_v, 0x20));
+  _mm256_storeu_ps(buf + (size_t)(v + 7u) * 32u + u,
+                   _mm256_permute2f128_ps(s3_v, s7_v, 0x31));
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_transpose_to_buf32(float *restrict buf,
+                                           const float *src, uint32_t src_rows,
+                                           uint32_t src_cols,
+                                           uint32_t src_row_stride) {
+  const size_t s1 = (size_t)src_row_stride;
+  const size_t s2 = s1 * 2u;
+  const size_t s3 = s1 * 3u;
+  const size_t s4 = s1 * 4u;
+  if (src_rows == 32u && src_cols == 32u) {
+    for (uint32_t u = 0; u < 32u; u += 8u) {
+      const float *r0 = src + (size_t)u * s1;
+      const float *r4 = r0 + s4;
+      avx2_transpose_8x8_to_buf(buf, 0u, u, r0, r4, s1, s2, s3);
+      avx2_transpose_8x8_to_buf(buf, 8u, u, r0, r4, s1, s2, s3);
+      avx2_transpose_8x8_to_buf(buf, 16u, u, r0, r4, s1, s2, s3);
+      avx2_transpose_8x8_to_buf(buf, 24u, u, r0, r4, s1, s2, s3);
+    }
+    return;
+  }
+
+  const uint32_t u_vec = src_rows & ~7u;
+  const uint32_t v_vec = src_cols & ~7u;
+  for (uint32_t u = 0; u < u_vec; u += 8u) {
+    const float *r0 = src + (size_t)u * s1;
+    const float *r4 = r0 + s4;
+    for (uint32_t v = 0; v < v_vec; v += 8u)
+      avx2_transpose_8x8_to_buf(buf, v, u, r0, r4, s1, s2, s3);
+    for (uint32_t v = v_vec; v < src_cols; ++v) {
+      buf[(size_t)v * 32u + (u + 0u)] = r0[v];
+      buf[(size_t)v * 32u + (u + 1u)] = r0[s1 + v];
+      buf[(size_t)v * 32u + (u + 2u)] = r0[s2 + v];
+      buf[(size_t)v * 32u + (u + 3u)] = r0[s3 + v];
+      buf[(size_t)v * 32u + (u + 4u)] = r4[v];
+      buf[(size_t)v * 32u + (u + 5u)] = r4[s1 + v];
+      buf[(size_t)v * 32u + (u + 6u)] = r4[s2 + v];
+      buf[(size_t)v * 32u + (u + 7u)] = r4[s3 + v];
+    }
+  }
+  for (uint32_t u = u_vec; u < src_rows; ++u) {
+    const float *row = src + (size_t)u * s1;
+    for (uint32_t v = 0; v < src_cols; ++v)
+      buf[(size_t)v * 32u + u] = row[v];
+  }
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_copy_from_buf32(float *dst, const float *restrict buf,
+                                        uint32_t dst_rows, uint32_t dst_cols,
+                                        uint32_t dst_row_stride, int use_nt,
+                                        int *did_nt) {
+  if (dst_rows == 32u && dst_cols == 32u) {
+    if (use_nt) {
+      for (uint32_t v = 0; v < 32u; ++v) {
+        float *d = dst + (size_t)v * dst_row_stride;
+        const float *s = buf + (size_t)v * 32u;
+        // Require 64B cache-line alignment so 128B (4 x YMM) streams exactly
+        // two full x86 cache lines with zero partial WC buffer flushes.
+        if (((uintptr_t)d & 63u) == 0u) {
+          _mm256_stream_ps(d + 0u, _mm256_loadu_ps(s + 0u));
+          _mm256_stream_ps(d + 8u, _mm256_loadu_ps(s + 8u));
+          _mm256_stream_ps(d + 16u, _mm256_loadu_ps(s + 16u));
+          _mm256_stream_ps(d + 24u, _mm256_loadu_ps(s + 24u));
+          *did_nt = 1;
+        } else {
+          _mm256_storeu_ps(d + 0u, _mm256_loadu_ps(s + 0u));
+          _mm256_storeu_ps(d + 8u, _mm256_loadu_ps(s + 8u));
+          _mm256_storeu_ps(d + 16u, _mm256_loadu_ps(s + 16u));
+          _mm256_storeu_ps(d + 24u, _mm256_loadu_ps(s + 24u));
+        }
+      }
+      return;
+    }
+    for (uint32_t v = 0; v < 32u; ++v) {
+      float *d = dst + (size_t)v * dst_row_stride;
+      const float *s = buf + (size_t)v * 32u;
+      _mm256_storeu_ps(d + 0u, _mm256_loadu_ps(s + 0u));
+      _mm256_storeu_ps(d + 8u, _mm256_loadu_ps(s + 8u));
+      _mm256_storeu_ps(d + 16u, _mm256_loadu_ps(s + 16u));
+      _mm256_storeu_ps(d + 24u, _mm256_loadu_ps(s + 24u));
+    }
+    return;
+  }
+
+  for (uint32_t v = 0; v < dst_rows; ++v) {
+    float *d = dst + (size_t)v * dst_row_stride;
+    const float *s = buf + (size_t)v * 32u;
+    uint32_t u = 0;
+    for (; u + 8u <= dst_cols; u += 8u)
+      _mm256_storeu_ps(d + u, _mm256_loadu_ps(s + u));
+    for (; u < dst_cols; ++u)
+      d[u] = s[u];
+  }
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_COPY_TRANS_NAME(float *restrict dst, const float *restrict src,
+                             uint32_t N, uint32_t m0, uint32_t m1,
+                             uint32_t dst_row_stride, uint32_t dst_col_stride,
+                             uint32_t src_row_stride, uint32_t src_col_stride,
+                             int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  MAT2_ALIGN(64) float buf[MAT2_TRANSPOSE_TILE * MAT2_TRANSPOSE_TILE];
+  int did_nt = 0;
+  if (dst_col_stride == 1 && src_row_stride == 1) {
+    // Peel leading columns to align full 32x32 NT tiles to 64B (16-float) cache
+    // lines even on 16B-aligned malloc buffers (e.g. glibc page+16B / MSVC).
+    uint32_t lead = 0u;
+    if (use_nt && (((uintptr_t)dst & 3u) == 0u) &&
+        (dst_row_stride % 16u == 0u)) {
+      lead = (16u - (uint32_t)(((uintptr_t)dst >> 2) & 15u)) & 15u;
+    }
+    for (uint32_t ib = m0; ib < m1;) {
+      const uint32_t bi =
+          (m1 - ib) < MAT2_TRANSPOSE_TILE ? (m1 - ib) : MAT2_TRANSPOSE_TILE;
+      for (uint32_t jb = 0; jb < N;) {
+        const uint32_t step =
+            (jb == 0u && lead > 0u) ? lead : MAT2_TRANSPOSE_TILE;
+        const uint32_t bj = (N - jb) < step ? (N - jb) : step;
+        avx2_transpose_to_buf32(buf, src + (size_t)jb * src_col_stride + ib, bj,
+                                bi, src_col_stride);
+        avx2_copy_from_buf32(dst + (size_t)ib * dst_row_stride + jb, buf, bi,
+                             bj, dst_row_stride, use_nt, &did_nt);
+        jb += bj;
+      }
+      ib += bi;
+    }
+  } else if (dst_row_stride == 1 && src_col_stride == 1) {
+    uint32_t lead = 0u;
+    if (use_nt && (((uintptr_t)(dst + m0) & 3u) == 0u) &&
+        (dst_col_stride % 16u == 0u)) {
+      lead = (16u - (uint32_t)(((uintptr_t)(dst + m0) >> 2) & 15u)) & 15u;
+    }
+    for (uint32_t ib = m0; ib < m1;) {
+      const uint32_t step =
+          (ib == m0 && lead > 0u) ? lead : MAT2_TRANSPOSE_TILE;
+      const uint32_t bi = (m1 - ib) < step ? (m1 - ib) : step;
+      for (uint32_t jb = 0; jb < N;) {
+        const uint32_t bj =
+            (N - jb) < MAT2_TRANSPOSE_TILE ? (N - jb) : MAT2_TRANSPOSE_TILE;
+        avx2_transpose_to_buf32(buf, src + (size_t)ib * src_row_stride + jb, bi,
+                                bj, src_row_stride);
+        avx2_copy_from_buf32(dst + (size_t)jb * dst_col_stride + ib, buf, bj,
+                             bi, dst_col_stride, use_nt, &did_nt);
+        jb += bj;
+      }
+      ib += bi;
+    }
+  } else {
+    mat2EwCopyStrided(dst, src, N, m0, m1, dst_row_stride, dst_col_stride,
+                      src_row_stride, src_col_stride);
+  }
+  if (did_nt)
+    _mm_sfence();
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_TRANS_SQ_IP_NAME(float *p, uint32_t N, uint32_t rs, uint32_t br) {
+  if (N == 0 || br >= mat2_ceil_div_u32(N, MAT2_TRANSPOSE_TILE))
+    return;
+  MAT2_ALIGN(64) float buf_a[MAT2_TRANSPOSE_TILE * MAT2_TRANSPOSE_TILE];
+  MAT2_ALIGN(64) float buf_b[MAT2_TRANSPOSE_TILE * MAT2_TRANSPOSE_TILE];
+  const uint32_t ib = br * MAT2_TRANSPOSE_TILE;
+  const uint32_t bi =
+      (N - ib) < MAT2_TRANSPOSE_TILE ? (N - ib) : MAT2_TRANSPOSE_TILE;
+  int unused_nt = 0;
+
+  float *diag = p + (size_t)ib * rs + ib;
+  avx2_transpose_to_buf32(buf_a, diag, bi, bi, rs);
+  avx2_copy_from_buf32(diag, buf_a, bi, bi, rs, 0, &unused_nt);
+
+  for (uint32_t jb = ib + bi; jb < N;) {
+    const uint32_t bj =
+        (N - jb) < MAT2_TRANSPOSE_TILE ? (N - jb) : MAT2_TRANSPOSE_TILE;
+    float *pa = p + (size_t)ib * rs + jb;
+    float *pb = p + (size_t)jb * rs + ib;
+    avx2_transpose_to_buf32(buf_a, pa, bi, bj, rs);
+    avx2_transpose_to_buf32(buf_b, pb, bj, bi, rs);
+    avx2_copy_from_buf32(pa, buf_b, bi, bj, rs, 0, &unused_nt);
+    avx2_copy_from_buf32(pb, buf_a, bj, bi, rs, 0, &unused_nt);
+    jb += bj;
   }
   MAT2_AVX2_EXIT();
 }

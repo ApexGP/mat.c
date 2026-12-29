@@ -49,6 +49,38 @@ void mat2EwScaleInPlaceContiguous(float *c, float beta, uint32_t N, uint32_t m0,
 void mat2EwFillContiguous(float *c, float value, uint32_t N, uint32_t m0,
                           uint32_t m1, uint32_t c_row_stride);
 
+// Tile size (in floats) for blocked 2-D transpose and in-place square
+// transpose. Matches 128B Apple Silicon cache lines (2 x 64B on x86-64 /
+// Neoverse) and aligns with `copyMat{2,3}Disjoint`'s `min_chunk = 32`.
+#define MAT2_TRANSPOSE_TILE 32u
+
+// Element-count threshold (>= 16 MB per buffer / 32 MB total traffic) above
+// which disjoint 2-D transpose enables cache-line-aligned non-temporal stores
+// to eliminate write-allocate (RFO) DRAM traffic without hurting L2-resident
+// readback on smaller matrices.
+#ifndef MAT2_TRANSPOSE_NT_MIN_WORK
+#define MAT2_TRANSPOSE_NT_MIN_WORK (1u << 22)
+#endif
+
+// Disjoint 2-D transpose copy for rows [m0, m1) x cols [0, N) when either
+// (dst_col_stride == 1 && src_row_stride == 1) or
+// (dst_row_stride == 1 && src_col_stride == 1); falls back to strided copy
+// otherwise. When `use_nt` is non-zero, aligned full tiles use non-temporal
+// stores to bypass cache write-allocation. Preserves exact IEEE-754 bit
+// patterns.
+void mat2EwCopyTransposed(float *restrict dst, const float *restrict src,
+                          uint32_t N, uint32_t m0, uint32_t m1,
+                          uint32_t dst_row_stride, uint32_t dst_col_stride,
+                          uint32_t src_row_stride, uint32_t src_col_stride,
+                          int use_nt);
+
+// In-place transpose of a contiguous (col_stride == 1) square N x N matrix `p`
+// with row stride `rs`, processing tile-row `br` (diagonal tile (br, br) and
+// upper/lower off-diagonal pairs (br, bc) <-> (bc, br) for bc > br).
+// Memory accesses for distinct `br` values are strictly disjoint.
+void mat2EwTransposeSquareInPlaceBlockRow(float *p, uint32_t N, uint32_t rs,
+                                          uint32_t br);
+
 #if MAT2_HAVE_AVX2_RUNTIME
 void mat2EwAddAvx2(float *restrict c, const float *restrict a,
                    const float *restrict b, uint32_t N, uint32_t m0,
@@ -67,6 +99,13 @@ void mat2EwScaleInPlaceAvx2(float *c, float beta, uint32_t N, uint32_t m0,
                             uint32_t m1, uint32_t c_row_stride);
 void mat2EwFillAvx2(float *c, float value, uint32_t N, uint32_t m0, uint32_t m1,
                     uint32_t c_row_stride);
+void mat2EwCopyTransposedAvx2(float *restrict dst, const float *restrict src,
+                              uint32_t N, uint32_t m0, uint32_t m1,
+                              uint32_t dst_row_stride, uint32_t dst_col_stride,
+                              uint32_t src_row_stride, uint32_t src_col_stride,
+                              int use_nt);
+void mat2EwTransposeSquareInPlaceBlockRowAvx2(float *p, uint32_t N, uint32_t rs,
+                                              uint32_t br);
 #endif
 
 // Generic strided / clear row helpers shared across Mat2, Mat3, and MatN.
@@ -241,59 +280,6 @@ static inline void mat2EwCopyColMajor(float *dst, const float *src, uint32_t N,
   for (uint32_t j = 0; j < N; ++j) {
     memcpy(dst + (size_t)j * dst_col_stride + m0,
            src + (size_t)j * src_col_stride + m0, col_bytes);
-  }
-}
-
-static inline void mat2EwCopyTransposed(float *dst, const float *src,
-                                        uint32_t N, uint32_t m0, uint32_t m1,
-                                        uint32_t dst_row_stride,
-                                        uint32_t dst_col_stride,
-                                        uint32_t src_row_stride,
-                                        uint32_t src_col_stride) {
-  if (m0 >= m1 || N == 0)
-    return;
-  float tile[32][33];
-  if (dst_col_stride == 1 && src_row_stride == 1) {
-    for (uint32_t ib = m0; ib < m1;) {
-      const uint32_t bi = (m1 - ib) < 32u ? (m1 - ib) : 32u;
-      for (uint32_t jb = 0; jb < N;) {
-        const uint32_t bj = (N - jb) < 32u ? (N - jb) : 32u;
-        for (uint32_t jj = 0; jj < bj; ++jj) {
-          const float *s = src + (size_t)(jb + jj) * src_col_stride + ib;
-          for (uint32_t ii = 0; ii < bi; ++ii)
-            tile[jj][ii] = s[ii];
-        }
-        for (uint32_t ii = 0; ii < bi; ++ii) {
-          float *d = dst + (size_t)(ib + ii) * dst_row_stride + jb;
-          for (uint32_t jj = 0; jj < bj; ++jj)
-            d[jj] = tile[jj][ii];
-        }
-        jb += bj;
-      }
-      ib += bi;
-    }
-  } else if (dst_row_stride == 1 && src_col_stride == 1) {
-    for (uint32_t ib = m0; ib < m1;) {
-      const uint32_t bi = (m1 - ib) < 32u ? (m1 - ib) : 32u;
-      for (uint32_t jb = 0; jb < N;) {
-        const uint32_t bj = (N - jb) < 32u ? (N - jb) : 32u;
-        for (uint32_t ii = 0; ii < bi; ++ii) {
-          const float *s = src + (size_t)(ib + ii) * src_row_stride + jb;
-          for (uint32_t jj = 0; jj < bj; ++jj)
-            tile[ii][jj] = s[jj];
-        }
-        for (uint32_t jj = 0; jj < bj; ++jj) {
-          float *d = dst + (size_t)(jb + jj) * dst_col_stride + ib;
-          for (uint32_t ii = 0; ii < bi; ++ii)
-            d[ii] = tile[ii][jj];
-        }
-        jb += bj;
-      }
-      ib += bi;
-    }
-  } else {
-    mat2EwCopyStrided(dst, src, N, m0, m1, dst_row_stride, dst_col_stride,
-                      src_row_stride, src_col_stride);
   }
 }
 

@@ -117,7 +117,19 @@ typedef struct {
   uint32_t src_row_stride;
   uint32_t src_col_stride;
   CopyMat3Kind kind;
+  int use_nt;
 } CopyMat3Context;
+
+static void copyMat3TransposedBatches(void *context, uint32_t b0, uint32_t b1) {
+  const CopyMat3Context *c = (const CopyMat3Context *)context;
+  for (uint32_t b = b0; b < b1; ++b) {
+    float *db = c->dst + (size_t)b * c->dst_batch_stride;
+    const float *sb = c->src + (size_t)b * c->src_batch_stride;
+    mat2EwCopyTransposed(db, sb, c->N, 0u, c->M, c->dst_row_stride,
+                         c->dst_col_stride, c->src_row_stride,
+                         c->src_col_stride, c->use_nt);
+  }
+}
 
 static void copyMat3FlatRows(void *context, uint32_t r0, uint32_t r1) {
   const CopyMat3Context *c = (const CopyMat3Context *)context;
@@ -151,7 +163,7 @@ static void copyMat3FlatRows(void *context, uint32_t r0, uint32_t r1) {
     case COPY_MAT3_TRANSPOSED:
       mat2EwCopyTransposed(db, sb, N, i0, i1, c->dst_row_stride,
                            c->dst_col_stride, c->src_row_stride,
-                           c->src_col_stride);
+                           c->src_col_stride, c->use_nt);
       break;
     case COPY_MAT3_STRIDED:
       mat2EwCopyStrided(db, sb, N, i0, i1, c->dst_row_stride, c->dst_col_stride,
@@ -202,6 +214,8 @@ static void copyMat3Disjoint(Mat3 *dst, const Mat3 *src) {
     min_chunk = N >= 128u ? 1u : 16u;
   }
 
+  const uint64_t total_work =
+      total_rows <= UINT64_MAX / N ? total_rows * N : UINT64_MAX;
   CopyMat3Context cc = {
       .dst = dst->data,
       .src = src->data,
@@ -214,10 +228,30 @@ static void copyMat3Disjoint(Mat3 *dst, const Mat3 *src) {
       .src_row_stride = src->row_stride,
       .src_col_stride = src->col_stride,
       .kind = kind,
+      .use_nt = (total_work >= MAT2_TRANSPOSE_NT_MIN_WORK),
   };
-  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_rows * N,
+  if (kind == COPY_MAT3_TRANSPOSED && B >= mat2ActiveThreads()) {
+    mat2ParallelRowsChunked(B, 1u, total_work, MAT2_ELEMENTWISE_THREAD_MIN_WORK,
+                            copyMat3TransposedBatches, &cc);
+    return;
+  }
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, copyMat3FlatRows,
                           &cc);
+}
+
+typedef struct {
+  Mat3 *dst;
+  const Mat3 *src;
+} CopyMat3SlicesContext;
+
+static void copyMat3DisjointSlices(void *context, uint32_t b0, uint32_t b1) {
+  const CopyMat3SlicesContext *c = (const CopyMat3SlicesContext *)context;
+  for (uint32_t b = b0; b < b1; ++b) {
+    Mat2 ds = sliceMat3(c->dst, b);
+    Mat2 ss = sliceMat3(c->src, b);
+    copyMat2(&ds, &ss);
+  }
 }
 
 void copyMat3(Mat3 *dst, const Mat3 *src) {
@@ -317,14 +351,27 @@ void copyMat3(Mat3 *dst, const Mat3 *src) {
   // Overlapping path 2: disjoint-slice same-base views (e.g. batched in-place
   // square transpose). Each slice stays within [b * bs, (b + 1) * bs), so
   // delegating slice-by-slice to `copyMat2` is exact and avoids a full 3-D
-  // temp buffer.
+  // temp buffer. Parallelize across batches when enough slices exist or when
+  // individual slices are too small to saturate the pool; otherwise let each
+  // large slice parallelize internally inside `copyMat2`.
   if (dst->data == src->data && dst->batch_stride == src->batch_stride &&
       dst_off_ok && src_off_ok && dst_rc_off < dst->batch_stride &&
       src_rc_off < src->batch_stride) {
-    for (uint32_t b = 0; b < B; ++b) {
-      Mat2 ds = sliceMat3(dst, b);
-      Mat2 ss = sliceMat3(src, b);
-      copyMat2(&ds, &ss);
+    const uint64_t slice_work = (uint64_t)M * (uint64_t)N;
+    if (B >= mat2ActiveThreads() ||
+        slice_work < MAT2_ELEMENTWISE_THREAD_MIN_WORK) {
+      CopyMat3SlicesContext sc = {dst, src};
+      uint64_t total_work =
+          slice_work <= UINT64_MAX / B ? slice_work * B : UINT64_MAX;
+      mat2ParallelRowsChunked(B, 1u, total_work,
+                              MAT2_ELEMENTWISE_THREAD_MIN_WORK,
+                              copyMat3DisjointSlices, &sc);
+    } else {
+      for (uint32_t b = 0; b < B; ++b) {
+        Mat2 ds = sliceMat3(dst, b);
+        Mat2 ss = sliceMat3(src, b);
+        copyMat2(&ds, &ss);
+      }
     }
     return;
   }

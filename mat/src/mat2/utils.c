@@ -74,6 +74,7 @@ typedef struct {
   uint32_t src_row_stride;
   uint32_t src_col_stride;
   CopyMat2Kind kind;
+  int use_nt;
 } CopyMat2Context;
 
 static void copyMat2Rows(void *context, uint32_t m0, uint32_t m1) {
@@ -86,7 +87,7 @@ static void copyMat2Rows(void *context, uint32_t m0, uint32_t m1) {
   case COPY_MAT2_TRANSPOSED:
     mat2EwCopyTransposed(c->dst, c->src, c->N, m0, m1, c->dst_row_stride,
                          c->dst_col_stride, c->src_row_stride,
-                         c->src_col_stride);
+                         c->src_col_stride, c->use_nt);
     break;
   case COPY_MAT2_STRIDED:
     mat2EwCopyStrided(c->dst, c->src, c->N, m0, m1, c->dst_row_stride,
@@ -147,6 +148,7 @@ static void copyMat2Disjoint(Mat2 *dst, const Mat2 *src) {
     kind = COPY_MAT2_STRIDED;
     min_chunk = N >= 128u ? 1u : 16u;
   }
+  const uint64_t total_work = (uint64_t)M * (uint64_t)N;
   CopyMat2Context cc = {
       .dst = dst->data,
       .src = src->data,
@@ -156,9 +158,30 @@ static void copyMat2Disjoint(Mat2 *dst, const Mat2 *src) {
       .src_row_stride = src->row_stride,
       .src_col_stride = src->col_stride,
       .kind = kind,
+      .use_nt = (total_work >= MAT2_TRANSPOSE_NT_MIN_WORK),
   };
-  mat2ParallelRowsChunked(M, min_chunk, (uint64_t)M * N,
+  mat2ParallelRowsChunked(M, min_chunk, total_work,
                           MAT2_ELEMENTWISE_THREAD_MIN_WORK, copyMat2Rows, &cc);
+}
+
+typedef struct {
+  float *p;
+  uint32_t N;
+  uint32_t rs;
+  uint32_t num_blocks;
+} InPlaceSquareTransposeContext;
+
+static void copyMat2InPlaceSquarePairs(void *context, uint32_t p0,
+                                       uint32_t p1) {
+  const InPlaceSquareTransposeContext *c =
+      (const InPlaceSquareTransposeContext *)context;
+  for (uint32_t k = p0; k < p1; ++k) {
+    const uint32_t br1 = k;
+    const uint32_t br2 = c->num_blocks - 1u - k;
+    mat2EwTransposeSquareInPlaceBlockRow(c->p, c->N, c->rs, br1);
+    if (br2 != br1)
+      mat2EwTransposeSquareInPlaceBlockRow(c->p, c->N, c->rs, br2);
+  }
 }
 
 static void copyMat2InPlaceSquareTranspose(float *p, uint32_t N, uint32_t rs,
@@ -169,50 +192,23 @@ static void copyMat2InPlaceSquareTranspose(float *p, uint32_t N, uint32_t rs,
     cs = t;
   }
   if (cs == 1) {
-    float tile_a[32][33];
-    float tile_b[32][33];
-    for (uint32_t ib = 0; ib < N;) {
-      const uint32_t bi = (N - ib) < 32u ? (N - ib) : 32u;
-      for (uint32_t ii = 0; ii < bi; ++ii) {
-        float *row_i = p + (size_t)(ib + ii) * rs;
-        for (uint32_t jj = ii + 1u; jj < bi; ++jj) {
-          float *row_j = p + (size_t)(ib + jj) * rs;
-          float tmp = row_i[ib + jj];
-          row_i[ib + jj] = row_j[ib + ii];
-          row_j[ib + ii] = tmp;
-        }
-      }
-      for (uint32_t jb = ib + bi; jb < N;) {
-        const uint32_t bj = (N - jb) < 32u ? (N - jb) : 32u;
-        for (uint32_t ii = 0; ii < bi; ++ii) {
-          const float *src_a = p + (size_t)(ib + ii) * rs + jb;
-          for (uint32_t jj = 0; jj < bj; ++jj)
-            tile_a[ii][jj] = src_a[jj];
-        }
-        for (uint32_t jj = 0; jj < bj; ++jj) {
-          const float *src_b = p + (size_t)(jb + jj) * rs + ib;
-          for (uint32_t ii = 0; ii < bi; ++ii)
-            tile_b[jj][ii] = src_b[ii];
-        }
-        for (uint32_t ii = 0; ii < bi; ++ii) {
-          float *dst_a = p + (size_t)(ib + ii) * rs + jb;
-          for (uint32_t jj = 0; jj < bj; ++jj)
-            dst_a[jj] = tile_b[jj][ii];
-        }
-        for (uint32_t jj = 0; jj < bj; ++jj) {
-          float *dst_b = p + (size_t)(jb + jj) * rs + ib;
-          for (uint32_t ii = 0; ii < bi; ++ii)
-            dst_b[ii] = tile_a[ii][jj];
-        }
-        jb += bj;
-      }
-      ib += bi;
-    }
+    const uint32_t num_blocks = mat2_ceil_div_u32(N, MAT2_TRANSPOSE_TILE);
+    const uint32_t num_pairs = (num_blocks + 1u) / 2u;
+    InPlaceSquareTransposeContext ctx = {
+        .p = p,
+        .N = N,
+        .rs = rs,
+        .num_blocks = num_blocks,
+    };
+    mat2ParallelRowsChunked(num_pairs, 1u, (uint64_t)N * N,
+                            MAT2_ELEMENTWISE_THREAD_MIN_WORK,
+                            copyMat2InPlaceSquarePairs, &ctx);
     return;
   }
 
   for (uint32_t ib = 0; ib < N;) {
-    const uint32_t bi = (N - ib) < 32u ? (N - ib) : 32u;
+    const uint32_t bi =
+        (N - ib) < MAT2_TRANSPOSE_TILE ? (N - ib) : MAT2_TRANSPOSE_TILE;
     for (uint32_t ii = 0; ii < bi; ++ii) {
       const uint32_t i = ib + ii;
       for (uint32_t jj = ii + 1u; jj < bi; ++jj) {
@@ -225,7 +221,8 @@ static void copyMat2InPlaceSquareTranspose(float *p, uint32_t N, uint32_t rs,
       }
     }
     for (uint32_t jb = ib + bi; jb < N;) {
-      const uint32_t bj = (N - jb) < 32u ? (N - jb) : 32u;
+      const uint32_t bj =
+          (N - jb) < MAT2_TRANSPOSE_TILE ? (N - jb) : MAT2_TRANSPOSE_TILE;
       for (uint32_t ii = 0; ii < bi; ++ii) {
         const uint32_t i = ib + ii;
         for (uint32_t jj = 0; jj < bj; ++jj) {

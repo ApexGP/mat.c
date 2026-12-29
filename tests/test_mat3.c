@@ -1361,6 +1361,15 @@ static void test_copy_sub3(Rng *rng) {
                                200, 5, 11, 3, 7, 0, 1, rng_u(rng));
     verify_copy3_disjoint_case("copy3_mt_trans_from_rm", 16, 200, 200, 16, 200,
                                200, 5, 11, 3, 7, 1, 0, rng_u(rng));
+    // Non-multiple-of-32/8/4 multi-threaded transposes (padded + tight pad=0).
+    verify_copy3_disjoint_case("copy3_mt_rm_from_trans_odd_pad", 16, 203, 197,
+                               16, 203, 197, 5, 11, 3, 7, 0, 1, rng_u(rng));
+    verify_copy3_disjoint_case("copy3_mt_trans_from_rm_odd_pad", 16, 203, 197,
+                               16, 203, 197, 5, 11, 3, 7, 1, 0, rng_u(rng));
+    verify_copy3_disjoint_case("copy3_mt_rm_from_trans_odd_tight", 16, 203, 197,
+                               16, 203, 197, 0, 0, 0, 0, 0, 1, rng_u(rng));
+    verify_copy3_disjoint_case("copy3_mt_trans_from_rm_odd_tight", 16, 203, 197,
+                               16, 203, 197, 0, 0, 0, 0, 1, 0, rng_u(rng));
     verify_copy3_disjoint_case("copy3_mt_colmajor", 16, 200, 200, 16, 200, 200,
                                5, 11, 3, 7, 1, 1, rng_u(rng));
     verify_copy3_disjoint_case("copy3_mt_perm", 16, 200, 200, 16, 200, 200, 3,
@@ -1533,6 +1542,83 @@ static void test_copy_sub3(Rng *rng) {
 
     free(buf);
     free(ref_buf);
+  }
+
+  // 7c-mt. Large multi-threaded batched in-place square transpose across all
+  // three dispatch regimes: many batches (B >= threads), few medium batches
+  // (M*N < 512K, B*M*N >= 512K), and few large batches (M*N >= 512K), using
+  // tight pad=0 allocations + exact IEEE-754 bit patterns.
+  {
+    const struct {
+      const char *name;
+      uint32_t B;
+      uint32_t S;
+      int use_special;
+    } sq3_cases[] = {
+        {"copy3_mt_inplace_sq_many_16x197", 16, 197, 1},
+        {"copy3_mt_inplace_sq_med_3x433", 3, 433, 0},
+        {"copy3_mt_inplace_sq_large_2x769", 2, 769, 0},
+    };
+    for (size_t c = 0; c < sizeof(sq3_cases) / sizeof(sq3_cases[0]); ++c) {
+      const uint32_t B = sq3_cases[c].B;
+      const uint32_t S = sq3_cases[c].S;
+      const size_t total = (size_t)B * (size_t)S * (size_t)S;
+      float *buf = (float *)malloc(total * sizeof(float));
+      float *ref_buf = (float *)malloc(total * sizeof(float));
+      Mat3 A = {B, S, S, S * S, S, 1u, buf};
+      if (sq3_cases[c].use_special) {
+        const uint32_t pats[6] = {
+            0x80000000u, // -0.0f
+            0x7FC12345u, // +qNaN payload
+            0xFFC54321u, // -qNaN payload
+            0x00000001u, // min positive subnormal
+            0x80400001u, // negative subnormal
+            0x7F800000u, // +inf
+        };
+        for (uint32_t b = 0; b < B; ++b) {
+          for (uint32_t i = 0; i < S; ++i) {
+            for (uint32_t j = 0; j < S; ++j) {
+              uint32_t sel = (b * 13u + i * 7u + j) % 9u;
+              float v;
+              if (sel < 6u) {
+                memcpy(&v, &pats[sel], sizeof(v));
+              } else {
+                v = (float)b * 11.0f + (float)i * 0.25f - (float)j * 0.125f;
+              }
+              buf[((size_t)b * S + i) * S + j] = v;
+            }
+          }
+        }
+      } else {
+        HashInitCtx hc = {rng_u(rng)};
+        initMat3Parallel(&A, init_hash3_cb, &hc);
+      }
+      memcpy(ref_buf, buf, total * sizeof(float));
+      Mat3 Ref = {B, S, S, S * S, S, 1u, ref_buf};
+      Mat3 AT = transposeMat3(&A);
+
+      copyMat3(&AT, &A);
+      int errs = 0;
+      for (uint32_t b = 0; b < B && errs < 3; ++b) {
+        for (uint32_t i = 0; i < S && errs < 3; ++i) {
+          for (uint32_t j = 0; j < S && errs < 3; ++j) {
+            float got = get3(&A, b, i, j);
+            float exp = get3(&Ref, b, j, i);
+            if (!float_bit_eq(got, exp)) {
+              check_fail(sq3_cases[c].name, got, exp, b, i, j);
+              ++errs;
+            }
+          }
+        }
+      }
+
+      copyMat3(&A, &AT);
+      if (memcmp(buf, ref_buf, total * sizeof(float)) != 0)
+        check_fail(sq3_cases[c].name, 1.0f, 0.0f, B, S, S);
+
+      free(buf);
+      free(ref_buf);
+    }
   }
 
   // 7d. Complex 3-D overlap (Path 3 temp snapshot: stack_tmp <= 1024 AND
@@ -2941,7 +3027,8 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   rng_seed(&rng, 0xCAFEBABEULL + (uint64_t)ca->tid * 313ULL);
   const uint32_t B = 12, M = 33, N = 37, K = 41;
   const uint32_t WB = 8, WM = 96, WN = 96; // 73,728 > 64K -> parallel init/map
-  const uint32_t CB = 8, CM = 256, CN = 260; // 532,480 > 512K -> parallel copy
+  const uint32_t CB = 8, CM = 259, CN = 263; // 544,936 > 512K, odd dims
+  const uint32_t SQB = 12, SQS = 211;        // 534,252 > 512K, odd square
   const uint32_t OB = 6, OM = 20, ON = 24;
   const uint32_t O_RS = ON + 3, O_BS = OM * O_RS + 5;
   const size_t O_TOTAL = (size_t)OB * O_BS;
@@ -2954,6 +3041,8 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   float *z = (float *)malloc((size_t)WB * WM * WN * sizeof(float));
   float *cp_src = (float *)malloc((size_t)CB * CM * CN * sizeof(float));
   float *cp_dst = (float *)malloc((size_t)CB * CM * CN * sizeof(float));
+  float *cp_dst_t = (float *)malloc((size_t)CB * CN * CM * sizeof(float));
+  float *sq3_buf = (float *)malloc((size_t)SQB * SQS * SQS * sizeof(float));
   float *ov_buf = (float *)malloc(O_TOTAL * sizeof(float));
   float *ov_ref = (float *)malloc(O_TOTAL * sizeof(float));
 
@@ -2966,14 +3055,20 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   Mat3 Z = {WB, WM, WN, WM * WN, WN, 1, z};
   Mat3 CpSrc = {CB, CM, CN, CM * CN, CN, 1, cp_src};
   Mat3 CpDst = {CB, CM, CN, CM * CN, CN, 1, cp_dst};
+  Mat3 CpSrcT = transposeMat3(&CpSrc);
+  Mat3 CpDstT = {CB, CN, CM, CN * CM, CM, 1, cp_dst_t};
+  Mat3 Sq3 = {SQB, SQS, SQS, SQS * SQS, SQS, 1, sq3_buf};
+  Mat3 Sq3T = transposeMat3(&Sq3);
   Mat3 Ov = {OB, OM, ON, O_BS, O_RS, 1, ov_buf};
   Mat3 OvRef = {OB, OM, ON, O_BS, O_RS, 1, ov_ref};
 
   HashInitCtx ha = {0xA5A50000ULL + (uint64_t)ca->tid * 97ULL};
   HashInitCtx hcp = {0xC0910000ULL + (uint64_t)ca->tid * 131ULL};
+  HashInitCtx hsq = {0x5A5A0000ULL + (uint64_t)ca->tid * 151ULL};
   HashInitCtx hov = {0x0F0F0000ULL + (uint64_t)ca->tid * 173ULL};
   initMat3Parallel(&A, init_hash3_cb, &ha);
   initMat3Parallel(&CpSrc, init_hash3_cb, &hcp);
+  initMat3Parallel(&Sq3, init_hash3_cb, &hsq);
   initMat3(&OvRef, init_hash3_cb, &hov);
   fill_rand3(&Bm, &rng);
   fill_rand3(&B1, &rng);
@@ -2999,18 +3094,31 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
             ++ca->errors;
         }
 
-    // Disjoint multi-threaded copyMat3 (> 512K elements)
+    // Disjoint multi-threaded copyMat3 (contiguous + transposed > 512K) and
+    // batched multi-threaded in-place square transpose.
     const size_t cp_last = (size_t)CB * CM * CN - 1u;
     cp_dst[0] = -999.0f;
     cp_dst[cp_last] = -999.0f;
     copyMat3(&CpDst, &CpSrc);
+    copyMat3(&CpDstT, &CpSrcT);
+    copyMat3(&Sq3, &Sq3T);
     if (!float_bit_eq(cp_dst[0], cp_src[0]) ||
         !float_bit_eq(cp_dst[cp_last], cp_src[cp_last]))
       ++ca->errors;
     for (uint32_t k = 0; k < CB; k += 3)
       for (uint32_t i = 0; i < CM; i += 51)
         for (uint32_t j = 0; j < CN; j += 53) {
-          if (!float_bit_eq(get3(&CpDst, k, i, j), get3(&CpSrc, k, i, j)))
+          if (!float_bit_eq(get3(&CpDst, k, i, j), get3(&CpSrc, k, i, j)) ||
+              !float_bit_eq(get3(&CpDstT, k, j, i), get3(&CpSrc, k, i, j)))
+            ++ca->errors;
+        }
+    const int sq_transposed = ((iter & 1) == 0);
+    for (uint32_t k = 0; k < SQB; k += 3)
+      for (uint32_t i = 0; i < SQS; i += 41)
+        for (uint32_t j = 0; j < SQS; j += 43) {
+          float exp = sq_transposed ? init_hash3_cb(k, j, i, &hsq)
+                                    : init_hash3_cb(k, i, j, &hsq);
+          if (!float_bit_eq(get3(&Sq3, k, i, j), exp))
             ++ca->errors;
         }
 
@@ -3055,6 +3163,8 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   free(z);
   free(cp_src);
   free(cp_dst);
+  free(cp_dst_t);
+  free(sq3_buf);
   free(ov_buf);
   free(ov_ref);
   free(ref);

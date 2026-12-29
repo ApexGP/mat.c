@@ -138,6 +138,315 @@ void mat2EwFillContiguous(float *c, float value, uint32_t N, uint32_t m0,
   }
 }
 
+static inline void neon_ew_transpose_4x4(float32x4_t *r0, float32x4_t *r1,
+                                         float32x4_t *r2, float32x4_t *r3) {
+  float32x4_t t0 = vtrn1q_f32(*r0, *r1);
+  float32x4_t t1 = vtrn2q_f32(*r0, *r1);
+  float32x4_t t2 = vtrn1q_f32(*r2, *r3);
+  float32x4_t t3 = vtrn2q_f32(*r2, *r3);
+  *r0 = vreinterpretq_f32_f64(
+      vzip1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+  *r1 = vreinterpretq_f32_f64(
+      vzip1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+  *r2 = vreinterpretq_f32_f64(
+      vzip2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2)));
+  *r3 = vreinterpretq_f32_f64(
+      vzip2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3)));
+}
+
+// Direct in-register 32x32 transpose without a staging buffer for L2-resident
+// matrices (`!use_nt`), computing `out[r * out_stride + c] = in[c * in_stride +
+// r]`. Cuts L1 load/store port traffic in half versus buffered staging.
+static inline void neon_transpose_32x32_direct(float *restrict out,
+                                               const float *restrict in,
+                                               uint32_t out_stride,
+                                               uint32_t in_stride) {
+  for (uint32_t r = 0; r < 32u; r += 4u) {
+    float *d0 = out + (size_t)(r + 0u) * out_stride;
+    float *d1 = out + (size_t)(r + 1u) * out_stride;
+    float *d2 = out + (size_t)(r + 2u) * out_stride;
+    float *d3 = out + (size_t)(r + 3u) * out_stride;
+    for (uint32_t c = 0; c < 32u; c += 4u) {
+      const float *sb = in + (size_t)c * in_stride + r;
+      float32x4_t q0 = vld1q_f32(sb + (size_t)0u * in_stride);
+      float32x4_t q1 = vld1q_f32(sb + (size_t)1u * in_stride);
+      float32x4_t q2 = vld1q_f32(sb + (size_t)2u * in_stride);
+      float32x4_t q3 = vld1q_f32(sb + (size_t)3u * in_stride);
+      neon_ew_transpose_4x4(&q0, &q1, &q2, &q3);
+      vst1q_f32(d0 + c, q0);
+      vst1q_f32(d1 + c, q1);
+      vst1q_f32(d2 + c, q2);
+      vst1q_f32(d3 + c, q3);
+    }
+  }
+}
+
+// Transpose a row-major `src_rows x src_cols` block (both <= 32) from `src`
+// into a 32-stride staging buffer `buf`, producing `buf[v * 32 + u] =
+// src[u * src_row_stride + v]`. Pure bit-movement ops preserve exact IEEE-754
+// bit patterns (including -0.0f, subnormals, and quiet NaN payloads).
+static inline void neon_transpose_to_buf32(float *restrict buf,
+                                           const float *src, uint32_t src_rows,
+                                           uint32_t src_cols,
+                                           uint32_t src_row_stride) {
+  if (src_rows == 32u && src_cols == 32u) {
+    for (uint32_t u = 0; u < 32u; u += 4u) {
+      const float *r0 = src + (size_t)(u + 0u) * src_row_stride;
+      const float *r1 = src + (size_t)(u + 1u) * src_row_stride;
+      const float *r2 = src + (size_t)(u + 2u) * src_row_stride;
+      const float *r3 = src + (size_t)(u + 3u) * src_row_stride;
+      for (uint32_t v = 0; v < 32u; v += 4u) {
+        float32x4_t q0 = vld1q_f32(r0 + v);
+        float32x4_t q1 = vld1q_f32(r1 + v);
+        float32x4_t q2 = vld1q_f32(r2 + v);
+        float32x4_t q3 = vld1q_f32(r3 + v);
+        neon_ew_transpose_4x4(&q0, &q1, &q2, &q3);
+        vst1q_f32(buf + (size_t)(v + 0u) * 32u + u, q0);
+        vst1q_f32(buf + (size_t)(v + 1u) * 32u + u, q1);
+        vst1q_f32(buf + (size_t)(v + 2u) * 32u + u, q2);
+        vst1q_f32(buf + (size_t)(v + 3u) * 32u + u, q3);
+      }
+    }
+    return;
+  }
+
+  const uint32_t u_vec = src_rows & ~3u;
+  const uint32_t v_vec = src_cols & ~3u;
+  for (uint32_t u = 0; u < u_vec; u += 4u) {
+    const float *r0 = src + (size_t)(u + 0u) * src_row_stride;
+    const float *r1 = src + (size_t)(u + 1u) * src_row_stride;
+    const float *r2 = src + (size_t)(u + 2u) * src_row_stride;
+    const float *r3 = src + (size_t)(u + 3u) * src_row_stride;
+    for (uint32_t v = 0; v < v_vec; v += 4u) {
+      float32x4_t q0 = vld1q_f32(r0 + v);
+      float32x4_t q1 = vld1q_f32(r1 + v);
+      float32x4_t q2 = vld1q_f32(r2 + v);
+      float32x4_t q3 = vld1q_f32(r3 + v);
+      neon_ew_transpose_4x4(&q0, &q1, &q2, &q3);
+      vst1q_f32(buf + (size_t)(v + 0u) * 32u + u, q0);
+      vst1q_f32(buf + (size_t)(v + 1u) * 32u + u, q1);
+      vst1q_f32(buf + (size_t)(v + 2u) * 32u + u, q2);
+      vst1q_f32(buf + (size_t)(v + 3u) * 32u + u, q3);
+    }
+    for (uint32_t v = v_vec; v < src_cols; ++v) {
+      buf[(size_t)v * 32u + (u + 0u)] = r0[v];
+      buf[(size_t)v * 32u + (u + 1u)] = r1[v];
+      buf[(size_t)v * 32u + (u + 2u)] = r2[v];
+      buf[(size_t)v * 32u + (u + 3u)] = r3[v];
+    }
+  }
+  for (uint32_t u = u_vec; u < src_rows; ++u) {
+    const float *row = src + (size_t)u * src_row_stride;
+    for (uint32_t v = 0; v < src_cols; ++v)
+      buf[(size_t)v * 32u + u] = row[v];
+  }
+}
+
+#if defined(__clang__) && defined(__has_builtin)
+#if __has_builtin(__builtin_nontemporal_store)
+#define MAT2_NEON_HAVE_CLANG_NT 1
+#endif
+#endif
+
+// Stream 32 contiguous floats (128B = 1 Apple Silicon cache line / 2 Neoverse
+// cache lines) via non-temporal stores (`stnp`) when `d` is 16B-aligned.
+static inline void neon_store_nt_row32(float *d, const float *s) {
+#if defined(MAT2_NEON_HAVE_CLANG_NT)
+  float32x4_t *dv = (float32x4_t *)d;
+  __builtin_nontemporal_store(vld1q_f32(s + 0u), dv + 0u);
+  __builtin_nontemporal_store(vld1q_f32(s + 4u), dv + 1u);
+  __builtin_nontemporal_store(vld1q_f32(s + 8u), dv + 2u);
+  __builtin_nontemporal_store(vld1q_f32(s + 12u), dv + 3u);
+  __builtin_nontemporal_store(vld1q_f32(s + 16u), dv + 4u);
+  __builtin_nontemporal_store(vld1q_f32(s + 20u), dv + 5u);
+  __builtin_nontemporal_store(vld1q_f32(s + 24u), dv + 6u);
+  __builtin_nontemporal_store(vld1q_f32(s + 28u), dv + 7u);
+#elif defined(__GNUC__) && !defined(__clang__) && defined(__aarch64__) &&      \
+    !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+  float32x4_t v0 = vld1q_f32(s + 0u);
+  float32x4_t v1 = vld1q_f32(s + 4u);
+  float32x4_t v2 = vld1q_f32(s + 8u);
+  float32x4_t v3 = vld1q_f32(s + 12u);
+  float32x4_t v4 = vld1q_f32(s + 16u);
+  float32x4_t v5 = vld1q_f32(s + 20u);
+  float32x4_t v6 = vld1q_f32(s + 24u);
+  float32x4_t v7 = vld1q_f32(s + 28u);
+  __asm__ __volatile__("stnp %q0, %q1, [%2]"
+                       :
+                       : "w"(v0), "w"(v1), "r"(d + 0u)
+                       : "memory");
+  __asm__ __volatile__("stnp %q0, %q1, [%2]"
+                       :
+                       : "w"(v2), "w"(v3), "r"(d + 8u)
+                       : "memory");
+  __asm__ __volatile__("stnp %q0, %q1, [%2]"
+                       :
+                       : "w"(v4), "w"(v5), "r"(d + 16u)
+                       : "memory");
+  __asm__ __volatile__("stnp %q0, %q1, [%2]"
+                       :
+                       : "w"(v6), "w"(v7), "r"(d + 24u)
+                       : "memory");
+#else
+  vst1q_f32(d + 0u, vld1q_f32(s + 0u));
+  vst1q_f32(d + 4u, vld1q_f32(s + 4u));
+  vst1q_f32(d + 8u, vld1q_f32(s + 8u));
+  vst1q_f32(d + 12u, vld1q_f32(s + 12u));
+  vst1q_f32(d + 16u, vld1q_f32(s + 16u));
+  vst1q_f32(d + 20u, vld1q_f32(s + 20u));
+  vst1q_f32(d + 24u, vld1q_f32(s + 24u));
+  vst1q_f32(d + 28u, vld1q_f32(s + 28u));
+#endif
+}
+
+static inline void neon_copy_from_buf32(float *dst, const float *restrict buf,
+                                        uint32_t dst_rows, uint32_t dst_cols,
+                                        uint32_t dst_row_stride, int use_nt) {
+  if (dst_rows == 32u && dst_cols == 32u) {
+    if (use_nt) {
+      for (uint32_t v = 0; v < 32u; ++v) {
+        float *d = dst + (size_t)v * dst_row_stride;
+        const float *s = buf + (size_t)v * 32u;
+        if (((uintptr_t)d & 15u) == 0u) {
+          neon_store_nt_row32(d, s);
+        } else {
+          vst1q_f32(d + 0u, vld1q_f32(s + 0u));
+          vst1q_f32(d + 4u, vld1q_f32(s + 4u));
+          vst1q_f32(d + 8u, vld1q_f32(s + 8u));
+          vst1q_f32(d + 12u, vld1q_f32(s + 12u));
+          vst1q_f32(d + 16u, vld1q_f32(s + 16u));
+          vst1q_f32(d + 20u, vld1q_f32(s + 20u));
+          vst1q_f32(d + 24u, vld1q_f32(s + 24u));
+          vst1q_f32(d + 28u, vld1q_f32(s + 28u));
+        }
+      }
+      return;
+    }
+    for (uint32_t v = 0; v < 32u; ++v) {
+      float *d = dst + (size_t)v * dst_row_stride;
+      const float *s = buf + (size_t)v * 32u;
+      vst1q_f32(d + 0u, vld1q_f32(s + 0u));
+      vst1q_f32(d + 4u, vld1q_f32(s + 4u));
+      vst1q_f32(d + 8u, vld1q_f32(s + 8u));
+      vst1q_f32(d + 12u, vld1q_f32(s + 12u));
+      vst1q_f32(d + 16u, vld1q_f32(s + 16u));
+      vst1q_f32(d + 20u, vld1q_f32(s + 20u));
+      vst1q_f32(d + 24u, vld1q_f32(s + 24u));
+      vst1q_f32(d + 28u, vld1q_f32(s + 28u));
+    }
+    return;
+  }
+
+  for (uint32_t v = 0; v < dst_rows; ++v) {
+    float *d = dst + (size_t)v * dst_row_stride;
+    const float *s = buf + (size_t)v * 32u;
+    uint32_t u = 0;
+    for (; u + 4u <= dst_cols; u += 4u)
+      vst1q_f32(d + u, vld1q_f32(s + u));
+    for (; u < dst_cols; ++u)
+      d[u] = s[u];
+  }
+}
+
+void mat2EwCopyTransposed(float *restrict dst, const float *restrict src,
+                          uint32_t N, uint32_t m0, uint32_t m1,
+                          uint32_t dst_row_stride, uint32_t dst_col_stride,
+                          uint32_t src_row_stride, uint32_t src_col_stride,
+                          int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  MAT2_ALIGN(64) float buf[MAT2_TRANSPOSE_TILE * MAT2_TRANSPOSE_TILE];
+  if (dst_col_stride == 1 && src_row_stride == 1) {
+    // Peel leading columns to align full 32x32 NT tiles to 128B cache lines
+    // when row stride is a multiple of 32 floats.
+    uint32_t lead = 0u;
+    if (use_nt && (((uintptr_t)dst & 3u) == 0u) &&
+        (dst_row_stride % MAT2_TRANSPOSE_TILE == 0u)) {
+      lead = (MAT2_TRANSPOSE_TILE -
+              (uint32_t)(((uintptr_t)dst >> 2) & (MAT2_TRANSPOSE_TILE - 1u))) &
+             (MAT2_TRANSPOSE_TILE - 1u);
+    }
+    for (uint32_t ib = m0; ib < m1;) {
+      const uint32_t bi =
+          (m1 - ib) < MAT2_TRANSPOSE_TILE ? (m1 - ib) : MAT2_TRANSPOSE_TILE;
+      for (uint32_t jb = 0; jb < N;) {
+        const uint32_t step =
+            (jb == 0u && lead > 0u) ? lead : MAT2_TRANSPOSE_TILE;
+        const uint32_t bj = (N - jb) < step ? (N - jb) : step;
+        float *db = dst + (size_t)ib * dst_row_stride + jb;
+        const float *sb = src + (size_t)jb * src_col_stride + ib;
+        if (!use_nt && bi == MAT2_TRANSPOSE_TILE && bj == MAT2_TRANSPOSE_TILE) {
+          neon_transpose_32x32_direct(db, sb, dst_row_stride, src_col_stride);
+        } else {
+          neon_transpose_to_buf32(buf, sb, bj, bi, src_col_stride);
+          neon_copy_from_buf32(db, buf, bi, bj, dst_row_stride, use_nt);
+        }
+        jb += bj;
+      }
+      ib += bi;
+    }
+  } else if (dst_row_stride == 1 && src_col_stride == 1) {
+    uint32_t lead = 0u;
+    if (use_nt && (((uintptr_t)(dst + m0) & 3u) == 0u) &&
+        (dst_col_stride % MAT2_TRANSPOSE_TILE == 0u)) {
+      lead = (MAT2_TRANSPOSE_TILE - (uint32_t)(((uintptr_t)(dst + m0) >> 2) &
+                                               (MAT2_TRANSPOSE_TILE - 1u))) &
+             (MAT2_TRANSPOSE_TILE - 1u);
+    }
+    for (uint32_t ib = m0; ib < m1;) {
+      const uint32_t step =
+          (ib == m0 && lead > 0u) ? lead : MAT2_TRANSPOSE_TILE;
+      const uint32_t bi = (m1 - ib) < step ? (m1 - ib) : step;
+      for (uint32_t jb = 0; jb < N;) {
+        const uint32_t bj =
+            (N - jb) < MAT2_TRANSPOSE_TILE ? (N - jb) : MAT2_TRANSPOSE_TILE;
+        float *db = dst + (size_t)jb * dst_col_stride + ib;
+        const float *sb = src + (size_t)ib * src_row_stride + jb;
+        if (!use_nt && bi == MAT2_TRANSPOSE_TILE && bj == MAT2_TRANSPOSE_TILE) {
+          neon_transpose_32x32_direct(db, sb, dst_col_stride, src_row_stride);
+        } else {
+          neon_transpose_to_buf32(buf, sb, bi, bj, src_row_stride);
+          neon_copy_from_buf32(db, buf, bj, bi, dst_col_stride, use_nt);
+        }
+        jb += bj;
+      }
+      ib += bi;
+    }
+  } else {
+    mat2EwCopyStrided(dst, src, N, m0, m1, dst_row_stride, dst_col_stride,
+                      src_row_stride, src_col_stride);
+  }
+}
+
+void mat2EwTransposeSquareInPlaceBlockRow(float *p, uint32_t N, uint32_t rs,
+                                          uint32_t br) {
+  if (N == 0 || br >= mat2_ceil_div_u32(N, MAT2_TRANSPOSE_TILE))
+    return;
+  MAT2_ALIGN(64) float buf_a[MAT2_TRANSPOSE_TILE * MAT2_TRANSPOSE_TILE];
+  MAT2_ALIGN(64) float buf_b[MAT2_TRANSPOSE_TILE * MAT2_TRANSPOSE_TILE];
+  const uint32_t ib = br * MAT2_TRANSPOSE_TILE;
+  const uint32_t bi =
+      (N - ib) < MAT2_TRANSPOSE_TILE ? (N - ib) : MAT2_TRANSPOSE_TILE;
+
+  // Diagonal tile (ib, ib).
+  float *diag = p + (size_t)ib * rs + ib;
+  neon_transpose_to_buf32(buf_a, diag, bi, bi, rs);
+  neon_copy_from_buf32(diag, buf_a, bi, bi, rs, 0);
+
+  // Upper/lower off-diagonal tile pairs (ib, jb) <-> (jb, ib).
+  for (uint32_t jb = ib + bi; jb < N;) {
+    const uint32_t bj =
+        (N - jb) < MAT2_TRANSPOSE_TILE ? (N - jb) : MAT2_TRANSPOSE_TILE;
+    float *pa = p + (size_t)ib * rs + jb;
+    float *pb = p + (size_t)jb * rs + ib;
+    neon_transpose_to_buf32(buf_a, pa, bi, bj, rs);
+    neon_transpose_to_buf32(buf_b, pb, bj, bi, rs);
+    neon_copy_from_buf32(pa, buf_b, bi, bj, rs, 0);
+    neon_copy_from_buf32(pb, buf_a, bj, bi, rs, 0);
+    jb += bj;
+  }
+}
+
 #else
 typedef int mat2_ew_neon_unused_tu;
 #endif

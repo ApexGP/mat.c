@@ -758,24 +758,34 @@ static void check_copy2_disjoint_case(const char *name, uint32_t dst_rows,
   free(d_bak);
 }
 
+static float special_float_from_bits(uint32_t bits) {
+  float f;
+  memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
 static float special_float_pattern(uint32_t i, uint32_t j) {
-  switch ((i * 7u + j) % 9u) {
+  switch ((i * 7u + j) % 11u) {
   case 0:
     return -0.0f;
   case 1:
-    return NAN;
+    return special_float_from_bits(0x7FC12345u); // +qNaN with payload
   case 2:
-    return 1e-40f;
+    return special_float_from_bits(0xFFC54321u); // -qNaN with payload
   case 3:
-    return -1e-40f;
+    return 1e-40f;
   case 4:
-    return FLT_TRUE_MIN;
+    return -1e-40f;
   case 5:
-    return 0.0f;
+    return FLT_TRUE_MIN;
   case 6:
-    return INFINITY;
+    return 0.0f;
   case 7:
+    return INFINITY;
+  case 8:
     return -INFINITY;
+  case 9:
+    return -FLT_TRUE_MIN;
   default:
     return (float)i * 3.25f - (float)j * 0.5f + 1.125f;
   }
@@ -785,7 +795,7 @@ static void verify_special_copy2_elem(const char *name, float got, float exp,
                                       uint32_t i, uint32_t j, int *errs) {
   int ok;
   if (isnan(exp)) {
-    ok = (isnan(got) != 0);
+    ok = (isnan(got) != 0 && float_bits_eq(got, exp));
   } else if (exp == 0.0f && signbit(exp) != 0) {
     ok = (signbit(got) != 0 && got == 0.0f);
   } else {
@@ -795,6 +805,57 @@ static void verify_special_copy2_elem(const char *name, float got, float exp,
     check_fail(name, got, exp, i, j);
     ++(*errs);
   }
+}
+
+// Exact pad=0 tight-allocation disjoint transpose test (for ASan OOB read/write
+// detection on SIMD tails) with exact IEEE-754 bit-pattern verification.
+static void check_copy2_trans_tight_special(const char *name, uint32_t M,
+                                            uint32_t N, int dst_col_major) {
+  size_t elems = (size_t)M * (size_t)N;
+  float *sb = (float *)malloc(elems * sizeof(float));
+  float *db = (float *)malloc(elems * sizeof(float));
+  Mat2 S = dst_col_major ? (Mat2){M, N, N, 1u, sb} : (Mat2){M, N, 1u, M, sb};
+  Mat2 D = dst_col_major ? (Mat2){M, N, 1u, M, db} : (Mat2){M, N, N, 1u, db};
+  for (uint32_t i = 0; i < M; ++i)
+    for (uint32_t j = 0; j < N; ++j)
+      sb[(size_t)i * S.row_stride + (size_t)j * S.col_stride] =
+          special_float_pattern(i, j);
+  copyMat2(&D, &S);
+  int errs = 0;
+  for (uint32_t i = 0; i < M && errs < 3; ++i) {
+    for (uint32_t j = 0; j < N && errs < 3; ++j) {
+      verify_special_copy2_elem(name, get_elem(&D, i, j),
+                                special_float_pattern(i, j), i, j, &errs);
+    }
+  }
+  free(sb);
+  free(db);
+}
+
+// Exact pad=0 tight-allocation in-place square transpose test with IEEE-754
+// bit-pattern preservation (including quiet NaN payloads and subnormals).
+static void check_square_inplace_transpose_tight_special(const char *name,
+                                                         uint32_t N,
+                                                         int dst_is_trans) {
+  size_t elems = (size_t)N * (size_t)N;
+  float *buf = (float *)malloc(elems * sizeof(float));
+  for (uint32_t i = 0; i < N; ++i)
+    for (uint32_t j = 0; j < N; ++j)
+      buf[(size_t)i * N + j] = special_float_pattern(i, j);
+  Mat2 A = {N, N, N, 1u, buf};
+  Mat2 AT = transposeMat2(&A);
+  if (dst_is_trans)
+    copyMat2(&AT, &A);
+  else
+    copyMat2(&A, &AT);
+  int errs = 0;
+  for (uint32_t i = 0; i < N && errs < 3; ++i) {
+    for (uint32_t j = 0; j < N && errs < 3; ++j) {
+      verify_special_copy2_elem(name, buf[(size_t)i * N + j],
+                                special_float_pattern(j, i), i, j, &errs);
+    }
+  }
+  free(buf);
 }
 
 static void check_square_inplace_transpose_padded(const char *name, uint32_t N,
@@ -1329,6 +1390,110 @@ static void test_copy_sub2(Rng *rng) {
   check_copy2_disjoint_case("copy2_mt_trans_c_from_r_768x720", 768, 720, 768,
                             720, 7, 5, 1, 0, rng_u(rng));
 
+  // Tight pad=0 SIMD boundary shapes (4x4 / 8x8 / 32x32 edges) with exact
+  // IEEE-754 bit patterns, plus large multi-threaded non-aligned & skinny
+  // transposes.
+  {
+    const uint32_t bdims[] = {1,  2,  3,  4,  5,  7,  8,  9, 15,
+                              16, 17, 31, 32, 33, 63, 64, 65};
+    const size_t nb = sizeof(bdims) / sizeof(bdims[0]);
+    for (size_t i = 0; i < nb; ++i) {
+      check_copy2_trans_tight_special("copy2_trans_tight_sq_r_from_c", bdims[i],
+                                      bdims[i], 0);
+      check_copy2_trans_tight_special("copy2_trans_tight_sq_c_from_r", bdims[i],
+                                      bdims[i], 1);
+      uint32_t other = bdims[(i * 5u + 3u) % nb];
+      check_copy2_trans_tight_special("copy2_trans_tight_rect_r_from_c",
+                                      bdims[i], other, 0);
+      check_copy2_trans_tight_special("copy2_trans_tight_rect_c_from_r",
+                                      bdims[i], other, 1);
+    }
+    check_copy2_trans_tight_special("copy2_mt_trans_tight_773x725_rc", 773, 725,
+                                    0);
+    check_copy2_trans_tight_special("copy2_mt_trans_tight_773x725_cr", 773, 725,
+                                    1);
+    check_copy2_disjoint_case("copy2_mt_trans_padded_773x725_rc", 773, 725, 773,
+                              725, 7, 5, 0, 1, rng_u(rng));
+    check_copy2_disjoint_case("copy2_mt_trans_padded_773x725_cr", 773, 725, 773,
+                              725, 7, 5, 1, 0, rng_u(rng));
+    check_copy2_trans_tight_special("copy2_mt_trans_skinny_13x45005_rc", 13,
+                                    45005, 0);
+    check_copy2_trans_tight_special("copy2_mt_trans_skinny_13x45005_cr", 13,
+                                    45005, 1);
+    check_copy2_trans_tight_special("copy2_mt_trans_skinny_45005x13_rc", 45005,
+                                    13, 0);
+    check_copy2_trans_tight_special("copy2_mt_trans_skinny_45005x13_cr", 45005,
+                                    13, 1);
+
+    // Non-temporal path (>= 4M elements) with misaligned destination offsets:
+    // +4 floats (+16B, simulating glibc/MSVC 16B malloc -> exercises peel path)
+    // and +1 float (+4B, non-16B aligned -> exercises unaligned fallback), in
+    // both r_from_c and c_from_r directions.
+    {
+      const uint32_t M = 2048, N = 2048;
+      const size_t elems = (size_t)M * N;
+      const uint32_t offs[2] = {4u, 1u};
+      float *sb = (float *)malloc((elems + 8u) * sizeof(float));
+      float *db = (float *)malloc((elems + 8u) * sizeof(float));
+      for (size_t idx = 0; idx < elems + 8u; ++idx) {
+        sb[idx] = 0.0f;
+        db[idx] = SENTINEL;
+      }
+      for (int dir = 0; dir < 2; ++dir) {
+        for (size_t oi = 0; oi < 2; ++oi) {
+          uint32_t off = offs[oi];
+          for (size_t idx = 0; idx < off; ++idx)
+            db[idx] = SENTINEL;
+          db[off + elems] = SENTINEL;
+          Mat2 S = dir == 0 ? (Mat2){M, N, 1u, M, sb + off}
+                            : (Mat2){M, N, N, 1u, sb + off};
+          Mat2 D = dir == 0 ? (Mat2){M, N, N, 1u, db + off}
+                            : (Mat2){M, N, 1u, M, db + off};
+          HashInitCtx hc = {rng_u(rng), -20.0f, 20.0f};
+          initMat2Parallel(&S, hash_coord_init, &hc);
+          // Inject special IEEE-754 bit patterns at corners & interior seams.
+          const uint32_t pts[4][2] = {
+              {0, 0}, {0, 12}, {31, 32}, {M - 1, N - 1}};
+          for (size_t p = 0; p < 4; ++p) {
+            uint32_t pi = pts[p][0], pj = pts[p][1];
+            S.data[(size_t)pi * S.row_stride + (size_t)pj * S.col_stride] =
+                special_float_pattern(pi + (uint32_t)p, pj);
+          }
+          copyMat2(&D, &S);
+          int errs = 0;
+          for (uint32_t i = 0; i < M && errs < 3; i += 29u) {
+            for (uint32_t j = 0; j < N && errs < 3; j += 31u) {
+              if (!float_bits_eq(get_elem(&D, i, j), get_elem(&S, i, j))) {
+                check_fail("copy2_nt_misaligned", get_elem(&D, i, j),
+                           get_elem(&S, i, j), i, j);
+                ++errs;
+              }
+            }
+          }
+          for (size_t p = 0; p < 4 && errs < 3; ++p) {
+            uint32_t pi = pts[p][0], pj = pts[p][1];
+            verify_special_copy2_elem("copy2_nt_misaligned_special",
+                                      get_elem(&D, pi, pj),
+                                      get_elem(&S, pi, pj), pi, pj, &errs);
+          }
+          for (size_t idx = 0; idx < off; ++idx) {
+            if (!float_bits_eq(db[idx], SENTINEL)) {
+              check_fail("copy2_nt_misaligned_head_sentinel", db[idx], SENTINEL,
+                         (uint32_t)idx, 0);
+              break;
+            }
+          }
+          if (!float_bits_eq(db[off + elems], SENTINEL)) {
+            check_fail("copy2_nt_misaligned_tail_sentinel", db[off + elems],
+                       SENTINEL, M, N);
+          }
+        }
+      }
+      free(sb);
+      free(db);
+    }
+  }
+
   // Large multi-threaded arbitrary double-non-1 stride (768 x 768 > 512K).
   {
     const uint32_t R = 768, C = 768;
@@ -1707,6 +1872,30 @@ static void test_copy_sub2(Rng *rng) {
                                      19 * 3 + 5, 0, rng_u(rng));
   check_square_inplace_transpose_arb("copy2_sq_tr_arb35_AT_A", 35, 2,
                                      35 * 2 + 3, 1, rng_u(rng));
+
+  // Tight pad=0 in-place square transpose across SIMD tile boundaries + large
+  // multi-threaded square sizes (both even and odd tile counts) with exact
+  // IEEE-754 bit patterns.
+  {
+    const uint32_t sq_dims[] = {1,  2,  3,  4,  5,  7,  8,  9, 15,
+                                16, 17, 31, 32, 33, 63, 64, 65};
+    for (size_t i = 0; i < sizeof(sq_dims) / sizeof(sq_dims[0]); ++i) {
+      check_square_inplace_transpose_tight_special("copy2_sq_tr_tight_A_AT",
+                                                   sq_dims[i], 0);
+      check_square_inplace_transpose_tight_special("copy2_sq_tr_tight_AT_A",
+                                                   sq_dims[i], 1);
+    }
+    check_square_inplace_transpose_tight_special("copy2_mt_sq_tr_tight_769_A",
+                                                 769, 0);
+    check_square_inplace_transpose_tight_special("copy2_mt_sq_tr_tight_769_AT",
+                                                 769, 1);
+    check_square_inplace_transpose_tight_special("copy2_mt_sq_tr_tight_768_A",
+                                                 768, 0);
+    check_square_inplace_transpose_padded("copy2_mt_sq_tr_pad_769_A_AT", 769, 7,
+                                          0, rng_u(rng));
+    check_square_inplace_transpose_padded("copy2_mt_sq_tr_pad_769_AT_A", 769, 7,
+                                          1, rng_u(rng));
+  }
 
   // 7e) Complex overlap (temp snapshot path): rectangular in-place transpose
   //     (<= 1024 stack_tmp AND > 1024 malloc) + mismatched-stride overlaps.
@@ -3245,7 +3434,8 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   const uint32_t N = 140;
   const uint32_t PN =
       260; // 260 * 260 = 67600 > 64K init/map parallel threshold
-  const uint32_t CM = 520, CN = 1024; // 532480 > 512K copy parallel threshold
+  const uint32_t CM = 523, CN = 1019; // 532937 > 512K, non-multiple of 32
+  const uint32_t SQN = 737;           // 543169 > 512K, odd in-place square
   const uint32_t OR = 37, OC = 43, OS = 48;
   float *a = (float *)malloc((size_t)N * N * sizeof(float));
   float *b = (float *)malloc((size_t)N * N * sizeof(float));
@@ -3255,6 +3445,8 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   float *p_map = (float *)malloc((size_t)PN * PN * sizeof(float));
   float *cp_s = (float *)malloc((size_t)CM * CN * sizeof(float));
   float *cp_d = (float *)malloc((size_t)CM * CN * sizeof(float));
+  float *cp_dt = (float *)malloc((size_t)CN * CM * sizeof(float));
+  float *sq = (float *)malloc((size_t)SQN * SQN * sizeof(float));
   float *ov = (float *)malloc((size_t)OR * OS * sizeof(float));
   float *ov_snap = (float *)malloc((size_t)OR * OC * sizeof(float));
   Mat2 A = {N, N, N, 1, a};
@@ -3265,6 +3457,10 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   Mat2 P_map = {PN, PN, PN, 1, p_map};
   Mat2 CP_S = {CM, CN, CN, 1, cp_s};
   Mat2 CP_D = {CM, CN, CN, 1, cp_d};
+  Mat2 CP_DT = {CN, CM, CM, 1, cp_dt};
+  Mat2 CP_ST = transposeMat2(&CP_S);
+  Mat2 SQ = {SQN, SQN, SQN, 1, sq};
+  Mat2 SQT = transposeMat2(&SQ);
   Mat2 OV = {OR, OC, OS, 1, ov};
 
   uint64_t base = 0x12345678ULL + (uint64_t)ca->tid * 997ULL;
@@ -3272,10 +3468,12 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   HashInitCtx ctx_b = {base + 2u, -1.0f, 1.0f};
   HashInitCtx ctx_d = {base + 3u, -1.0f, 1.0f};
   HashInitCtx ctx_cp = {base + 4u, -5.0f, 5.0f};
+  HashInitCtx ctx_sq = {base + 5u, -5.0f, 5.0f};
   initMat2Parallel(&A, hash_coord_init, &ctx_a);
   initMat2Parallel(&B, hash_coord_init, &ctx_b);
   initMat2Parallel(&D, hash_coord_init, &ctx_d);
   initMat2Parallel(&CP_S, hash_coord_init, &ctx_cp);
+  initMat2Parallel(&SQ, hash_coord_init, &ctx_sq);
 
   double *ref = (double *)malloc((size_t)N * N * sizeof(double));
   ref_gemm(ref, &A, &B, 1.5f, &D, -0.5f, N, N, N);
@@ -3299,11 +3497,24 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
       }
     }
 
-    // Disjoint multi-threaded copyMat2 (> 512K elements).
+    // Disjoint multi-threaded copyMat2 (contiguous + transposed > 512K) and
+    // multi-threaded in-place square transpose.
     copyMat2(&CP_D, &CP_S);
+    copyMat2(&CP_DT, &CP_ST);
+    copyMat2(&SQ, &SQT);
     for (uint32_t i = 0; i < CM; i += 19) {
       for (uint32_t j = 0; j < CN; j += 31) {
-        if (!float_bits_eq(get_elem(&CP_D, i, j), get_elem(&CP_S, i, j)))
+        if (!float_bits_eq(get_elem(&CP_D, i, j), get_elem(&CP_S, i, j)) ||
+            !float_bits_eq(get_elem(&CP_DT, j, i), get_elem(&CP_S, i, j)))
+          ++ca->errors;
+      }
+    }
+    const int sq_transposed = ((iter & 1) == 0);
+    for (uint32_t i = 0; i < SQN; i += 29) {
+      for (uint32_t j = 0; j < SQN; j += 37) {
+        float exp = sq_transposed ? hash_coord_init(j, i, &ctx_sq)
+                                  : hash_coord_init(i, j, &ctx_sq);
+        if (!float_bits_eq(get_elem(&SQ, i, j), exp))
           ++ca->errors;
       }
     }
@@ -3347,6 +3558,8 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   free(p_map);
   free(cp_s);
   free(cp_d);
+  free(cp_dt);
+  free(sq);
   free(ov);
   free(ov_snap);
   free(ref);
