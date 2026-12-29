@@ -1,7 +1,8 @@
 # Benchmarks, Numerical Accuracy & QA
 
 This document describes how to run and interpret the `libmat` benchmark suite,
-records verified Apple M5 performance baselines, defines the IEEE-754 numerical
+records verified Apple M5 bare-metal performance baselines alongside
+multi-platform CI observational snapshots, defines the IEEE-754 numerical
 accuracy model, and documents the testing and quality-assurance workflow.
 
 ## 1. Running Benchmarks
@@ -150,10 +151,18 @@ Working set: $4096 \times 4096 = 16{,}777{,}216$ floats (64 MB per matrix).
 | `fill` (`fillMat2`) | 4 | 0.72–0.76 | 89–93 | — | DRAM write-allocate bandwidth |
 | `init` (`initMat2`, seq) | 4 | 7.75–7.98 | 8.4–8.7 | 1.0x | Single-core per-element indirect callback |
 | `init parallel` (`initMat2Parallel`) | 4 | 1.61–1.87 | 35.9–41.7 | ~4.3–4.8x | Multi-core indirect callback overhead |
-| `copy` (`copyMat2`) | 8 | 1.18 | 113.6 | — | DRAM bandwidth (`memcpy` per row chunk) |
-| `copy transpose` (`copyMat2` `A^T`) | 8 | 2.56 | 52.4 | — | Strided cache-line traffic (32x32 blocked transpose) |
+| `copy` (`copyMat2`) | 8 | 0.89–1.18 | 114–150 | — | DRAM bandwidth (`memcpy` per row chunk) |
+| `copy transpose` (`copyMat2` `A^T`) | 8 | 1.37–1.44 | 93–98 | — | NEON 4x4 register transpose + 128B-aligned non-temporal stores (`stnp`, >= 4M elems; 1.72x vs 32x32 scalar) |
 | `map sigmoid` (`mapMat2`, seq) | 8 | 23.73 | 5.66 | 1.0x | Single-core transcendental `expf(-x)` latency |
 | `map sigmoid par` (`mapMat2Parallel`) | 8 | 6.42 | 20.9 | 3.7x | Multi-core scalar `expf(-x)` throughput |
+
+> At `2048 x 2048` (16 MB/matrix, partial SLC residency), `copyMat2` transpose
+> reaches **0.193–0.201 ms (167–174 GB/s)** vs `0.320–0.390 ms (86–105 GB/s)`
+> scalar (1.94x median). At `1024 x 1024` (below `MAT2_TRANSPOSE_NT_MIN_WORK =
+> 2^22`), the zero-buffer direct 4x4 NEON path reaches **0.049–0.058 ms
+> (145–171 GB/s)** while keeping `dst` L2-warm for immediate reads. Multi-threaded
+> NEON in-place square transpose (`copyMat2(&A, &AT)` at `4096 x 4096`) runs in
+> **1.51 ms (89.0 GB/s)** vs `9.65 ms (13.9 GB/s)` scalar single-threaded (6.4x).
 
 ### `Mat3` elementwise, fill, init, copy & map baselines (`[64, 512, 512]`, 10T)
 
@@ -169,24 +178,63 @@ tensor).
 | `fill` (`fillMat3`) | 4 | 0.66–0.68 | 99–102 | — | DRAM write-allocate bandwidth |
 | `init` (`initMat3`, seq) | 4 | 11.63–11.67 | 5.8 | 1.0x | Single-core 3-D indirect callback |
 | `init parallel` (`initMat3Parallel`) | 4 | 1.51 | 44.4 | 7.7x | Multi-core indirect callback overhead |
-| `copy` (`copyMat3`) | 8 | 0.97 | 137.9 | — | DRAM bandwidth (single flat contiguous `memcpy` chunks) |
-| `copy transpose` (`copyMat3` `A^T`) | 8 | 1.92 | 69.9 | — | Strided cache-line traffic (smaller 512x512 slices stay warmer in L2) |
+| `copy` (`copyMat3`) | 8 | 0.91–0.97 | 138–148 | — | DRAM bandwidth (single flat contiguous `memcpy` chunks) |
+| `copy transpose` (`copyMat3` `A^T`) | 8 | 1.22–1.31 | 102–110 | — | Batch-parallel NEON 4x4 transpose + 128B-aligned non-temporal stores (`stnp`; 1.46x vs 32x32 scalar) |
 | `map sigmoid` (`mapMat3`, seq) | 8 | 23.59 | 5.69 | 1.0x | Single-core transcendental `expf(-x)` latency |
 | `map sigmoid par` (`mapMat3Parallel`) | 8 | 4.13 | 32.5 | 5.7x | Multi-core scalar `expf(-x)` throughput |
 
+> Batch-parallel NEON in-place square transpose (`copyMat3(&A, &AT)` at
+> `[64, 512, 512]`) runs in **1.31 ms (102.4 GB/s)** vs `4.89 ms (27.4 GB/s)`
+> scalar single-threaded (3.7x).
+
+### Multi-platform CI observational snapshots (`7d3e4c8`)
+
+The table below summarizes verified multi-platform snapshots from GitHub Actions
+`Benchmarks` (Run `#52533248384`, `mat2_gemm_n=1024`, `mat2_ew_n=2048`,
+`mat3_ew=[64, 512, 512]`, `iters=5`). Treat cloud VM numbers as **observational**
+(host CPU SKU, boost clocks, and tenant noise vary across runs); use bare-metal
+alternating A/B tests (Section 2) for strict regression gating.
+
+| Platform (CPU / Threads / Compiler) | `Mat2 1024^2` GEMM (GFLOP/s) | `Mat3` GEMM: BMM128 / BMM256 / Linear / Large (GFLOP/s) | `Mat2 2048^2` `copy` / `copy^T` (GB/s) | `Mat3 [64,512^2]` `copy` / `copy^T` (GB/s) |
+|---|---:|---:|---:|---:|
+| **Linux x86-64** (EPYC 9V74, 4T, GCC 15.2) | 202.9–208.3 | 154.2 / 213.0 / 214.7 / 203.1 | 168.3 / 43.6 | 40.5 / 28.4 |
+| **Windows MSVC** (EPYC 9V74, 2P/2T, MSVC 19.52) | 182.0–207.3 | 94.1 / 157.2 / 163.0 / 186.3 | 57.3 / 49.2 | 56.3 / 29.0 |
+| **Linux ARM64** (Neoverse-N2, 4T, GCC 13.3) | 179.2–182.4 | 153.1 / 160.3 / 171.4 / 179.9 | 168.9 / 77.0 | 143.2 / 73.8 |
+| **macOS ARM64 VM** (Apple M1 VM, 3T, Clang 21) | 226.4–236.7 | 202.8 / 215.6 / 261.8 / 235.8 | 59.3 / 41.5 | 57.8 / 38.9 |
+
+Key cross-platform optimization milestones confirmed on CI hardware:
+
+- **SIMD register transpose + aligned NT streaming (`6c31325`)**: On DRAM-bound
+  `Mat3 [64, 512, 512]`, `copy transpose` improved from `10.6 -> 27.8–28.4 GB/s`
+  (**2.6x**) on Linux x86-64, `38.3 -> 71.0–73.8 GB/s` (**1.9x**) on Linux
+  ARM64 (Neoverse-N2), and `16.8 -> 29.0–29.5 GB/s` (**1.75x**) on Windows MSVC.
+- **AVX2 `packA`/`packB` + MSVC zero-spill 6x16 loop (`81ec20e`, `7d3e4c8`)**:
+  On Linux x86-64 (Zen 5 EPYC 9V45, Run `#52528820893`), `Mat2 1024^2` reached
+  `228.9–248.8 GFLOP/s` (`A*B`, `A*B^T`, `A^T*B` within `< 1%`) and `Mat3` BMM
+  reached `229.2–255.5 GFLOP/s`. Eliminating MSVC's 40 YMM stack spills in the
+  manually unrolled 6x16 loop lifted Windows MSVC on identical EPYC 9V74 silicon
+  from `103–109` to **`182.0–207.3 GFLOP/s`** (`A*B` +87.8%, `A*B^T` 207.3
+  GFLOP/s matching 4T GCC 15.2 with 2 physical-core threads; `Mat3` BMM256
+  +75.2%, Linear +58.0%, Large +71.7%).
+
 ### Roofline takeaways
 
-1. **Compute-bound (NEON FMA)**: GEMM reaches 506–740 GFLOP/s across `Mat2` and
-   all three `Mat3` regimes because `packA` (`<= 12 KB`) remains L1D-resident,
-   `packB` (`<= 4 MB`) fits shared L2/SLC, and the 8x12 NEON microkernel uses
-   29/32 vector registers with zero spills.
+1. **Compute-bound (NEON & AVX2 FMA)**: GEMM reaches 506–740 GFLOP/s on bare-metal
+   Apple M5 and 180–255 GFLOP/s across 2–4 core x86-64/ARM64 CI runners because
+   `packA` (`<= 12 KB`) remains L1D-resident, `packB` (`<= 4 MB`) fits shared
+   L2/SLC, dedicated SIMD `packA`/`packB` eliminate transpose stalls, and both
+   NEON `8x12` (29/32 vector regs) and AVX2 `6x16` (15/16 YMM regs, single-step
+   under MSVC to prevent scheduler spills) execute with zero stack spills.
 2. **DRAM-bandwidth-bound**: Contiguous SIMD `add`, `addInPlace`, `axpy`,
-   `add bcast B[1]`, and `copy` saturate ~106–138 GB/s effective bandwidth.
-   `fill` reports ~89–102 GB/s useful write traffic because write-allocate
-   caches incur extra read-for-ownership traffic on cold lines. `copy transpose`
-   runs at ~52–70 GB/s because non-unit column writes stress L1/TLB lines even
-   with 32x32 cache blocking (`Mat3` `512 x 512` slices stay warmer in L2 than
-   `Mat2` `4096 x 4096`).
+   `add bcast B[1]`, and `copy` saturate ~106–150 GB/s effective bandwidth on
+   M5. `fill` reports ~89–102 GB/s useful write traffic because write-allocate
+   caches incur extra read-for-ownership (RFO) traffic on cold lines. `copy
+   transpose` reaches **~93–110 GB/s** (`~68–76%` of sequential `copy` on M5,
+   and 46–61% on x86-64/Neoverse-N2) by pairing 4x4 NEON / 8x8 AVX2 register
+   transposes with cache-line-aligned non-temporal stores (`stnp` /
+   `_mm256_stream_ps` + `_mm_sfence()`) at `>= MAT2_TRANSPOSE_NT_MIN_WORK`
+   (`2^22` elements = 16 MB/buffer), while keeping smaller matrices on normal
+   stores for L2 readback locality.
 3. **Callback & transcendental compute-bound**: Sequential `init` (indirect
    function call per element) and `map sigmoid` (`1 / (1 + expf(-x))` latency)
    are bottlenecked by single-core instruction throughput rather than memory.
@@ -211,7 +259,8 @@ significant bits for three structural reasons:
 2. **`KC` cache blocking, `alpha` folding, and fused epilogue order**:
    - The inner dimension `K` is split into blocks of `MATMUL_KC = 384` (or
      `MAT3_BATCH_KC = 256` in `Mat3` Mode 2 batch-parallel), and microkernels
-     unroll `K` by 4.
+     unroll `K` by 4 (NEON and GCC/Clang AVX2; single-step on MSVC AVX2 to
+     avoid register spills).
    - `alpha` is folded into `packA` once before accumulation rather than
      multiplying the final dot product.
    - On the first `K`-block (`pc == 0`), the fused epilogue adds `beta * D` via
@@ -271,9 +320,11 @@ tolerances:
   intermediate magnitude stays below $2.41 \times 10^6 < 2^{24}$.
 - **IEEE-754 bit preservation in `fill` and `copy`**: `fillMat{2,3}`,
   `copyMat{2,3}`, and `copySubMat{2,3}` preserve exact bit representations—
-  including `-0.0f` (sign bit), `NAN` (including quiet NaN payloads in
-  `copyMat3`), `±INFINITY`, and subnormals (`FLT_TRUE_MIN`, `±1e-40f`)—across
-  contiguous, padded, transposed, permuted, and overlapping paths.
+  including `-0.0f` (sign bit), `NAN` (including explicit quiet NaN payloads
+  `0x7FC12345` / `0xFFC54321` in both `copyMat2` and `copyMat3`), `±INFINITY`,
+  and subnormals (`FLT_TRUE_MIN`, `±1e-40f`)—across contiguous, padded,
+  SIMD-transposed (both normal and non-temporal paths), permuted, and
+  overlapping paths.
 - **Bit-exact parallel determinism for `init` and `map`**: `initMat{2,3}Parallel`
   matches `initMat{2,3}` bit-for-bit, and `mapMat{2,3}Parallel` matches
   `mapMat{2,3}` bit-for-bit (for deterministic callbacks).
@@ -292,9 +343,9 @@ tolerances:
 
 | Binary | Source | Coverage Highlights |
 |---|---|---|
-| `bin/test_internal` | `tests/test_internal.c` | Private invariants (`internal.h`, `gemm_kernel.h`): overflow-safe `mat2_ceil_div_u32` / `mat2_round_up_u64` at `UINT32_MAX`; `mat2GemmAcquirePackB` stack fast path (`MATMUL_STACK_PACKB_FLOATS = 4096`), 64-byte aligned heap allocation, deterministic OOM/overflow fallback into `stack_buf` (full and tiny 128-float `stack_cap`), and degenerate `K == 0` / `NR == 0` safety. |
-| `bin/test_mat` | `tests/test_mat.c` | 14 GEMM shapes (zero dims, `1x1`, microkernel edge remainders, up to `391x403x275`) across `NN/NT/TN/TT`, transposed `C`/`D`, fused `D`, in-place `D == C`, `alpha == 0` / `beta == 0` NaN guards, padding sentinels, and arbitrary double-non-1 strides (inline + MT). Higham precision suite: multi-`K`-block (`pc > 0`: `K = 405, 805`), multi-`N`-block streaming (`jc > 0`: `N = 2800 > nc_block ~ 2724`), large magnitudes (`±1e3`, `±1e5`), positive `O(K)` growth, cancellation, mixed dynamic range, near-underflow, bit-exact integers, and `1024 x 1024 x 1024` GEMM (384 sampled exact-double checks on 16x16 boundary grid + 128 interior points). Elementwise, `fill`/`init`/`initParallel`, `map`/`mapParallel`, `subMat2` composition, `copyMat2`/`copySubMat2` (disjoint, IEEE-754 special bits, all 8-direction + 1-step overlap shifts, packed `memmove`, in-place square transpose, temp-snapshot overlaps). `MAT2_NUM_THREADS` env + pool teardown/rebuild (`2 -> 4 -> 1 -> 3 -> auto`), and 6-thread concurrent reentrancy stress. |
-| `bin/test_mat3` | `tests/test_mat3.c` | Zero-copy views (`sliceMat3`, `transposeMat3`, all 6 `permuteMat3` axis permutations, chained `subMat3`). All 3 batched GEMM modes: Mode 1 (`B->batch == 1` broadcast, `K = 420 > MATMUL_KC`), Mode 2 (batch-parallel, `K = 280 > MAT3_BATCH_KC = 256` & `N = 400 > MAT3_BATCH_NC = 384`), Mode 3 (intra-slice parallel: few large batches `[2, 265, 277, 263]` and `slice_saturates >= 2^27` at `[3, 512, 512, 512]` with `threads = 2`). Arbitrary permuted GEMM (`permuteMat3(2, 0, 1)`), `alpha == 0` NaN guards, Higham precision tests (large magnitudes, positive growth, cancellation, bit-exact integers). 3-D elementwise & `map` with `batch == 1` broadcast, `fill`/`init`/`initParallel`, `copyMat3`/`copySubMat3` (leading sub-regions, IEEE-754 special bits & NaN payloads, 3-D directional overlap shifts, batched square in-place transpose, stack & heap temp-snapshot permute overlaps, single-batch delegation), and 6-thread concurrent reentrancy stress. |
+| `bin/test_internal` | `tests/test_internal.c` | Private invariants (`internal.h`, `gemm_kernel.h`): overflow-safe `mat2_ceil_div_u32` / `mat2_round_up_u64` at `UINT32_MAX`; direct unit tests for `mat2GemmSelectArch()`'s `pack_a` / `pack_b` (and generic fallbacks) using exact `pad = 0` `malloc()` sources, `NAN`-filled arbitrary-stride gaps, and sentinel-prefilled `dst` zero-padding verification across all `mr`/`nr`/`kc`/`alpha` edge remainders; `mat2GemmAcquirePackB` stack fast path (`MATMUL_STACK_PACKB_FLOATS = 4096`), 64-byte aligned heap allocation, deterministic OOM/overflow fallback into `stack_buf` (full and tiny 128-float `stack_cap`), and degenerate `K == 0` / `NR == 0` safety. |
+| `bin/test_mat` | `tests/test_mat.c` | 14 GEMM shapes (zero dims, `1x1`, microkernel edge remainders, up to `391x403x275`) plus an exact `pad = 0` AVX2 `6x16`/`K`-unroll boundary suite (incl. `C^T` Edge and `K = 389` multi-`pc`) across `NN/NT/TN/TT`, transposed `C`/`D`, fused `D`, in-place `D == C`, `alpha == 0` / `beta == 0` NaN guards, padding sentinels, and arbitrary double-non-1 strides (inline + MT). Higham precision suite: multi-`K`-block (`pc > 0`: `K = 405, 805`), multi-`N`-block streaming (`jc > 0`: `N = 2800 > nc_block ~ 2724`), large magnitudes (`±1e3`, `±1e5`), positive `O(K)` growth, cancellation, mixed dynamic range, near-underflow, bit-exact integers, non-aligned `521 x 527 x 519` `NT/TN/TT` sampled checks, and `1024 x 1024 x 1024` GEMM (384 sampled exact-double checks). Elementwise, `fill`/`init`/`initParallel`, `map`/`mapParallel`, `subMat2` composition, `copyMat2`/`copySubMat2` (disjoint, `pad = 0` tight `1..65` SIMD transpose edges, MT odd/skinny transposes, `>= 4M` misaligned `+16B`/`+4B` NT transpose paths, IEEE-754 special bits & quiet NaN payloads, all 8-direction + 1-step overlap shifts, packed `memmove`, MT in-place square transpose at `768`/`769`, temp-snapshot overlaps). `MAT2_NUM_THREADS` env + pool teardown/rebuild (`2 -> 4 -> 1 -> 3 -> auto`), and 6-thread concurrent reentrancy stress (including disjoint & in-place transpose). |
+| `bin/test_mat3` | `tests/test_mat3.c` | Zero-copy views (`sliceMat3`, `transposeMat3`, all 6 `permuteMat3` axis permutations, chained `subMat3`). All 3 batched GEMM modes: Mode 1 (`B->batch == 1` broadcast, `K = 420 > MATMUL_KC`), Mode 2 (batch-parallel, `K = 280 > MAT3_BATCH_KC = 256` & `N = 400 > MAT3_BATCH_NC = 384`), Mode 3 (intra-slice parallel: few large batches `[2, 265, 277, 263]` and `slice_saturates >= 2^27` at `[3, 512, 512, 512]` with `threads = 2`), plus exact `pad = 0` Mode 1 / Mode 2 AVX2 `6x16` boundary shapes (`NN/NT/TN/TT`, `C^T`, `alpha != 1`, multi-`pc`). Arbitrary permuted GEMM (`permuteMat3(2, 0, 1)`), `alpha == 0` NaN guards, Higham precision tests (large magnitudes, positive growth, cancellation, bit-exact integers). 3-D elementwise & `map` with `batch == 1` broadcast, `fill`/`init`/`initParallel`, `copyMat3`/`copySubMat3` (leading sub-regions, `pad = 0` tight MT non-aligned transpose `[16, 203, 197]`, IEEE-754 special bits & NaN payloads, 3-D directional overlap shifts, all 3 MT dispatch regimes for batched square in-place transpose `[16,197,197]`/`[3,433,433]`/`[2,769,769]`, stack & heap temp-snapshot permute overlaps, single-batch delegation), and 6-thread concurrent reentrancy stress (including disjoint & in-place transpose). |
 
 ### Verification commands
 
