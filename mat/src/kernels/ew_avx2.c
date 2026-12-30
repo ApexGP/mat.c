@@ -1,6 +1,7 @@
 #include "kernels/ew_kernel.h"
 
 #if MAT2_HAVE_AVX2_STATIC || MAT2_HAVE_AVX2_RUNTIME
+#include <assert.h>
 #include <immintrin.h>
 #include <stddef.h>
 
@@ -12,6 +13,10 @@
 #endif
 #define MAT2_EW_ADD_NAME mat2EwAddAvx2
 #define MAT2_EW_ADD_IP_NAME mat2EwAddInPlaceAvx2
+#define MAT2_EW_SUB_NAME mat2EwSubAvx2
+#define MAT2_EW_SUB_IP_NAME mat2EwSubInPlaceAvx2
+#define MAT2_EW_MUL_NAME mat2EwMulAvx2
+#define MAT2_EW_MUL_IP_NAME mat2EwMulInPlaceAvx2
 #define MAT2_EW_AXPY_NAME mat2EwAxpyAvx2
 #define MAT2_EW_SCALE_NAME mat2EwScaleAvx2
 #define MAT2_EW_SCALE_IP_NAME mat2EwScaleInPlaceAvx2
@@ -19,10 +24,20 @@
 #define MAT2_EW_COPY_NT_NAME mat2EwCopyNtAvx2
 #define MAT2_EW_COPY_TRANS_NAME mat2EwCopyTransposedAvx2
 #define MAT2_EW_TRANS_SQ_IP_NAME mat2EwTransposeSquareInPlaceBlockRowAvx2
+#define MAT2_EW_SUM1D_NAME mat2EwSum1DAvx2
+#define MAT2_EW_MAX1D_NAME mat2EwMax1DAvx2
+#define MAT2_EW_ARGMAX1D_NAME mat2EwArgmax1DAvx2
+#define MAT2_EW_COL_SUM_NAME mat2EwColSumAvx2
+#define MAT2_EW_COL_MAX_NAME mat2EwColMaxAvx2
+#define MAT2_EW_COL_ARGMAX_NAME mat2EwColArgmaxAvx2
 #else
 #define MAT2_AVX2_ATTR
 #define MAT2_EW_ADD_NAME mat2EwAddContiguous
 #define MAT2_EW_ADD_IP_NAME mat2EwAddInPlaceContiguous
+#define MAT2_EW_SUB_NAME mat2EwSubContiguous
+#define MAT2_EW_SUB_IP_NAME mat2EwSubInPlaceContiguous
+#define MAT2_EW_MUL_NAME mat2EwMulContiguous
+#define MAT2_EW_MUL_IP_NAME mat2EwMulInPlaceContiguous
 #define MAT2_EW_AXPY_NAME mat2EwAxpyContiguous
 #define MAT2_EW_SCALE_NAME mat2EwScaleContiguous
 #define MAT2_EW_SCALE_IP_NAME mat2EwScaleInPlaceContiguous
@@ -30,6 +45,12 @@
 #define MAT2_EW_COPY_NT_NAME mat2EwCopyNtContiguous
 #define MAT2_EW_COPY_TRANS_NAME mat2EwCopyTransposed
 #define MAT2_EW_TRANS_SQ_IP_NAME mat2EwTransposeSquareInPlaceBlockRow
+#define MAT2_EW_SUM1D_NAME mat2EwSum1D
+#define MAT2_EW_MAX1D_NAME mat2EwMax1D
+#define MAT2_EW_ARGMAX1D_NAME mat2EwArgmax1D
+#define MAT2_EW_COL_SUM_NAME mat2EwColSumContiguous
+#define MAT2_EW_COL_MAX_NAME mat2EwColMaxContiguous
+#define MAT2_EW_COL_ARGMAX_NAME mat2EwColArgmaxContiguous
 #endif
 
 #if MAT2_HAVE_AVX2_RUNTIME && defined(_MSC_VER) && !defined(__clang__)
@@ -155,6 +176,252 @@ void MAT2_EW_ADD_IP_NAME(float *restrict a, const float *restrict b, uint32_t N,
   } else {
     for (uint32_t i = m0; i < m1; ++i) {
       avx2_ew_add_in_place_1d(a + (size_t)i * a_row_stride,
+                              b + (size_t)i * b_row_stride, (size_t)N);
+    }
+  }
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_sub_1d(float *restrict cr, const float *restrict ar,
+                                  const float *restrict br, size_t count,
+                                  int use_nt, int *did_nt) {
+  size_t j = 0;
+  if (use_nt && count >= 64u && (((uintptr_t)cr & 3u) == 0u)) {
+    const size_t peel = (16u - (size_t)(((uintptr_t)cr >> 2) & 15u)) & 15u;
+    for (; j < peel; ++j)
+      cr[j] = ar[j] - br[j];
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 0u),
+                                     _mm256_loadu_ps(br + j + 0u)));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 8u),
+                                     _mm256_loadu_ps(br + j + 8u)));
+      _mm256_stream_ps(cr + j + 16u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 16u),
+                                     _mm256_loadu_ps(br + j + 16u)));
+      _mm256_stream_ps(cr + j + 24u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 24u),
+                                     _mm256_loadu_ps(br + j + 24u)));
+    }
+    if (j + 16u <= count) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 0u),
+                                     _mm256_loadu_ps(br + j + 0u)));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 8u),
+                                     _mm256_loadu_ps(br + j + 8u)));
+      j += 16u;
+    }
+    *did_nt = 1;
+  } else {
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_storeu_ps(cr + j + 0u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 0u),
+                                     _mm256_loadu_ps(br + j + 0u)));
+      _mm256_storeu_ps(cr + j + 8u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 8u),
+                                     _mm256_loadu_ps(br + j + 8u)));
+      _mm256_storeu_ps(cr + j + 16u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 16u),
+                                     _mm256_loadu_ps(br + j + 16u)));
+      _mm256_storeu_ps(cr + j + 24u,
+                       _mm256_sub_ps(_mm256_loadu_ps(ar + j + 24u),
+                                     _mm256_loadu_ps(br + j + 24u)));
+    }
+  }
+  for (; j + 8u <= count; j += 8u) {
+    _mm256_storeu_ps(cr + j, _mm256_sub_ps(_mm256_loadu_ps(ar + j),
+                                           _mm256_loadu_ps(br + j)));
+  }
+  for (; j < count; ++j)
+    cr[j] = ar[j] - br[j];
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_SUB_NAME(float *restrict c, const float *restrict a,
+                      const float *restrict b, uint32_t N, uint32_t m0,
+                      uint32_t m1, uint32_t c_row_stride, uint32_t a_row_stride,
+                      uint32_t b_row_stride, int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  int did_nt = 0;
+  if (c_row_stride == N && a_row_stride == N && b_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t total = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_sub_1d(c + off, a + off, b + off, total, use_nt, &did_nt);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      avx2_ew_sub_1d(c + (size_t)i * c_row_stride, a + (size_t)i * a_row_stride,
+                     b + (size_t)i * b_row_stride, (size_t)N, use_nt, &did_nt);
+    }
+  }
+  if (did_nt)
+    _mm_sfence();
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_sub_in_place_1d(float *restrict ar, const float *br,
+                                           size_t count) {
+  size_t j = 0;
+  for (; j + 32u <= count; j += 32u) {
+    _mm256_storeu_ps(ar + j + 0u, _mm256_sub_ps(_mm256_loadu_ps(ar + j + 0u),
+                                                _mm256_loadu_ps(br + j + 0u)));
+    _mm256_storeu_ps(ar + j + 8u, _mm256_sub_ps(_mm256_loadu_ps(ar + j + 8u),
+                                                _mm256_loadu_ps(br + j + 8u)));
+    _mm256_storeu_ps(ar + j + 16u,
+                     _mm256_sub_ps(_mm256_loadu_ps(ar + j + 16u),
+                                   _mm256_loadu_ps(br + j + 16u)));
+    _mm256_storeu_ps(ar + j + 24u,
+                     _mm256_sub_ps(_mm256_loadu_ps(ar + j + 24u),
+                                   _mm256_loadu_ps(br + j + 24u)));
+  }
+  for (; j + 8u <= count; j += 8u) {
+    _mm256_storeu_ps(ar + j, _mm256_sub_ps(_mm256_loadu_ps(ar + j),
+                                           _mm256_loadu_ps(br + j)));
+  }
+  for (; j < count; ++j)
+    ar[j] -= br[j];
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_SUB_IP_NAME(float *restrict a, const float *restrict b, uint32_t N,
+                         uint32_t m0, uint32_t m1, uint32_t a_row_stride,
+                         uint32_t b_row_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (a_row_stride == N && b_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_sub_in_place_1d(a + off, b + off, count);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      avx2_ew_sub_in_place_1d(a + (size_t)i * a_row_stride,
+                              b + (size_t)i * b_row_stride, (size_t)N);
+    }
+  }
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_mul_1d(float *restrict cr, const float *restrict ar,
+                                  const float *restrict br, size_t count,
+                                  int use_nt, int *did_nt) {
+  size_t j = 0;
+  if (use_nt && count >= 64u && (((uintptr_t)cr & 3u) == 0u)) {
+    const size_t peel = (16u - (size_t)(((uintptr_t)cr >> 2) & 15u)) & 15u;
+    for (; j < peel; ++j)
+      cr[j] = ar[j] * br[j];
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 0u),
+                                     _mm256_loadu_ps(br + j + 0u)));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 8u),
+                                     _mm256_loadu_ps(br + j + 8u)));
+      _mm256_stream_ps(cr + j + 16u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 16u),
+                                     _mm256_loadu_ps(br + j + 16u)));
+      _mm256_stream_ps(cr + j + 24u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 24u),
+                                     _mm256_loadu_ps(br + j + 24u)));
+    }
+    if (j + 16u <= count) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 0u),
+                                     _mm256_loadu_ps(br + j + 0u)));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 8u),
+                                     _mm256_loadu_ps(br + j + 8u)));
+      j += 16u;
+    }
+    *did_nt = 1;
+  } else {
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_storeu_ps(cr + j + 0u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 0u),
+                                     _mm256_loadu_ps(br + j + 0u)));
+      _mm256_storeu_ps(cr + j + 8u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 8u),
+                                     _mm256_loadu_ps(br + j + 8u)));
+      _mm256_storeu_ps(cr + j + 16u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 16u),
+                                     _mm256_loadu_ps(br + j + 16u)));
+      _mm256_storeu_ps(cr + j + 24u,
+                       _mm256_mul_ps(_mm256_loadu_ps(ar + j + 24u),
+                                     _mm256_loadu_ps(br + j + 24u)));
+    }
+  }
+  for (; j + 8u <= count; j += 8u) {
+    _mm256_storeu_ps(cr + j, _mm256_mul_ps(_mm256_loadu_ps(ar + j),
+                                           _mm256_loadu_ps(br + j)));
+  }
+  for (; j < count; ++j)
+    cr[j] = ar[j] * br[j];
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_MUL_NAME(float *restrict c, const float *restrict a,
+                      const float *restrict b, uint32_t N, uint32_t m0,
+                      uint32_t m1, uint32_t c_row_stride, uint32_t a_row_stride,
+                      uint32_t b_row_stride, int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  int did_nt = 0;
+  if (c_row_stride == N && a_row_stride == N && b_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t total = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_mul_1d(c + off, a + off, b + off, total, use_nt, &did_nt);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      avx2_ew_mul_1d(c + (size_t)i * c_row_stride, a + (size_t)i * a_row_stride,
+                     b + (size_t)i * b_row_stride, (size_t)N, use_nt, &did_nt);
+    }
+  }
+  if (did_nt)
+    _mm_sfence();
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_mul_in_place_1d(float *restrict ar, const float *br,
+                                           size_t count) {
+  size_t j = 0;
+  for (; j + 32u <= count; j += 32u) {
+    _mm256_storeu_ps(ar + j + 0u, _mm256_mul_ps(_mm256_loadu_ps(ar + j + 0u),
+                                                _mm256_loadu_ps(br + j + 0u)));
+    _mm256_storeu_ps(ar + j + 8u, _mm256_mul_ps(_mm256_loadu_ps(ar + j + 8u),
+                                                _mm256_loadu_ps(br + j + 8u)));
+    _mm256_storeu_ps(ar + j + 16u,
+                     _mm256_mul_ps(_mm256_loadu_ps(ar + j + 16u),
+                                   _mm256_loadu_ps(br + j + 16u)));
+    _mm256_storeu_ps(ar + j + 24u,
+                     _mm256_mul_ps(_mm256_loadu_ps(ar + j + 24u),
+                                   _mm256_loadu_ps(br + j + 24u)));
+  }
+  for (; j + 8u <= count; j += 8u) {
+    _mm256_storeu_ps(ar + j, _mm256_mul_ps(_mm256_loadu_ps(ar + j),
+                                           _mm256_loadu_ps(br + j)));
+  }
+  for (; j < count; ++j)
+    ar[j] *= br[j];
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_MUL_IP_NAME(float *restrict a, const float *restrict b, uint32_t N,
+                         uint32_t m0, uint32_t m1, uint32_t a_row_stride,
+                         uint32_t b_row_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (a_row_stride == N && b_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_mul_in_place_1d(a + off, b + off, count);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      avx2_ew_mul_in_place_1d(a + (size_t)i * a_row_stride,
                               b + (size_t)i * b_row_stride, (size_t)N);
     }
   }
@@ -665,6 +932,326 @@ void MAT2_EW_TRANS_SQ_IP_NAME(float *p, uint32_t N, uint32_t rs, uint32_t br) {
     avx2_copy_from_buf32(pa, buf_b, bi, bj, rs, 0, &unused_nt);
     avx2_copy_from_buf32(pb, buf_a, bj, bi, rs, 0, &unused_nt);
     jb += bj;
+  }
+  MAT2_AVX2_EXIT();
+}
+
+// =============================== Reductions =================================
+
+MAT2_AVX2_ATTR
+static inline double avx2_hsum_pd(__m256d d) {
+  __m128d lo = _mm256_castpd256_pd128(d);
+  __m128d hi = _mm256_extractf128_pd(d, 1);
+  __m128d s2 = _mm_add_pd(lo, hi);
+  __m128d s1 = _mm_add_sd(s2, _mm_unpackhi_pd(s2, s2));
+  return _mm_cvtsd_f64(s1);
+}
+
+MAT2_AVX2_ATTR
+static inline __m256d avx2_ps_to_pd_sum(__m256 v) {
+  return _mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(v)),
+                       _mm256_cvtps_pd(_mm256_extractf128_ps(v, 1)));
+}
+
+MAT2_AVX2_ATTR
+static inline double avx2_ew_sum_1d(const float *x, size_t count) {
+  double total = 0.0;
+  size_t j = 0u;
+  while (j + 32u <= count) {
+    size_t rem = count - j;
+    size_t blk = rem < 256u ? (rem & ~(size_t)31u) : 256u;
+    size_t end = j + blk;
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    for (size_t k = j; k < end; k += 32u) {
+      a0 = _mm256_add_ps(a0, _mm256_loadu_ps(x + k + 0u));
+      a1 = _mm256_add_ps(a1, _mm256_loadu_ps(x + k + 8u));
+      a2 = _mm256_add_ps(a2, _mm256_loadu_ps(x + k + 16u));
+      a3 = _mm256_add_ps(a3, _mm256_loadu_ps(x + k + 24u));
+    }
+    __m256d d01 = _mm256_add_pd(avx2_ps_to_pd_sum(a0), avx2_ps_to_pd_sum(a1));
+    __m256d d23 = _mm256_add_pd(avx2_ps_to_pd_sum(a2), avx2_ps_to_pd_sum(a3));
+    double block_sum = avx2_hsum_pd(_mm256_add_pd(d01, d23));
+    if (block_sum - block_sum != 0.0) {
+      block_sum = 0.0;
+      for (size_t k = j; k < end; ++k)
+        block_sum += (double)x[k];
+    }
+    total += block_sum;
+    j = end;
+  }
+  if (j + 8u <= count) {
+    __m256d ds = _mm256_setzero_pd();
+    for (; j + 8u <= count; j += 8u)
+      ds = _mm256_add_pd(ds, avx2_ps_to_pd_sum(_mm256_loadu_ps(x + j)));
+    total += avx2_hsum_pd(ds);
+  }
+  for (; j < count; ++j)
+    total += (double)x[j];
+  return total;
+}
+
+MAT2_AVX2_ATTR
+double MAT2_EW_SUM1D_NAME(const float *x, size_t count) {
+  if (count == 0u)
+    return 0.0;
+  double res = avx2_ew_sum_1d(x, count);
+  MAT2_AVX2_EXIT();
+  return res;
+}
+
+MAT2_AVX2_ATTR
+static inline float avx2_hmax_ps(__m256 m) {
+  __m128 lo = _mm256_castps256_ps128(m);
+  __m128 hi = _mm256_extractf128_ps(m, 1);
+  __m128 m4 = _mm_max_ps(lo, hi);
+  __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+  __m128 m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+  return _mm_cvtss_f32(m1);
+}
+
+MAT2_AVX2_ATTR
+static inline float avx2_ew_max_1d(const float *x, size_t count) {
+  assert(count > 0);
+  size_t j = 0u;
+  float best = x[0];
+  if (count >= 32u) {
+    __m256 v0 = _mm256_loadu_ps(x + 0u);
+    __m256 v1 = _mm256_loadu_ps(x + 8u);
+    __m256 v2 = _mm256_loadu_ps(x + 16u);
+    __m256 v3 = _mm256_loadu_ps(x + 24u);
+    __m256 m0 = v0;
+    __m256 m1 = v1;
+    __m256 m2 = v2;
+    __m256 m3 = v3;
+    __m256 nan_acc = _mm256_or_ps(_mm256_cmp_ps(v0, v1, _CMP_UNORD_Q),
+                                  _mm256_cmp_ps(v2, v3, _CMP_UNORD_Q));
+    j = 32u;
+    for (; j + 32u <= count; j += 32u) {
+      v0 = _mm256_loadu_ps(x + j + 0u);
+      v1 = _mm256_loadu_ps(x + j + 8u);
+      v2 = _mm256_loadu_ps(x + j + 16u);
+      v3 = _mm256_loadu_ps(x + j + 24u);
+      m0 = _mm256_max_ps(m0, v0);
+      m1 = _mm256_max_ps(m1, v1);
+      m2 = _mm256_max_ps(m2, v2);
+      m3 = _mm256_max_ps(m3, v3);
+      nan_acc = _mm256_or_ps(nan_acc,
+                             _mm256_or_ps(_mm256_cmp_ps(v0, v1, _CMP_UNORD_Q),
+                                          _mm256_cmp_ps(v2, v3, _CMP_UNORD_Q)));
+    }
+    __m256 m = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+    for (; j + 8u <= count; j += 8u) {
+      __m256 v = _mm256_loadu_ps(x + j);
+      m = _mm256_max_ps(m, v);
+      nan_acc = _mm256_or_ps(nan_acc, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+    }
+    if (_mm256_movemask_ps(nan_acc) != 0) {
+      for (size_t k = 0u; k < j; ++k) {
+        if (x[k] != x[k])
+          return x[k];
+      }
+    }
+    best = avx2_hmax_ps(m);
+  } else if (count >= 8u) {
+    __m256 m = _mm256_loadu_ps(x);
+    __m256 nan_acc = _mm256_cmp_ps(m, m, _CMP_UNORD_Q);
+    j = 8u;
+    for (; j + 8u <= count; j += 8u) {
+      __m256 v = _mm256_loadu_ps(x + j);
+      m = _mm256_max_ps(m, v);
+      nan_acc = _mm256_or_ps(nan_acc, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+    }
+    if (_mm256_movemask_ps(nan_acc) != 0) {
+      for (size_t k = 0u; k < j; ++k) {
+        if (x[k] != x[k])
+          return x[k];
+      }
+    }
+    best = avx2_hmax_ps(m);
+  } else {
+    j = 1u;
+  }
+  for (; j < count; ++j) {
+    float v = x[j];
+    if (best == best && (v > best || v != v))
+      best = v;
+  }
+  return best;
+}
+
+MAT2_AVX2_ATTR
+float MAT2_EW_MAX1D_NAME(const float *x, size_t count) {
+  float res = avx2_ew_max_1d(x, count);
+  MAT2_AVX2_EXIT();
+  return res;
+}
+
+MAT2_AVX2_ATTR
+static inline uint32_t avx2_find_eq_first(const float *xb, uint32_t len,
+                                          float target) {
+  __m256 vt = _mm256_set1_ps(target);
+  uint32_t k = 0u;
+  for (; k + 8u <= len; k += 8u) {
+    int mask = _mm256_movemask_ps(
+        _mm256_cmp_ps(_mm256_loadu_ps(xb + k), vt, _CMP_EQ_OQ));
+    if (mask != 0) {
+      for (uint32_t t = 0u; t < 8u; ++t) {
+        if ((mask & (1 << t)) != 0)
+          return k + t;
+      }
+    }
+  }
+  for (; k < len; ++k) {
+    if (xb[k] == target)
+      return k;
+  }
+  return 0u;
+}
+
+MAT2_AVX2_ATTR
+static inline uint32_t avx2_ew_argmax_1d(const float *x, uint32_t count) {
+  assert(count > 0);
+  float best = x[0];
+  if (best != best)
+    return 0u;
+  uint32_t best_idx = 0u;
+  if (count < 32u) {
+    for (uint32_t j = 1u; j < count; ++j) {
+      float v = x[j];
+      if (v != v)
+        return j;
+      if (v > best) {
+        best = v;
+        best_idx = j;
+      }
+    }
+    return best_idx;
+  }
+  for (uint32_t b = 0u; b < count;) {
+    uint32_t len = (count - b) < 256u ? (count - b) : 256u;
+    const float *xb = x + b;
+    float bmax = avx2_ew_max_1d(xb, (size_t)len);
+    if (bmax != bmax) {
+      for (uint32_t k = 0u; k < len; ++k) {
+        if (xb[k] != xb[k])
+          return b + k;
+      }
+    }
+    if (bmax > best) {
+      best = bmax;
+      best_idx = b + avx2_find_eq_first(xb, len, bmax);
+    }
+    b += len;
+  }
+  return best_idx;
+}
+
+MAT2_AVX2_ATTR
+uint32_t MAT2_EW_ARGMAX1D_NAME(const float *x, uint32_t count) {
+  uint32_t res = avx2_ew_argmax_1d(x, count);
+  MAT2_AVX2_EXIT();
+  return res;
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_COL_SUM_NAME(double *restrict acc, const float *restrict src,
+                          uint32_t width, uint32_t m0, uint32_t m1,
+                          uint32_t src_row_stride) {
+  if (m0 >= m1 || width == 0u)
+    return;
+  for (uint32_t i = m0; i < m1; ++i) {
+    const float *row = src + (size_t)i * src_row_stride;
+    uint32_t j = 0u;
+    for (; j + 8u <= width; j += 8u) {
+      __m256d d0 = _mm256_cvtps_pd(_mm_loadu_ps(row + j + 0u));
+      __m256d d1 = _mm256_cvtps_pd(_mm_loadu_ps(row + j + 4u));
+      _mm256_storeu_pd(acc + j + 0u,
+                       _mm256_add_pd(_mm256_loadu_pd(acc + j + 0u), d0));
+      _mm256_storeu_pd(acc + j + 4u,
+                       _mm256_add_pd(_mm256_loadu_pd(acc + j + 4u), d1));
+    }
+    for (; j + 4u <= width; j += 4u) {
+      __m256d d0 = _mm256_cvtps_pd(_mm_loadu_ps(row + j));
+      _mm256_storeu_pd(acc + j, _mm256_add_pd(_mm256_loadu_pd(acc + j), d0));
+    }
+    for (; j < width; ++j)
+      acc[j] += (double)row[j];
+  }
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+static inline __m256 avx2_max_nan_ps(__m256 a, __m256 b) {
+  __m256 m = _mm256_max_ps(a, b);
+  __m256 a_nan = _mm256_cmp_ps(a, a, _CMP_UNORD_Q);
+  return _mm256_blendv_ps(m, a, a_nan);
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_COL_MAX_NAME(float *restrict best, const float *restrict src,
+                          uint32_t width, uint32_t m0, uint32_t m1,
+                          uint32_t src_row_stride) {
+  if (m0 >= m1 || width == 0u)
+    return;
+  for (uint32_t i = m0; i < m1; ++i) {
+    const float *row = src + (size_t)i * src_row_stride;
+    uint32_t j = 0u;
+    for (; j + 16u <= width; j += 16u) {
+      _mm256_storeu_ps(best + j + 0u,
+                       avx2_max_nan_ps(_mm256_loadu_ps(best + j + 0u),
+                                       _mm256_loadu_ps(row + j + 0u)));
+      _mm256_storeu_ps(best + j + 8u,
+                       avx2_max_nan_ps(_mm256_loadu_ps(best + j + 8u),
+                                       _mm256_loadu_ps(row + j + 8u)));
+    }
+    for (; j + 8u <= width; j += 8u) {
+      _mm256_storeu_ps(best + j, avx2_max_nan_ps(_mm256_loadu_ps(best + j),
+                                                 _mm256_loadu_ps(row + j)));
+    }
+    for (; j < width; ++j) {
+      float b = best[j];
+      float v = row[j];
+      if (b == b && (v > b || v != v))
+        best[j] = v;
+    }
+  }
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_COL_ARGMAX_NAME(float *restrict best, uint32_t *restrict idx,
+                             const float *restrict src, uint32_t width,
+                             uint32_t m0, uint32_t m1,
+                             uint32_t src_row_stride) {
+  if (m0 >= m1 || width == 0u)
+    return;
+  for (uint32_t i = m0; i < m1; ++i) {
+    const float *row = src + (size_t)i * src_row_stride;
+    const __m256i vrow = _mm256_set1_epi32((int)i);
+    uint32_t j = 0u;
+    for (; j + 8u <= width; j += 8u) {
+      __m256 vb = _mm256_loadu_ps(best + j);
+      __m256 vv = _mm256_loadu_ps(row + j);
+      __m256 best_ord = _mm256_cmp_ps(vb, vb, _CMP_EQ_OQ);
+      __m256 v_le_b = _mm256_cmp_ps(vv, vb, _CMP_LE_OQ);
+      __m256 take = _mm256_andnot_ps(v_le_b, best_ord);
+      _mm256_storeu_ps(best + j, _mm256_blendv_ps(vb, vv, take));
+      __m256i vi = _mm256_loadu_si256((const __m256i *)(const void *)(idx + j));
+      _mm256_storeu_si256(
+          (__m256i *)(void *)(idx + j),
+          _mm256_blendv_epi8(vi, vrow, _mm256_castps_si256(take)));
+    }
+    for (; j < width; ++j) {
+      float b = best[j];
+      float v = row[j];
+      if (b == b && (v > b || v != v)) {
+        best[j] = v;
+        idx[j] = i;
+      }
+    }
   }
   MAT2_AVX2_EXIT();
 }

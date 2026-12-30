@@ -24,6 +24,18 @@ void addMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
 // A += B. A must not overlap B.
 void addMat2InPlace(Mat2 *A, const Mat2 *B);
 
+// C = A - B. C must not overlap A or B.
+void subtractMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
+
+// A -= B. A must not overlap B.
+void subtractMat2InPlace(Mat2 *A, const Mat2 *B);
+
+// C = A * B (Hadamard / elementwise product). C must not overlap A or B.
+void mulElemMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
+
+// A *= B (Hadamard / elementwise product). A must not overlap B.
+void mulElemMat2InPlace(Mat2 *A, const Mat2 *B);
+
 // Y += alpha * X. Y must not overlap X.
 void axpyMat2(Mat2 *Y, float alpha, const Mat2 *X);
 
@@ -51,6 +63,18 @@ void addMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
 
 // A += B. A must not overlap B.
 void addMat3InPlace(Mat3 *A, const Mat3 *B);
+
+// C = A - B. C must not overlap A or B.
+void subtractMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
+
+// A -= B. A must not overlap B.
+void subtractMat3InPlace(Mat3 *A, const Mat3 *B);
+
+// C = A * B (Hadamard / elementwise product). C must not overlap A or B.
+void mulElemMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
+
+// A *= B (Hadamard / elementwise product). A must not overlap B.
+void mulElemMat3InPlace(Mat3 *A, const Mat3 *B);
 
 // Y += alpha * X. Y must not overlap X.
 void axpyMat3(Mat3 *Y, float alpha, const Mat3 *X);

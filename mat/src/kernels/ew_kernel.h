@@ -40,6 +40,26 @@ void mat2EwAddInPlaceContiguous(float *restrict a, const float *restrict b,
                                 uint32_t N, uint32_t m0, uint32_t m1,
                                 uint32_t a_row_stride, uint32_t b_row_stride);
 
+void mat2EwSubContiguous(float *restrict c, const float *restrict a,
+                         const float *restrict b, uint32_t N, uint32_t m0,
+                         uint32_t m1, uint32_t c_row_stride,
+                         uint32_t a_row_stride, uint32_t b_row_stride,
+                         int use_nt);
+
+void mat2EwSubInPlaceContiguous(float *restrict a, const float *restrict b,
+                                uint32_t N, uint32_t m0, uint32_t m1,
+                                uint32_t a_row_stride, uint32_t b_row_stride);
+
+void mat2EwMulContiguous(float *restrict c, const float *restrict a,
+                         const float *restrict b, uint32_t N, uint32_t m0,
+                         uint32_t m1, uint32_t c_row_stride,
+                         uint32_t a_row_stride, uint32_t b_row_stride,
+                         int use_nt);
+
+void mat2EwMulInPlaceContiguous(float *restrict a, const float *restrict b,
+                                uint32_t N, uint32_t m0, uint32_t m1,
+                                uint32_t a_row_stride, uint32_t b_row_stride);
+
 void mat2EwAxpyContiguous(float *restrict y, const float *restrict x,
                           float alpha, uint32_t N, uint32_t m0, uint32_t m1,
                           uint32_t y_row_stride, uint32_t x_row_stride);
@@ -58,6 +78,48 @@ void mat2EwFillContiguous(float *c, float value, uint32_t N, uint32_t m0,
 void mat2EwCopyNtContiguous(float *restrict dst, const float *restrict src,
                             uint32_t N, uint32_t m0, uint32_t m1,
                             uint32_t dst_row_stride, uint32_t src_row_stride);
+
+// Contiguous 1-D and row-streaming 2-D SIMD reduction kernels shared across
+// Mat2 and Mat3.
+
+// High-precision sum of `count` contiguous floats (blocked SIMD accumulation
+// reduced into double with non-finite/overflow guard). Returns 0.0 when
+// count == 0.
+double mat2EwSum1D(const float *x, size_t count);
+
+// NaN-propagating maximum of `count` contiguous floats (requires count > 0).
+float mat2EwMax1D(const float *x, size_t count);
+
+// Index of the maximum element in `x[0..count-1]` (requires count > 0).
+// Ties return the smallest index; any NaN returns the index of the first NaN.
+uint32_t mat2EwArgmax1D(const float *x, uint32_t count);
+
+// Row-streaming column-wise reductions over rows [m0, m1) of a contiguous-row
+// strip (`width` floats wide, row stride `src_row_stride`).
+// - `mat2EwColSumContiguous`: adds each row into `double acc[0..width-1]`.
+// - `mat2EwColMaxContiguous`: updates `float best[0..width-1]`
+// (NaN-propagating).
+// - `mat2EwColArgmaxContiguous`: updates `(best[j], idx[j])` with row index `i`
+//   (ties keep smaller index; first NaN wins).
+void mat2EwColSumContiguous(double *restrict acc, const float *restrict src,
+                            uint32_t width, uint32_t m0, uint32_t m1,
+                            uint32_t src_row_stride);
+
+void mat2EwColMaxContiguous(float *restrict best, const float *restrict src,
+                            uint32_t width, uint32_t m0, uint32_t m1,
+                            uint32_t src_row_stride);
+
+void mat2EwColArgmaxContiguous(float *restrict best, uint32_t *restrict idx,
+                               const float *restrict src, uint32_t width,
+                               uint32_t m0, uint32_t m1,
+                               uint32_t src_row_stride);
+
+// Column strip width for zero-allocation stack-resident row-streaming axis-0
+// reductions (1024 doubles = 8 KB, fits comfortably in L1d and thread stacks).
+#define MAT2_REDUCE_COL_TILE 1024u
+
+// Maximum fixed slot count for deterministic multi-threaded full reductions.
+#define MAT2_REDUCE_MAX_SLOTS 256u
 
 // Tile size (in floats) for blocked 2-D transpose and in-place square
 // transpose. Matches 128B Apple Silicon cache lines (2 x 64B on x86-64 /
@@ -139,6 +201,20 @@ void mat2EwAddAvx2(float *restrict c, const float *restrict a,
 void mat2EwAddInPlaceAvx2(float *restrict a, const float *restrict b,
                           uint32_t N, uint32_t m0, uint32_t m1,
                           uint32_t a_row_stride, uint32_t b_row_stride);
+void mat2EwSubAvx2(float *restrict c, const float *restrict a,
+                   const float *restrict b, uint32_t N, uint32_t m0,
+                   uint32_t m1, uint32_t c_row_stride, uint32_t a_row_stride,
+                   uint32_t b_row_stride, int use_nt);
+void mat2EwSubInPlaceAvx2(float *restrict a, const float *restrict b,
+                          uint32_t N, uint32_t m0, uint32_t m1,
+                          uint32_t a_row_stride, uint32_t b_row_stride);
+void mat2EwMulAvx2(float *restrict c, const float *restrict a,
+                   const float *restrict b, uint32_t N, uint32_t m0,
+                   uint32_t m1, uint32_t c_row_stride, uint32_t a_row_stride,
+                   uint32_t b_row_stride, int use_nt);
+void mat2EwMulInPlaceAvx2(float *restrict a, const float *restrict b,
+                          uint32_t N, uint32_t m0, uint32_t m1,
+                          uint32_t a_row_stride, uint32_t b_row_stride);
 void mat2EwAxpyAvx2(float *restrict y, const float *restrict x, float alpha,
                     uint32_t N, uint32_t m0, uint32_t m1, uint32_t y_row_stride,
                     uint32_t x_row_stride);
@@ -159,6 +235,18 @@ void mat2EwCopyTransposedAvx2(float *restrict dst, const float *restrict src,
                               int use_nt);
 void mat2EwTransposeSquareInPlaceBlockRowAvx2(float *p, uint32_t N, uint32_t rs,
                                               uint32_t br);
+double mat2EwSum1DAvx2(const float *x, size_t count);
+float mat2EwMax1DAvx2(const float *x, size_t count);
+uint32_t mat2EwArgmax1DAvx2(const float *x, uint32_t count);
+void mat2EwColSumAvx2(double *restrict acc, const float *restrict src,
+                      uint32_t width, uint32_t m0, uint32_t m1,
+                      uint32_t src_row_stride);
+void mat2EwColMaxAvx2(float *restrict best, const float *restrict src,
+                      uint32_t width, uint32_t m0, uint32_t m1,
+                      uint32_t src_row_stride);
+void mat2EwColArgmaxAvx2(float *restrict best, uint32_t *restrict idx,
+                         const float *restrict src, uint32_t width, uint32_t m0,
+                         uint32_t m1, uint32_t src_row_stride);
 #endif
 
 // Generic strided / clear row helpers shared across Mat2, Mat3, and MatN.
@@ -189,6 +277,66 @@ static inline void mat2EwAddInPlaceStrided(float *a, const float *b, uint32_t N,
     const float *br = b + (size_t)i * b_row_stride;
     for (uint32_t j = 0; j < N; ++j)
       ar[(size_t)j * a_col_stride] += br[(size_t)j * b_col_stride];
+  }
+}
+
+static inline void
+mat2EwSubStrided(float *c, const float *a, const float *b, uint32_t N,
+                 uint32_t m0, uint32_t m1, uint32_t c_row_stride,
+                 uint32_t c_col_stride, uint32_t a_row_stride,
+                 uint32_t a_col_stride, uint32_t b_row_stride,
+                 uint32_t b_col_stride) {
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *cr = c + (size_t)i * c_row_stride;
+    const float *ar = a + (size_t)i * a_row_stride;
+    const float *br = b + (size_t)i * b_row_stride;
+    for (uint32_t j = 0; j < N; ++j)
+      cr[(size_t)j * c_col_stride] =
+          ar[(size_t)j * a_col_stride] - br[(size_t)j * b_col_stride];
+  }
+}
+
+static inline void mat2EwSubInPlaceStrided(float *a, const float *b, uint32_t N,
+                                           uint32_t m0, uint32_t m1,
+                                           uint32_t a_row_stride,
+                                           uint32_t a_col_stride,
+                                           uint32_t b_row_stride,
+                                           uint32_t b_col_stride) {
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *ar = a + (size_t)i * a_row_stride;
+    const float *br = b + (size_t)i * b_row_stride;
+    for (uint32_t j = 0; j < N; ++j)
+      ar[(size_t)j * a_col_stride] -= br[(size_t)j * b_col_stride];
+  }
+}
+
+static inline void
+mat2EwMulStrided(float *c, const float *a, const float *b, uint32_t N,
+                 uint32_t m0, uint32_t m1, uint32_t c_row_stride,
+                 uint32_t c_col_stride, uint32_t a_row_stride,
+                 uint32_t a_col_stride, uint32_t b_row_stride,
+                 uint32_t b_col_stride) {
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *cr = c + (size_t)i * c_row_stride;
+    const float *ar = a + (size_t)i * a_row_stride;
+    const float *br = b + (size_t)i * b_row_stride;
+    for (uint32_t j = 0; j < N; ++j)
+      cr[(size_t)j * c_col_stride] =
+          ar[(size_t)j * a_col_stride] * br[(size_t)j * b_col_stride];
+  }
+}
+
+static inline void mat2EwMulInPlaceStrided(float *a, const float *b, uint32_t N,
+                                           uint32_t m0, uint32_t m1,
+                                           uint32_t a_row_stride,
+                                           uint32_t a_col_stride,
+                                           uint32_t b_row_stride,
+                                           uint32_t b_col_stride) {
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *ar = a + (size_t)i * a_row_stride;
+    const float *br = b + (size_t)i * b_row_stride;
+    for (uint32_t j = 0; j < N; ++j)
+      ar[(size_t)j * a_col_stride] *= br[(size_t)j * b_col_stride];
   }
 }
 
@@ -350,6 +498,233 @@ static inline void mat2EwCopyColMajor(float *dst, const float *src, uint32_t N,
   for (uint32_t j = 0; j < N; ++j) {
     memcpy(dst + (size_t)j * dst_col_stride + m0,
            src + (size_t)j * src_col_stride + m0, col_bytes);
+  }
+}
+
+// Generic strided 1-D and row-streaming 2-D reduction helpers.
+static inline double mat2EwSum1DStrided(const float *x, size_t count,
+                                        uint32_t stride) {
+  double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+  const size_t st = (size_t)stride;
+  size_t j = 0u;
+  for (; j + 4u <= count; j += 4u) {
+    s0 += (double)x[(j + 0u) * st];
+    s1 += (double)x[(j + 1u) * st];
+    s2 += (double)x[(j + 2u) * st];
+    s3 += (double)x[(j + 3u) * st];
+  }
+  double total = (s0 + s1) + (s2 + s3);
+  for (; j < count; ++j)
+    total += (double)x[j * st];
+  return total;
+}
+
+static inline float mat2EwMax1DStrided(const float *x, size_t count,
+                                       uint32_t stride) {
+  const size_t st = (size_t)stride;
+  float best = x[0];
+  if (best != best)
+    return best;
+  for (size_t j = 1u; j < count; ++j) {
+    float v = x[j * st];
+    if (v != v)
+      return v;
+    if (v > best)
+      best = v;
+  }
+  return best;
+}
+
+static inline uint32_t mat2EwArgmax1DStrided(const float *x, uint32_t count,
+                                             uint32_t stride) {
+  const size_t st = (size_t)stride;
+  float best = x[0];
+  if (best != best)
+    return 0u;
+  uint32_t best_idx = 0u;
+  for (uint32_t j = 1u; j < count; ++j) {
+    float v = x[(size_t)j * st];
+    if (v != v)
+      return j;
+    if (v > best) {
+      best = v;
+      best_idx = j;
+    }
+  }
+  return best_idx;
+}
+
+static inline void mat2EwColSumStrided(double *restrict acc,
+                                       const float *restrict src,
+                                       uint32_t width, uint32_t m0, uint32_t m1,
+                                       uint32_t src_row_stride,
+                                       uint32_t src_col_stride) {
+  const size_t cs = (size_t)src_col_stride;
+  for (uint32_t i = m0; i < m1; ++i) {
+    const float *row = src + (size_t)i * src_row_stride;
+    for (uint32_t j = 0u; j < width; ++j)
+      acc[j] += (double)row[(size_t)j * cs];
+  }
+}
+
+static inline void mat2EwColMaxStrided(float *restrict best,
+                                       const float *restrict src,
+                                       uint32_t width, uint32_t m0, uint32_t m1,
+                                       uint32_t src_row_stride,
+                                       uint32_t src_col_stride) {
+  const size_t cs = (size_t)src_col_stride;
+  for (uint32_t i = m0; i < m1; ++i) {
+    const float *row = src + (size_t)i * src_row_stride;
+    for (uint32_t j = 0u; j < width; ++j) {
+      float b = best[j];
+      float v = row[(size_t)j * cs];
+      if (b == b && (v > b || v != v))
+        best[j] = v;
+    }
+  }
+}
+
+static inline void mat2EwColArgmaxStrided(float *restrict best,
+                                          uint32_t *restrict idx,
+                                          const float *restrict src,
+                                          uint32_t width, uint32_t m0,
+                                          uint32_t m1, uint32_t src_row_stride,
+                                          uint32_t src_col_stride) {
+  const size_t cs = (size_t)src_col_stride;
+  for (uint32_t i = m0; i < m1; ++i) {
+    const float *row = src + (size_t)i * src_row_stride;
+    for (uint32_t j = 0u; j < width; ++j) {
+      float b = best[j];
+      float v = row[(size_t)j * cs];
+      if (b == b && (v > b || v != v)) {
+        best[j] = v;
+        idx[j] = i;
+      }
+    }
+  }
+}
+
+// Cache-friendly sequential column-range axis-0 reduction helpers shared
+// across Mat2 and Mat3 (zero heap allocation).
+static inline void mat2EwReduceColsSumRange(float *dst, uint32_t dst_col_stride,
+                                            const float *src, uint32_t rows,
+                                            uint32_t c0, uint32_t c1,
+                                            uint32_t src_row_stride,
+                                            uint32_t src_col_stride,
+                                            int is_mean) {
+  if (c0 >= c1)
+    return;
+  if (rows == 0u) {
+    for (uint32_t j = c0; j < c1; ++j)
+      dst[(size_t)j * dst_col_stride] = 0.0f;
+    return;
+  }
+  const double denom = (double)rows;
+  if (src_row_stride == 1u) {
+    for (uint32_t j = c0; j < c1; ++j) {
+      double s = mat2EwSum1D(src + (size_t)j * src_col_stride, (size_t)rows);
+      dst[(size_t)j * dst_col_stride] = is_mean ? (float)(s / denom) : (float)s;
+    }
+    return;
+  }
+  double acc[MAT2_REDUCE_COL_TILE];
+  for (uint32_t j0 = c0; j0 < c1;) {
+    const uint32_t w =
+        (c1 - j0) < MAT2_REDUCE_COL_TILE ? (c1 - j0) : MAT2_REDUCE_COL_TILE;
+    for (uint32_t k = 0u; k < w; ++k)
+      acc[k] = 0.0;
+    if (src_col_stride == 1u) {
+      mat2EwColSumContiguous(acc, src + j0, w, 0u, rows, src_row_stride);
+    } else {
+      mat2EwColSumStrided(acc, src + (size_t)j0 * src_col_stride, w, 0u, rows,
+                          src_row_stride, src_col_stride);
+    }
+    if (is_mean) {
+      for (uint32_t k = 0u; k < w; ++k)
+        dst[(size_t)(j0 + k) * dst_col_stride] = (float)(acc[k] / denom);
+    } else {
+      for (uint32_t k = 0u; k < w; ++k)
+        dst[(size_t)(j0 + k) * dst_col_stride] = (float)acc[k];
+    }
+    j0 += w;
+  }
+}
+
+static inline void mat2EwReduceColsMaxRange(float *dst, uint32_t dst_col_stride,
+                                            const float *src, uint32_t rows,
+                                            uint32_t c0, uint32_t c1,
+                                            uint32_t src_row_stride,
+                                            uint32_t src_col_stride) {
+  if (c0 >= c1)
+    return;
+  if (src_row_stride == 1u) {
+    for (uint32_t j = c0; j < c1; ++j) {
+      dst[(size_t)j * dst_col_stride] =
+          mat2EwMax1D(src + (size_t)j * src_col_stride, (size_t)rows);
+    }
+    return;
+  }
+  float best[MAT2_REDUCE_COL_TILE];
+  for (uint32_t j0 = c0; j0 < c1;) {
+    const uint32_t w =
+        (c1 - j0) < MAT2_REDUCE_COL_TILE ? (c1 - j0) : MAT2_REDUCE_COL_TILE;
+    if (src_col_stride == 1u) {
+      memcpy(best, src + j0, (size_t)w * sizeof(float));
+      if (rows > 1u)
+        mat2EwColMaxContiguous(best, src + j0, w, 1u, rows, src_row_stride);
+    } else {
+      for (uint32_t k = 0u; k < w; ++k)
+        best[k] = src[(size_t)(j0 + k) * src_col_stride];
+      if (rows > 1u) {
+        mat2EwColMaxStrided(best, src + (size_t)j0 * src_col_stride, w, 1u,
+                            rows, src_row_stride, src_col_stride);
+      }
+    }
+    if (dst_col_stride == 1u) {
+      memcpy(dst + j0, best, (size_t)w * sizeof(float));
+    } else {
+      for (uint32_t k = 0u; k < w; ++k)
+        dst[(size_t)(j0 + k) * dst_col_stride] = best[k];
+    }
+    j0 += w;
+  }
+}
+
+static inline void mat2EwReduceColsArgmaxRange(uint32_t *dst_indices,
+                                               const float *src, uint32_t rows,
+                                               uint32_t c0, uint32_t c1,
+                                               uint32_t src_row_stride,
+                                               uint32_t src_col_stride) {
+  if (c0 >= c1)
+    return;
+  if (src_row_stride == 1u) {
+    for (uint32_t j = c0; j < c1; ++j) {
+      dst_indices[j] = mat2EwArgmax1D(src + (size_t)j * src_col_stride, rows);
+    }
+    return;
+  }
+  float best[MAT2_REDUCE_COL_TILE];
+  uint32_t idx[MAT2_REDUCE_COL_TILE];
+  for (uint32_t j0 = c0; j0 < c1;) {
+    const uint32_t w =
+        (c1 - j0) < MAT2_REDUCE_COL_TILE ? (c1 - j0) : MAT2_REDUCE_COL_TILE;
+    memset(idx, 0, (size_t)w * sizeof(uint32_t));
+    if (src_col_stride == 1u) {
+      memcpy(best, src + j0, (size_t)w * sizeof(float));
+      if (rows > 1u) {
+        mat2EwColArgmaxContiguous(best, idx, src + j0, w, 1u, rows,
+                                  src_row_stride);
+      }
+    } else {
+      for (uint32_t k = 0u; k < w; ++k)
+        best[k] = src[(size_t)(j0 + k) * src_col_stride];
+      if (rows > 1u) {
+        mat2EwColArgmaxStrided(best, idx, src + (size_t)j0 * src_col_stride, w,
+                               1u, rows, src_row_stride, src_col_stride);
+      }
+    }
+    memcpy(dst_indices + j0, idx, (size_t)w * sizeof(uint32_t));
+    j0 += w;
   }
 }
 

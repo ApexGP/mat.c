@@ -164,6 +164,133 @@ Mat2PackBScratch mat2GemmAcquirePackB(uint32_t N, uint32_t K, uint32_t NR,
   return scratch;
 }
 
+// ==================== Shared GEMV / Tiny GEMM helpers =======================
+
+void mat2GemmPrepScaledVec(const float *a, uint32_t a_col_stride, uint32_t kc,
+                           float alpha, float *restrict dst) {
+  if (a_col_stride == 1u) {
+    if (alpha == 1.0f) {
+      memcpy(dst, a, (size_t)kc * sizeof(float));
+    } else {
+      for (uint32_t k = 0; k < kc; ++k)
+        dst[k] = alpha * a[k];
+    }
+  } else if (alpha == 1.0f) {
+    for (uint32_t k = 0; k < kc; ++k)
+      dst[k] = a[(size_t)k * a_col_stride];
+  } else {
+    for (uint32_t k = 0; k < kc; ++k)
+      dst[k] = alpha * a[(size_t)k * a_col_stride];
+  }
+}
+
+void mat2GemmRowGemvStrided(const float *a, uint32_t a_col_stride,
+                            const float *b, uint32_t b_row_stride,
+                            uint32_t b_col_stride, float *c,
+                            uint32_t c_col_stride, const float *d,
+                            uint32_t d_col_stride, uint32_t n, uint32_t k,
+                            float alpha, float beta, int has_d) {
+  const size_t a_cs = (size_t)a_col_stride;
+  const size_t b_rs = (size_t)b_row_stride;
+  const size_t b_cs = (size_t)b_col_stride;
+  for (uint32_t j = 0; j < n; ++j) {
+    const float *b_col = b + (size_t)j * b_cs;
+    float sum = 0.0f;
+    for (uint32_t kk = 0; kk < k; ++kk)
+      sum += (alpha * a[(size_t)kk * a_cs]) * b_col[(size_t)kk * b_rs];
+    if (has_d)
+      c[(size_t)j * c_col_stride] = sum + beta * d[(size_t)j * d_col_stride];
+    else
+      c[(size_t)j * c_col_stride] = sum;
+  }
+}
+
+void mat2GemmTinyGeneric(const float *a, uint32_t a_row_stride,
+                         uint32_t a_col_stride, const float *b,
+                         uint32_t b_row_stride, uint32_t b_col_stride, float *c,
+                         uint32_t c_row_stride, uint32_t c_col_stride,
+                         const float *d, uint32_t d_row_stride,
+                         uint32_t d_col_stride, uint32_t m, uint32_t n,
+                         uint32_t k, float alpha, float beta, int has_d) {
+  const size_t a_cs = (size_t)a_col_stride;
+  const size_t b_rs = (size_t)b_row_stride;
+  const size_t b_cs = (size_t)b_col_stride;
+  for (uint32_t i = 0; i < m; ++i) {
+    const float *a_row = a + (size_t)i * a_row_stride;
+    float *c_row = c + (size_t)i * c_row_stride;
+    const float *d_row = has_d ? (d + (size_t)i * d_row_stride) : NULL;
+    for (uint32_t j = 0; j < n; ++j) {
+      const float *b_col = b + (size_t)j * b_cs;
+      float sum = 0.0f;
+      for (uint32_t kk = 0; kk < k; ++kk)
+        sum += (alpha * a_row[(size_t)kk * a_cs]) * b_col[(size_t)kk * b_rs];
+      if (has_d)
+        c_row[(size_t)j * c_col_stride] =
+            sum + beta * d_row[(size_t)j * d_col_stride];
+      else
+        c_row[(size_t)j * c_col_stride] = sum;
+    }
+  }
+}
+
+// Kept out-of-line so the 16 KB ax_stack buffer is only allocated when scaling
+// or gathering A for G2 (never on the zero-copy alpha == 1 && a_cs == 1 path).
+static MAT2_NOINLINE void gemv_colmajor_scaled_inline(
+    const Mat2GemmArch *arch, const float *a, uint32_t a_col_stride,
+    const float *b, uint32_t b_col_stride, float *c, uint32_t c_col_stride,
+    const float *d, uint32_t d_col_stride, uint32_t n, uint32_t k, float alpha,
+    float beta, int has_d) {
+  MAT2_ALIGN(64) float ax_stack[MATMUL_GEMV_AX_BLOCK];
+  for (uint32_t pc = 0; pc < k; pc += MATMUL_GEMV_AX_BLOCK) {
+    uint32_t kc =
+        (k - pc < MATMUL_GEMV_AX_BLOCK) ? (k - pc) : MATMUL_GEMV_AX_BLOCK;
+    mat2GemmPrepScaledVec(a + (size_t)pc * a_col_stride, a_col_stride, kc,
+                          alpha, ax_stack);
+    arch->row_gemv_cm(ax_stack, b + pc, b_col_stride, c, c_col_stride, d,
+                      d_col_stride, n, kc, beta, has_d, pc > 0u);
+  }
+}
+
+void mat2GemmRowGemvInline(const Mat2GemmArch *arch, const float *a,
+                           uint32_t a_col_stride, const float *b,
+                           uint32_t b_row_stride, uint32_t b_col_stride,
+                           float *c, uint32_t c_col_stride, const float *d,
+                           uint32_t d_col_stride, uint32_t n, uint32_t k,
+                           float alpha, float beta, int has_d) {
+  if (n == 0 || k == 0)
+    return;
+  if (n == 1u && k == 1u) {
+    float val = (alpha * a[0]) * b[0];
+    c[0] = has_d ? (val + beta * d[0]) : val;
+    return;
+  }
+
+  const int g2_ok = (k > 1u && b_row_stride == 1u);
+  const int g1_ok = (n > 1u && b_col_stride == 1u);
+
+  if (g2_ok && (!g1_ok || k >= n)) {
+    if (a_col_stride == 1u && alpha == 1.0f) {
+      arch->row_gemv_cm(a, b, b_col_stride, c, c_col_stride, d, d_col_stride, n,
+                        k, beta, has_d, 0);
+    } else {
+      gemv_colmajor_scaled_inline(arch, a, a_col_stride, b, b_col_stride, c,
+                                  c_col_stride, d, d_col_stride, n, k, alpha,
+                                  beta, has_d);
+    }
+    return;
+  }
+
+  if (g1_ok) {
+    arch->row_gemv_rm(a, a_col_stride, b, b_row_stride, c, c_col_stride, d,
+                      d_col_stride, n, k, alpha, beta, has_d);
+    return;
+  }
+
+  mat2GemmRowGemvStrided(a, a_col_stride, b, b_row_stride, b_col_stride, c,
+                         c_col_stride, d, d_col_stride, n, k, alpha, beta,
+                         has_d);
+}
+
 #if !MAT2_HAVE_NEON && !MAT2_HAVE_AVX2_STATIC
 void mat2GemmUkernelScalar4x8(uint32_t kc, const float *restrict pa,
                               const float *restrict pb, float *c,
@@ -190,29 +317,285 @@ void mat2GemmUkernelScalar4x8(uint32_t kc, const float *restrict pa,
                            d_row_stride, d_col_stride, mr, nr, beta, has_d,
                            accumulate);
 }
+
+void mat2GemmRowGemvRowMajorScalar(const float *a, uint32_t a_col_stride,
+                                   const float *b, uint32_t b_row_stride,
+                                   float *c, uint32_t c_col_stride,
+                                   const float *d, uint32_t d_col_stride,
+                                   uint32_t n, uint32_t k, float alpha,
+                                   float beta, int has_d) {
+  if (n == 0 || k == 0)
+    return;
+
+  MAT2_ALIGN(64) float acc[MATMUL_GEMV_ROWMAJOR_STRIP];
+  const size_t b_rs = (size_t)b_row_stride;
+
+  for (uint32_t j0 = 0; j0 < n; j0 += MATMUL_GEMV_ROWMAJOR_STRIP) {
+    uint32_t len = (n - j0 < MATMUL_GEMV_ROWMAJOR_STRIP)
+                       ? (n - j0)
+                       : MATMUL_GEMV_ROWMAJOR_STRIP;
+    memset(acc, 0, (size_t)len * sizeof(float));
+
+    const float *b_strip = b + j0;
+    uint32_t kk = 0;
+    for (; kk + 4u <= k; kk += 4u) {
+      const float a0 = alpha * a[(size_t)(kk + 0u) * a_col_stride];
+      const float a1 = alpha * a[(size_t)(kk + 1u) * a_col_stride];
+      const float a2 = alpha * a[(size_t)(kk + 2u) * a_col_stride];
+      const float a3 = alpha * a[(size_t)(kk + 3u) * a_col_stride];
+      const float *r0 = b_strip + (size_t)kk * b_rs;
+      const float *r1 = r0 + b_rs;
+      const float *r2 = r1 + b_rs;
+      const float *r3 = r2 + b_rs;
+
+      uint32_t j = 0;
+      for (; j + 8u <= len; j += 8u) {
+        for (uint32_t u = 0; u < 8u; ++u)
+          acc[j + u] +=
+              a0 * r0[j + u] + a1 * r1[j + u] + a2 * r2[j + u] + a3 * r3[j + u];
+      }
+      for (; j < len; ++j)
+        acc[j] += a0 * r0[j] + a1 * r1[j] + a2 * r2[j] + a3 * r3[j];
+    }
+    for (; kk < k; ++kk) {
+      const float ak = alpha * a[(size_t)kk * a_col_stride];
+      const float *rk = b_strip + (size_t)kk * b_rs;
+      for (uint32_t j = 0; j < len; ++j)
+        acc[j] += ak * rk[j];
+    }
+
+    float *c_dst = c + (size_t)j0 * c_col_stride;
+    if (c_col_stride == 1u && !has_d) {
+      memcpy(c_dst, acc, (size_t)len * sizeof(float));
+    } else if (c_col_stride == 1u && has_d && d_col_stride == 1u) {
+      const float *d_src = d + j0;
+      for (uint32_t j = 0; j < len; ++j)
+        c_dst[j] = acc[j] + beta * d_src[j];
+    } else if (has_d) {
+      const float *d_src = d + (size_t)j0 * d_col_stride;
+      for (uint32_t j = 0; j < len; ++j)
+        c_dst[(size_t)j * c_col_stride] =
+            acc[j] + beta * d_src[(size_t)j * d_col_stride];
+    } else {
+      for (uint32_t j = 0; j < len; ++j)
+        c_dst[(size_t)j * c_col_stride] = acc[j];
+    }
+  }
+}
+
+void mat2GemmRowGemvColMajorScalar(const float *ax, const float *b,
+                                   uint32_t b_col_stride, float *c,
+                                   uint32_t c_col_stride, const float *d,
+                                   uint32_t d_col_stride, uint32_t n,
+                                   uint32_t kc, float beta, int has_d,
+                                   int accumulate) {
+  if (n == 0 || kc == 0)
+    return;
+
+  const size_t b_cs = (size_t)b_col_stride;
+  uint32_t j = 0;
+  for (; j + 4u <= n; j += 4u) {
+    const float *b0 = b + (size_t)(j + 0u) * b_cs;
+    const float *b1 = b + (size_t)(j + 1u) * b_cs;
+    const float *b2 = b + (size_t)(j + 2u) * b_cs;
+    const float *b3 = b + (size_t)(j + 3u) * b_cs;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint32_t kk = 0; kk < kc; ++kk) {
+      const float x = ax[kk];
+      s0 += x * b0[kk];
+      s1 += x * b1[kk];
+      s2 += x * b2[kk];
+      s3 += x * b3[kk];
+    }
+    if (accumulate) {
+      c[(size_t)(j + 0u) * c_col_stride] += s0;
+      c[(size_t)(j + 1u) * c_col_stride] += s1;
+      c[(size_t)(j + 2u) * c_col_stride] += s2;
+      c[(size_t)(j + 3u) * c_col_stride] += s3;
+    } else if (has_d) {
+      c[(size_t)(j + 0u) * c_col_stride] =
+          s0 + beta * d[(size_t)(j + 0u) * d_col_stride];
+      c[(size_t)(j + 1u) * c_col_stride] =
+          s1 + beta * d[(size_t)(j + 1u) * d_col_stride];
+      c[(size_t)(j + 2u) * c_col_stride] =
+          s2 + beta * d[(size_t)(j + 2u) * d_col_stride];
+      c[(size_t)(j + 3u) * c_col_stride] =
+          s3 + beta * d[(size_t)(j + 3u) * d_col_stride];
+    } else {
+      c[(size_t)(j + 0u) * c_col_stride] = s0;
+      c[(size_t)(j + 1u) * c_col_stride] = s1;
+      c[(size_t)(j + 2u) * c_col_stride] = s2;
+      c[(size_t)(j + 3u) * c_col_stride] = s3;
+    }
+  }
+  for (; j < n; ++j) {
+    const float *bj = b + (size_t)j * b_cs;
+    float sum = 0.0f;
+    for (uint32_t kk = 0; kk < kc; ++kk)
+      sum += ax[kk] * bj[kk];
+    if (accumulate)
+      c[(size_t)j * c_col_stride] += sum;
+    else if (has_d)
+      c[(size_t)j * c_col_stride] = sum + beta * d[(size_t)j * d_col_stride];
+    else
+      c[(size_t)j * c_col_stride] = sum;
+  }
+}
+
+void mat2GemmTinyScalar(const float *a, uint32_t a_row_stride,
+                        uint32_t a_col_stride, const float *b,
+                        uint32_t b_row_stride, uint32_t b_col_stride, float *c,
+                        uint32_t c_row_stride, uint32_t c_col_stride,
+                        const float *d, uint32_t d_row_stride,
+                        uint32_t d_col_stride, uint32_t m, uint32_t n,
+                        uint32_t k, float alpha, float beta, int has_d) {
+  // T1: contiguous row-major A & B (a_col_stride unused when k == 1).
+  if ((k == 1u || a_col_stride == 1u) && b_col_stride == 1u) {
+    MAT2_ALIGN(64) float acc[64];
+    for (uint32_t i = 0; i < m; ++i) {
+      const float *a_row = a + (size_t)i * a_row_stride;
+      float *c_row = c + (size_t)i * c_row_stride;
+      const float *d_row = has_d ? (d + (size_t)i * d_row_stride) : NULL;
+      for (uint32_t j0 = 0; j0 < n; j0 += 64u) {
+        uint32_t len = (n - j0 < 64u) ? (n - j0) : 64u;
+        const float a0 = alpha * a_row[0];
+        const float *b0 = b + j0;
+        for (uint32_t j = 0; j < len; ++j)
+          acc[j] = a0 * b0[j];
+        for (uint32_t kk = 1u; kk < k; ++kk) {
+          const float ak = alpha * a_row[kk];
+          const float *bk = b + (size_t)kk * b_row_stride + j0;
+          for (uint32_t j = 0; j < len; ++j)
+            acc[j] += ak * bk[j];
+        }
+        if (c_col_stride == 1u && !has_d) {
+          memcpy(c_row + j0, acc, (size_t)len * sizeof(float));
+        } else if (c_col_stride == 1u && has_d && d_col_stride == 1u) {
+          for (uint32_t j = 0; j < len; ++j)
+            c_row[j0 + j] = acc[j] + beta * d_row[j0 + j];
+        } else if (has_d) {
+          for (uint32_t j = 0; j < len; ++j)
+            c_row[(size_t)(j0 + j) * c_col_stride] =
+                acc[j] + beta * d_row[(size_t)(j0 + j) * d_col_stride];
+        } else {
+          for (uint32_t j = 0; j < len; ++j)
+            c_row[(size_t)(j0 + j) * c_col_stride] = acc[j];
+        }
+      }
+    }
+    return;
+  }
+
+  // T2: A * B^T (both contiguous along K).
+  if (k > 1u && a_col_stride == 1u && b_row_stride == 1u) {
+    const size_t b_cs = (size_t)b_col_stride;
+    for (uint32_t i = 0; i < m; ++i) {
+      const float *a_row = a + (size_t)i * a_row_stride;
+      float *c_row = c + (size_t)i * c_row_stride;
+      const float *d_row = has_d ? (d + (size_t)i * d_row_stride) : NULL;
+      uint32_t j = 0;
+      for (; j + 4u <= n; j += 4u) {
+        const float *b0 = b + (size_t)(j + 0u) * b_cs;
+        const float *b1 = b + (size_t)(j + 1u) * b_cs;
+        const float *b2 = b + (size_t)(j + 2u) * b_cs;
+        const float *b3 = b + (size_t)(j + 3u) * b_cs;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (uint32_t kk = 0; kk < k; ++kk) {
+          const float x = alpha * a_row[kk];
+          s0 += x * b0[kk];
+          s1 += x * b1[kk];
+          s2 += x * b2[kk];
+          s3 += x * b3[kk];
+        }
+        if (has_d) {
+          c_row[(size_t)(j + 0u) * c_col_stride] =
+              s0 + beta * d_row[(size_t)(j + 0u) * d_col_stride];
+          c_row[(size_t)(j + 1u) * c_col_stride] =
+              s1 + beta * d_row[(size_t)(j + 1u) * d_col_stride];
+          c_row[(size_t)(j + 2u) * c_col_stride] =
+              s2 + beta * d_row[(size_t)(j + 2u) * d_col_stride];
+          c_row[(size_t)(j + 3u) * c_col_stride] =
+              s3 + beta * d_row[(size_t)(j + 3u) * d_col_stride];
+        } else {
+          c_row[(size_t)(j + 0u) * c_col_stride] = s0;
+          c_row[(size_t)(j + 1u) * c_col_stride] = s1;
+          c_row[(size_t)(j + 2u) * c_col_stride] = s2;
+          c_row[(size_t)(j + 3u) * c_col_stride] = s3;
+        }
+      }
+      for (; j < n; ++j) {
+        const float *bj = b + (size_t)j * b_cs;
+        float sum = 0.0f;
+        for (uint32_t kk = 0; kk < k; ++kk)
+          sum += (alpha * a_row[kk]) * bj[kk];
+        if (has_d)
+          c_row[(size_t)j * c_col_stride] =
+              sum + beta * d_row[(size_t)j * d_col_stride];
+        else
+          c_row[(size_t)j * c_col_stride] = sum;
+      }
+    }
+    return;
+  }
+
+  // T3: general strided fallback.
+  mat2GemmTinyGeneric(a, a_row_stride, a_col_stride, b, b_row_stride,
+                      b_col_stride, c, c_row_stride, c_col_stride, d,
+                      d_row_stride, d_col_stride, m, n, k, alpha, beta, has_d);
+}
 #endif
 
 Mat2GemmArch mat2GemmSelectArch(void) {
 #if MAT2_HAVE_NEON
-  Mat2GemmArch arch = {8u, 12u, mat2GemmPackANeon8, mat2GemmPackBNeon12,
-                       mat2GemmUkernelNeon8x12};
+  Mat2GemmArch arch = {8u,
+                       12u,
+                       mat2GemmPackANeon8,
+                       mat2GemmPackBNeon12,
+                       mat2GemmUkernelNeon8x12,
+                       mat2GemmRowGemvRowMajorNeon,
+                       mat2GemmRowGemvColMajorNeon,
+                       mat2GemmTinyNeon};
   return arch;
 #elif MAT2_HAVE_AVX2_STATIC
-  Mat2GemmArch arch = {6u, 16u, mat2GemmPackAAvx2_6, mat2GemmPackBAvx2_16,
-                       mat2GemmUkernelAvx2_6x16};
+  Mat2GemmArch arch = {6u,
+                       16u,
+                       mat2GemmPackAAvx2_6,
+                       mat2GemmPackBAvx2_16,
+                       mat2GemmUkernelAvx2_6x16,
+                       mat2GemmRowGemvRowMajorAvx2,
+                       mat2GemmRowGemvColMajorAvx2,
+                       mat2GemmTinyAvx2};
   return arch;
 #elif MAT2_HAVE_AVX2_RUNTIME
   if (mat2_cpu_has_avx2_fma()) {
-    Mat2GemmArch arch = {6u, 16u, mat2GemmPackAAvx2_6, mat2GemmPackBAvx2_16,
-                         mat2GemmUkernelAvx2_6x16};
+    Mat2GemmArch arch = {6u,
+                         16u,
+                         mat2GemmPackAAvx2_6,
+                         mat2GemmPackBAvx2_16,
+                         mat2GemmUkernelAvx2_6x16,
+                         mat2GemmRowGemvRowMajorAvx2,
+                         mat2GemmRowGemvColMajorAvx2,
+                         mat2GemmTinyAvx2};
     return arch;
   }
-  Mat2GemmArch arch = {4u, 8u, mat2GemmPackAGeneric, mat2GemmPackBGeneric,
-                       mat2GemmUkernelScalar4x8};
+  Mat2GemmArch arch = {4u,
+                       8u,
+                       mat2GemmPackAGeneric,
+                       mat2GemmPackBGeneric,
+                       mat2GemmUkernelScalar4x8,
+                       mat2GemmRowGemvRowMajorScalar,
+                       mat2GemmRowGemvColMajorScalar,
+                       mat2GemmTinyScalar};
   return arch;
 #else
-  Mat2GemmArch arch = {4u, 8u, mat2GemmPackAGeneric, mat2GemmPackBGeneric,
-                       mat2GemmUkernelScalar4x8};
+  Mat2GemmArch arch = {4u,
+                       8u,
+                       mat2GemmPackAGeneric,
+                       mat2GemmPackBGeneric,
+                       mat2GemmUkernelScalar4x8,
+                       mat2GemmRowGemvRowMajorScalar,
+                       mat2GemmRowGemvColMajorScalar,
+                       mat2GemmTinyScalar};
   return arch;
 #endif
 }

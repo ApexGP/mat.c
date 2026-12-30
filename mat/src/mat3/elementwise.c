@@ -175,6 +175,299 @@ void addMat3InPlace(Mat3 *A, const Mat3 *B) {
                           &ctx);
 }
 
+// =============================== C = A - B ==================================
+
+static void sub3FlatRows(void *context, uint32_t r0, uint32_t r1) {
+  const Add3Context *ctx = (const Add3Context *)context;
+  const Mat3 *C = ctx->C;
+  const Mat3 *A = ctx->A;
+  const Mat3 *B = ctx->B;
+  const uint32_t M = ctx->M;
+  const uint32_t N = ctx->N;
+
+  if (ctx->packed) {
+    mat2EwSubContiguous(C->data, A->data, B->data, N, r0, r1, N, N, N,
+                        ctx->use_nt);
+    return;
+  }
+
+  const int contig =
+      (C->col_stride == 1 && A->col_stride == 1 && B->col_stride == 1);
+
+  uint32_t r = r0;
+  while (r < r1) {
+    uint32_t b = r / M;
+    uint32_t i0 = r % M;
+    uint32_t i1 = i0 + (r1 - r);
+    if (i1 > M)
+      i1 = M;
+
+    float *c_base = C->data + (size_t)b * C->batch_stride;
+    const float *a_base =
+        A->data + (A->batch == 1 ? 0 : (size_t)b * A->batch_stride);
+    const float *b_base =
+        B->data + (B->batch == 1 ? 0 : (size_t)b * B->batch_stride);
+
+    if (contig) {
+      mat2EwSubContiguous(c_base, a_base, b_base, N, i0, i1, C->row_stride,
+                          A->row_stride, B->row_stride, ctx->use_nt);
+    } else {
+      mat2EwSubStrided(c_base, a_base, b_base, N, i0, i1, C->row_stride,
+                       C->col_stride, A->row_stride, A->col_stride,
+                       B->row_stride, B->col_stride);
+    }
+    r += (i1 - i0);
+  }
+}
+
+void subtractMat3(Mat3 *C, const Mat3 *A, const Mat3 *B) {
+  assert(C != NULL && A != NULL && B != NULL);
+  assert(A->rows == C->rows && A->cols == C->cols);
+  assert(B->rows == C->rows && B->cols == C->cols);
+  assert(A->batch == C->batch || A->batch == 1u);
+  assert(B->batch == C->batch || B->batch == 1u);
+  if (C->batch == 0 || C->rows == 0 || C->cols == 0)
+    return;
+  uint64_t total_rows = (uint64_t)C->batch * C->rows;
+  if (total_rows > UINT32_MAX) {
+    for (uint32_t b = 0; b < C->batch; ++b) {
+      Mat2 cs = sliceMat3(C, b);
+      Mat2 as = sliceMat3(A, A->batch == 1 ? 0 : b);
+      Mat2 bs = sliceMat3(B, B->batch == 1 ? 0 : b);
+      subtractMat2(&cs, &as, &bs);
+    }
+    return;
+  }
+  const uint32_t batch = C->batch;
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const int packed = mat3IsPacked(C, batch, M, N) &&
+                     mat3IsPacked(A, batch, M, N) &&
+                     mat3IsPacked(B, batch, M, N);
+  const uint64_t total_work = total_rows * (uint64_t)N;
+  const uint64_t slice_elems = (uint64_t)M * (uint64_t)N;
+  const int use_nt = (packed || slice_elems >= MAT2_EW_SLICE_NT_MIN_ELEMS)
+                         ? mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK)
+                         : 0;
+  const uint32_t min_chunk = N >= 128u ? 1u : 16u;
+  Add3Context ctx = {C, A, B, M, N, packed, use_nt};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
+                          MAT2_ELEMENTWISE_THREAD_MIN_WORK, sub3FlatRows, &ctx);
+}
+
+// ================================ A -= B ====================================
+
+static void sub3InPlaceFlatRows(void *context, uint32_t r0, uint32_t r1) {
+  const Add3InPlaceContext *ctx = (const Add3InPlaceContext *)context;
+  const Mat3 *A = ctx->A;
+  const Mat3 *B = ctx->B;
+  const uint32_t M = ctx->M;
+  const uint32_t N = ctx->N;
+
+  if (ctx->packed) {
+    mat2EwSubInPlaceContiguous(A->data, B->data, N, r0, r1, N, N);
+    return;
+  }
+
+  const int contig = (A->col_stride == 1 && B->col_stride == 1);
+
+  uint32_t r = r0;
+  while (r < r1) {
+    uint32_t b = r / M;
+    uint32_t i0 = r % M;
+    uint32_t i1 = i0 + (r1 - r);
+    if (i1 > M)
+      i1 = M;
+
+    float *a_base = A->data + (size_t)b * A->batch_stride;
+    const float *b_base =
+        B->data + (B->batch == 1 ? 0 : (size_t)b * B->batch_stride);
+
+    if (contig) {
+      mat2EwSubInPlaceContiguous(a_base, b_base, N, i0, i1, A->row_stride,
+                                 B->row_stride);
+    } else {
+      mat2EwSubInPlaceStrided(a_base, b_base, N, i0, i1, A->row_stride,
+                              A->col_stride, B->row_stride, B->col_stride);
+    }
+    r += (i1 - i0);
+  }
+}
+
+void subtractMat3InPlace(Mat3 *A, const Mat3 *B) {
+  assert(A != NULL && B != NULL);
+  assert(A->rows == B->rows && A->cols == B->cols);
+  assert(B->batch == A->batch || B->batch == 1u);
+  if (A->batch == 0 || A->rows == 0 || A->cols == 0)
+    return;
+  uint64_t total_rows = (uint64_t)A->batch * A->rows;
+  if (total_rows > UINT32_MAX) {
+    for (uint32_t b = 0; b < A->batch; ++b) {
+      Mat2 as = sliceMat3(A, b);
+      Mat2 bs = sliceMat3(B, B->batch == 1 ? 0 : b);
+      subtractMat2InPlace(&as, &bs);
+    }
+    return;
+  }
+  const uint32_t batch = A->batch;
+  const uint32_t M = A->rows;
+  const uint32_t N = A->cols;
+  const int packed =
+      mat3IsPacked(A, batch, M, N) && mat3IsPacked(B, batch, M, N);
+  const uint32_t min_chunk = N >= 128u ? 1u : 16u;
+  Add3InPlaceContext ctx = {A, B, M, N, packed};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_rows * N,
+                          MAT2_ELEMENTWISE_THREAD_MIN_WORK, sub3InPlaceFlatRows,
+                          &ctx);
+}
+
+// =============================== C = A * B ==================================
+
+static void mulElem3FlatRows(void *context, uint32_t r0, uint32_t r1) {
+  const Add3Context *ctx = (const Add3Context *)context;
+  const Mat3 *C = ctx->C;
+  const Mat3 *A = ctx->A;
+  const Mat3 *B = ctx->B;
+  const uint32_t M = ctx->M;
+  const uint32_t N = ctx->N;
+
+  if (ctx->packed) {
+    mat2EwMulContiguous(C->data, A->data, B->data, N, r0, r1, N, N, N,
+                        ctx->use_nt);
+    return;
+  }
+
+  const int contig =
+      (C->col_stride == 1 && A->col_stride == 1 && B->col_stride == 1);
+
+  uint32_t r = r0;
+  while (r < r1) {
+    uint32_t b = r / M;
+    uint32_t i0 = r % M;
+    uint32_t i1 = i0 + (r1 - r);
+    if (i1 > M)
+      i1 = M;
+
+    float *c_base = C->data + (size_t)b * C->batch_stride;
+    const float *a_base =
+        A->data + (A->batch == 1 ? 0 : (size_t)b * A->batch_stride);
+    const float *b_base =
+        B->data + (B->batch == 1 ? 0 : (size_t)b * B->batch_stride);
+
+    if (contig) {
+      mat2EwMulContiguous(c_base, a_base, b_base, N, i0, i1, C->row_stride,
+                          A->row_stride, B->row_stride, ctx->use_nt);
+    } else {
+      mat2EwMulStrided(c_base, a_base, b_base, N, i0, i1, C->row_stride,
+                       C->col_stride, A->row_stride, A->col_stride,
+                       B->row_stride, B->col_stride);
+    }
+    r += (i1 - i0);
+  }
+}
+
+void mulElemMat3(Mat3 *C, const Mat3 *A, const Mat3 *B) {
+  assert(C != NULL && A != NULL && B != NULL);
+  assert(A->rows == C->rows && A->cols == C->cols);
+  assert(B->rows == C->rows && B->cols == C->cols);
+  assert(A->batch == C->batch || A->batch == 1u);
+  assert(B->batch == C->batch || B->batch == 1u);
+  if (C->batch == 0 || C->rows == 0 || C->cols == 0)
+    return;
+  uint64_t total_rows = (uint64_t)C->batch * C->rows;
+  if (total_rows > UINT32_MAX) {
+    for (uint32_t b = 0; b < C->batch; ++b) {
+      Mat2 cs = sliceMat3(C, b);
+      Mat2 as = sliceMat3(A, A->batch == 1 ? 0 : b);
+      Mat2 bs = sliceMat3(B, B->batch == 1 ? 0 : b);
+      mulElemMat2(&cs, &as, &bs);
+    }
+    return;
+  }
+  const uint32_t batch = C->batch;
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const int packed = mat3IsPacked(C, batch, M, N) &&
+                     mat3IsPacked(A, batch, M, N) &&
+                     mat3IsPacked(B, batch, M, N);
+  const uint64_t total_work = total_rows * (uint64_t)N;
+  const uint64_t slice_elems = (uint64_t)M * (uint64_t)N;
+  const int use_nt = (packed || slice_elems >= MAT2_EW_SLICE_NT_MIN_ELEMS)
+                         ? mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK)
+                         : 0;
+  const uint32_t min_chunk = N >= 128u ? 1u : 16u;
+  Add3Context ctx = {C, A, B, M, N, packed, use_nt};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_work,
+                          MAT2_ELEMENTWISE_THREAD_MIN_WORK, mulElem3FlatRows,
+                          &ctx);
+}
+
+// ================================ A *= B ====================================
+
+static void mulElem3InPlaceFlatRows(void *context, uint32_t r0, uint32_t r1) {
+  const Add3InPlaceContext *ctx = (const Add3InPlaceContext *)context;
+  const Mat3 *A = ctx->A;
+  const Mat3 *B = ctx->B;
+  const uint32_t M = ctx->M;
+  const uint32_t N = ctx->N;
+
+  if (ctx->packed) {
+    mat2EwMulInPlaceContiguous(A->data, B->data, N, r0, r1, N, N);
+    return;
+  }
+
+  const int contig = (A->col_stride == 1 && B->col_stride == 1);
+
+  uint32_t r = r0;
+  while (r < r1) {
+    uint32_t b = r / M;
+    uint32_t i0 = r % M;
+    uint32_t i1 = i0 + (r1 - r);
+    if (i1 > M)
+      i1 = M;
+
+    float *a_base = A->data + (size_t)b * A->batch_stride;
+    const float *b_base =
+        B->data + (B->batch == 1 ? 0 : (size_t)b * B->batch_stride);
+
+    if (contig) {
+      mat2EwMulInPlaceContiguous(a_base, b_base, N, i0, i1, A->row_stride,
+                                 B->row_stride);
+    } else {
+      mat2EwMulInPlaceStrided(a_base, b_base, N, i0, i1, A->row_stride,
+                              A->col_stride, B->row_stride, B->col_stride);
+    }
+    r += (i1 - i0);
+  }
+}
+
+void mulElemMat3InPlace(Mat3 *A, const Mat3 *B) {
+  assert(A != NULL && B != NULL);
+  assert(A->rows == B->rows && A->cols == B->cols);
+  assert(B->batch == A->batch || B->batch == 1u);
+  if (A->batch == 0 || A->rows == 0 || A->cols == 0)
+    return;
+  uint64_t total_rows = (uint64_t)A->batch * A->rows;
+  if (total_rows > UINT32_MAX) {
+    for (uint32_t b = 0; b < A->batch; ++b) {
+      Mat2 as = sliceMat3(A, b);
+      Mat2 bs = sliceMat3(B, B->batch == 1 ? 0 : b);
+      mulElemMat2InPlace(&as, &bs);
+    }
+    return;
+  }
+  const uint32_t batch = A->batch;
+  const uint32_t M = A->rows;
+  const uint32_t N = A->cols;
+  const int packed =
+      mat3IsPacked(A, batch, M, N) && mat3IsPacked(B, batch, M, N);
+  const uint32_t min_chunk = N >= 128u ? 1u : 16u;
+  Add3InPlaceContext ctx = {A, B, M, N, packed};
+  mat2ParallelRowsChunked((uint32_t)total_rows, min_chunk, total_rows * N,
+                          MAT2_ELEMENTWISE_THREAD_MIN_WORK,
+                          mulElem3InPlaceFlatRows, &ctx);
+}
+
 // ============================= Y += alpha * X ===============================
 
 typedef struct {

@@ -155,31 +155,180 @@ void mat2Scale(Mat2 *C, const Mat2 *D, float beta) {
                           &range);
 }
 
-// ============================== GEMM driver =================================
+// ============================ pack-free GEMV ================================
 
-static void gemmMat2Impl(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
-                         const Mat2 *D, float beta) {
-  assert(C != NULL && A != NULL && B != NULL);
-  assert(A->rows == C->rows && B->cols == C->cols && A->cols == B->rows);
-  assert(D == NULL || beta == 0.0f ||
-         (D->rows == C->rows && D->cols == C->cols));
+typedef struct {
+  const float *a;
+  const float *b;
+  float *c;
+  const float *d;
+  uint32_t a_col_stride;
+  uint32_t b_row_stride;
+  uint32_t b_col_stride;
+  uint32_t c_col_stride;
+  uint32_t d_col_stride;
+  uint32_t k;
+  float alpha;
+  float beta;
+  int has_d;
+  int accumulate;
+  Mat2GemmArch arch;
+} RowGemvRangeCtx;
 
-  const uint32_t M = C->rows;
-  const uint32_t N = C->cols;
-  const uint32_t K = A->cols;
+static void gemv_rowmajor_range(void *context, uint32_t n0, uint32_t n1) {
+  const RowGemvRangeCtx *ctx = (const RowGemvRangeCtx *)context;
+  ctx->arch.row_gemv_rm(
+      ctx->a, ctx->a_col_stride, ctx->b + n0, ctx->b_row_stride,
+      ctx->c + (size_t)n0 * ctx->c_col_stride, ctx->c_col_stride,
+      ctx->has_d ? (ctx->d + (size_t)n0 * ctx->d_col_stride) : NULL,
+      ctx->d_col_stride, n1 - n0, ctx->k, ctx->alpha, ctx->beta, ctx->has_d);
+}
 
-  if (M == 0 || N == 0)
-    return;
-  if (alpha == 0.0f || K == 0) {
-    if (beta == 0.0f || !D)
-      mat2Clear(C);
-    else
-      mat2Scale(C, D, beta);
+static void gemv_colmajor_range(void *context, uint32_t n0, uint32_t n1) {
+  const RowGemvRangeCtx *ctx = (const RowGemvRangeCtx *)context;
+  ctx->arch.row_gemv_cm(
+      ctx->a, ctx->b + (size_t)n0 * ctx->b_col_stride, ctx->b_col_stride,
+      ctx->c + (size_t)n0 * ctx->c_col_stride, ctx->c_col_stride,
+      ctx->has_d ? (ctx->d + (size_t)n0 * ctx->d_col_stride) : NULL,
+      ctx->d_col_stride, n1 - n0, ctx->k, ctx->beta, ctx->has_d,
+      ctx->accumulate);
+}
+
+static void gemv_strided_range(void *context, uint32_t n0, uint32_t n1) {
+  const RowGemvRangeCtx *ctx = (const RowGemvRangeCtx *)context;
+  mat2GemmRowGemvStrided(
+      ctx->a, ctx->a_col_stride, ctx->b + (size_t)n0 * ctx->b_col_stride,
+      ctx->b_row_stride, ctx->b_col_stride,
+      ctx->c + (size_t)n0 * ctx->c_col_stride, ctx->c_col_stride,
+      ctx->has_d ? (ctx->d + (size_t)n0 * ctx->d_col_stride) : NULL,
+      ctx->d_col_stride, n1 - n0, ctx->k, ctx->alpha, ctx->beta, ctx->has_d);
+}
+
+// Kept out-of-line so the 16 KB ax_stack buffer is never pushed onto the stack
+// of zero-copy GEMV or packed GEMM calls.
+static MAT2_NOINLINE void gemv_colmajor_scaled_parallel(
+    const Mat2GemmArch *arch, const float *a, uint32_t a_col_stride,
+    const float *b, uint32_t b_col_stride, float *c, uint32_t c_col_stride,
+    const float *d, uint32_t d_col_stride, uint32_t N, uint32_t K, float alpha,
+    float beta, int has_d) {
+  MAT2_ALIGN(64) float ax_stack[MATMUL_GEMV_AX_BLOCK];
+  for (uint32_t pc = 0; pc < K; pc += MATMUL_GEMV_AX_BLOCK) {
+    uint32_t kc =
+        (K - pc < MATMUL_GEMV_AX_BLOCK) ? (K - pc) : MATMUL_GEMV_AX_BLOCK;
+    mat2GemmPrepScaledVec(a + (size_t)pc * a_col_stride, a_col_stride, kc,
+                          alpha, ax_stack);
+    RowGemvRangeCtx ctx = {
+        ax_stack,     b + pc,       c,  d,    1u,   1u,    b_col_stride,
+        c_col_stride, d_col_stride, kc, 1.0f, beta, has_d, pc > 0u,
+        *arch,
+    };
+    mat2ParallelRowsChunked(N, 4u, (uint64_t)kc * (uint64_t)N,
+                            MATMUL_GEMV_THREAD_MIN_WORK, gemv_colmajor_range,
+                            &ctx);
+  }
+}
+
+static void gemv_row_mat2(const Mat2GemmArch *arch, const float *a,
+                          uint32_t a_col_stride, const float *b,
+                          uint32_t b_row_stride, uint32_t b_col_stride,
+                          float *c, uint32_t c_col_stride, const float *d,
+                          uint32_t d_col_stride, uint32_t N, uint32_t K,
+                          float alpha, float beta, int has_d) {
+  const uint64_t work = (uint64_t)K * (uint64_t)N;
+  if (work < MATMUL_GEMV_THREAD_MIN_WORK || N < 2u) {
+    mat2GemmRowGemvInline(arch, a, a_col_stride, b, b_row_stride, b_col_stride,
+                          c, c_col_stride, d, d_col_stride, N, K, alpha, beta,
+                          has_d);
     return;
   }
 
-  const int has_d = (D != NULL && beta != 0.0f);
-  const Mat2GemmArch arch = mat2GemmSelectArch();
+  const int g2_ok = (K > 1u && b_row_stride == 1u);
+  const int g1_ok = (N > 1u && b_col_stride == 1u);
+
+  if (g2_ok && (!g1_ok || K >= N)) {
+    if (a_col_stride == 1u && alpha == 1.0f) {
+      RowGemvRangeCtx ctx = {
+          a,
+          b,
+          c,
+          d,
+          1u,
+          1u,
+          b_col_stride,
+          c_col_stride,
+          d_col_stride,
+          K,
+          1.0f,
+          beta,
+          has_d,
+          0,
+          *arch,
+      };
+      mat2ParallelRowsChunked(N, 4u, work, MATMUL_GEMV_THREAD_MIN_WORK,
+                              gemv_colmajor_range, &ctx);
+    } else {
+      gemv_colmajor_scaled_parallel(arch, a, a_col_stride, b, b_col_stride, c,
+                                    c_col_stride, d, d_col_stride, N, K, alpha,
+                                    beta, has_d);
+    }
+    return;
+  }
+
+  if (g1_ok) {
+    RowGemvRangeCtx ctx = {
+        a,
+        b,
+        c,
+        d,
+        a_col_stride,
+        b_row_stride,
+        1u,
+        c_col_stride,
+        d_col_stride,
+        K,
+        alpha,
+        beta,
+        has_d,
+        0,
+        *arch,
+    };
+    mat2ParallelRowsChunked(N, 64u, work, MATMUL_GEMV_THREAD_MIN_WORK,
+                            gemv_rowmajor_range, &ctx);
+    return;
+  }
+
+  RowGemvRangeCtx ctx = {
+      a,
+      b,
+      c,
+      d,
+      a_col_stride,
+      b_row_stride,
+      b_col_stride,
+      c_col_stride,
+      d_col_stride,
+      K,
+      alpha,
+      beta,
+      has_d,
+      0,
+      *arch,
+  };
+  mat2ParallelRowsChunked(N, 16u, work, MATMUL_GEMV_THREAD_MIN_WORK,
+                          gemv_strided_range, &ctx);
+}
+
+// ============================== GEMM driver =================================
+
+// Kept out-of-line so the 16 KB stack_pack_b buffer (and Windows __chkstk
+// probe) is never allocated on the Tiny GEMM or pack-free GEMV fast paths.
+static MAT2_NOINLINE void gemm_mat2_packed(Mat2 *C, const Mat2 *A,
+                                           const Mat2 *B, float alpha,
+                                           const Mat2 *D, float beta, int has_d,
+                                           Mat2GemmArch arch) {
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const uint32_t K = A->cols;
   const uint32_t MR = arch.mr;
   const uint32_t NR = arch.nr;
 
@@ -225,6 +374,60 @@ static void gemmMat2Impl(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
   }
 
   mat2GemmReleasePackB(&pb_scratch);
+}
+
+static void gemmMat2Impl(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
+                         const Mat2 *D, float beta) {
+  assert(C != NULL && A != NULL && B != NULL);
+  assert(A->rows == C->rows && B->cols == C->cols && A->cols == B->rows);
+  assert(D == NULL || beta == 0.0f ||
+         (D->rows == C->rows && D->cols == C->cols));
+
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const uint32_t K = A->cols;
+
+  if (M == 0 || N == 0)
+    return;
+  if (alpha == 0.0f || K == 0) {
+    if (beta == 0.0f || !D)
+      mat2Clear(C);
+    else
+      mat2Scale(C, D, beta);
+    return;
+  }
+
+  const int has_d = (D != NULL && beta != 0.0f);
+  const Mat2GemmArch arch = mat2GemmSelectArch();
+
+  // Pack-free Row-GEMV fast path (M == 1).
+  if (M == 1u) {
+    gemv_row_mat2(&arch, A->data, A->col_stride, B->data, B->row_stride,
+                  B->col_stride, C->data, C->col_stride, has_d ? D->data : NULL,
+                  has_d ? D->col_stride : 0u, N, K, alpha, beta, has_d);
+    return;
+  }
+
+  // Pack-free Col-GEMV fast path (N == 1): reuse Row-GEMV via transposed view
+  // C^T[1, M] = alpha * B^T[1, K] @ A^T[K, M] + beta * D^T[1, M].
+  if (N == 1u) {
+    gemv_row_mat2(&arch, B->data, B->row_stride, A->data, A->col_stride,
+                  A->row_stride, C->data, C->row_stride, has_d ? D->data : NULL,
+                  has_d ? D->row_stride : 0u, M, K, alpha, beta, has_d);
+    return;
+  }
+
+  // Pack-free Tiny GEMM fast path (M > 1 && N > 1 && M*N*K <= limit).
+  if (mat2GemmIsTiny(M, N, K)) {
+    mat2GemmTinyInline(&arch, A->data, A->row_stride, A->col_stride, B->data,
+                       B->row_stride, B->col_stride, C->data, C->row_stride,
+                       C->col_stride, has_d ? D->data : NULL,
+                       has_d ? D->row_stride : 0u, has_d ? D->col_stride : 0u,
+                       M, N, K, alpha, beta, has_d);
+    return;
+  }
+
+  gemm_mat2_packed(C, A, B, alpha, D, beta, has_d, arch);
 }
 
 // ============================== public API ==================================

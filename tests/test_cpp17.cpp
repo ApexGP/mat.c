@@ -1,5 +1,6 @@
 #include "elementwise.h"
 #include "mul.h"
+#include "reduce.h"
 #include "utils.h"
 #include <cassert>
 #include <cstdint>
@@ -42,6 +43,22 @@ int main() {
   addMat2InPlace(&C, &A);
   assert(c[0] == 45.0f && c[1] == 52.0f && c[2] == 95.0f && c[3] == 110.0f);
 
+  subtractMat2(&C, &B, &A);
+  assert(c[0] == 4.0f && c[1] == 4.0f && c[2] == 4.0f && c[3] == 4.0f);
+
+  subtractMat2InPlace(&C, &A);
+  assert(c[0] == 3.0f && c[1] == 2.0f && c[2] == 1.0f && c[3] == 0.0f);
+
+  mulElemMat2(&C, &A, &B);
+  assert(c[0] == 5.0f && c[1] == 12.0f && c[2] == 21.0f && c[3] == 32.0f);
+
+  mulElemMat2InPlace(&C, &A);
+  assert(c[0] == 5.0f && c[1] == 24.0f && c[2] == 63.0f && c[3] == 128.0f);
+
+  // Restore C = 2*A*B + 3*D + A for subMat2 / copySubMat2 checks below.
+  gemmMat2(&C, &A, &B, 2.0f, &D, 3.0f);
+  addMat2InPlace(&C, &A);
+
   copyMat2(&D, &A);
   assert(d[0] == 1.0f && d[1] == 2.0f && d[2] == 3.0f && d[3] == 4.0f);
 
@@ -60,6 +77,36 @@ int main() {
   mapMat2Parallel(&D, &A, cpp_scale_fn, &k3);
   assert(d[0] == 3.0f && d[1] == 6.0f && d[2] == 9.0f && d[3] == 12.0f);
 
+  float r2_buf[4] = {5.0f, 2.0f, 3.0f, 4.0f};
+  Mat2 R2{2, 2, 2, 1, r2_buf};
+  assert(sumMat2(&R2) == 14.0f);
+  assert(meanMat2(&R2) == 3.5f);
+  assert(maxMat2(&R2) == 5.0f);
+
+  float r2_ax0[2] = {};
+  float r2_ax1[2] = {};
+  uint32_t idx2[2] = {};
+  Mat2 D2_ax0{1, 2, 2, 1, r2_ax0};
+  Mat2 D2_ax1{2, 1, 1, 1, r2_ax1};
+
+  reduceSumMat2(&D2_ax0, &R2, 0);
+  assert(r2_ax0[0] == 8.0f && r2_ax0[1] == 6.0f);
+  reduceMeanMat2(&D2_ax0, &R2, 0);
+  assert(r2_ax0[0] == 4.0f && r2_ax0[1] == 3.0f);
+  reduceMaxMat2(&D2_ax0, &R2, 0);
+  assert(r2_ax0[0] == 5.0f && r2_ax0[1] == 4.0f);
+  argmaxMat2(idx2, &R2, 0);
+  assert(idx2[0] == 0u && idx2[1] == 1u);
+
+  reduceSumMat2(&D2_ax1, &R2, 1);
+  assert(r2_ax1[0] == 7.0f && r2_ax1[1] == 7.0f);
+  reduceMeanMat2(&D2_ax1, &R2, 1);
+  assert(r2_ax1[0] == 3.5f && r2_ax1[1] == 3.5f);
+  reduceMaxMat2(&D2_ax1, &R2, 1);
+  assert(r2_ax1[0] == 5.0f && r2_ax1[1] == 4.0f);
+  argmaxMat2(idx2, &R2, 1);
+  assert(idx2[0] == 0u && idx2[1] == 1u);
+
   float a3[8] = {1.0f, 2.0f, 3.0f, 4.0f, 2.0f, 0.0f, 0.0f, 2.0f};
   float b3[8] = {5.0f, 6.0f, 7.0f, 8.0f, 1.0f, 3.0f, 5.0f, 7.0f};
   float c3[8] = {};
@@ -77,6 +124,70 @@ int main() {
   mapMat3Parallel(&M3, &C3, cpp_scale_fn, &k2);
   assert(m3[0] == 38.0f && m3[1] == 44.0f && m3[2] == 86.0f && m3[3] == 100.0f);
   assert(m3[4] == 4.0f && m3[5] == 12.0f && m3[6] == 20.0f && m3[7] == 28.0f);
+
+  subtractMat3(&C3, &B3, &A3);
+  assert(c3[0] == 4.0f && c3[1] == 4.0f && c3[2] == 4.0f && c3[3] == 4.0f);
+  assert(c3[4] == -1.0f && c3[5] == 3.0f && c3[6] == 5.0f && c3[7] == 5.0f);
+
+  subtractMat3InPlace(&C3, &A3);
+  assert(c3[0] == 3.0f && c3[1] == 2.0f && c3[2] == 1.0f && c3[3] == 0.0f);
+  assert(c3[4] == -3.0f && c3[5] == 3.0f && c3[6] == 5.0f && c3[7] == 3.0f);
+
+  mulElemMat3(&C3, &A3, &B3);
+  assert(c3[0] == 5.0f && c3[1] == 12.0f && c3[2] == 21.0f && c3[3] == 32.0f);
+  assert(c3[4] == 2.0f && c3[5] == 0.0f && c3[6] == 0.0f && c3[7] == 14.0f);
+
+  mulElemMat3InPlace(&C3, &A3);
+  assert(c3[0] == 5.0f && c3[1] == 24.0f && c3[2] == 63.0f && c3[3] == 128.0f);
+  assert(c3[4] == 4.0f && c3[5] == 0.0f && c3[6] == 0.0f && c3[7] == 28.0f);
+
+  float r3_buf[8] = {1.0f, 6.0f, 4.0f, 2.0f, 5.0f, 3.0f, 0.0f, 7.0f};
+  Mat3 R3{2, 2, 2, 4, 2, 1, r3_buf};
+  assert(sumMat3(&R3) == 28.0f);
+  assert(meanMat3(&R3) == 3.5f);
+  assert(maxMat3(&R3) == 7.0f);
+
+  float r3_out[4] = {};
+  uint32_t idx3[4] = {};
+
+  Mat3 D3_ax0{1, 2, 2, 4, 2, 1, r3_out};
+  reduceSumMat3(&D3_ax0, &R3, 0);
+  assert(r3_out[0] == 6.0f && r3_out[1] == 9.0f && r3_out[2] == 4.0f &&
+         r3_out[3] == 9.0f);
+  reduceMeanMat3(&D3_ax0, &R3, 0);
+  assert(r3_out[0] == 3.0f && r3_out[1] == 4.5f && r3_out[2] == 2.0f &&
+         r3_out[3] == 4.5f);
+  reduceMaxMat3(&D3_ax0, &R3, 0);
+  assert(r3_out[0] == 5.0f && r3_out[1] == 6.0f && r3_out[2] == 4.0f &&
+         r3_out[3] == 7.0f);
+  argmaxMat3(idx3, &R3, 0);
+  assert(idx3[0] == 1u && idx3[1] == 0u && idx3[2] == 0u && idx3[3] == 1u);
+
+  Mat3 D3_ax1{2, 1, 2, 2, 2, 1, r3_out};
+  reduceSumMat3(&D3_ax1, &R3, 1);
+  assert(r3_out[0] == 5.0f && r3_out[1] == 8.0f && r3_out[2] == 5.0f &&
+         r3_out[3] == 10.0f);
+  reduceMeanMat3(&D3_ax1, &R3, 1);
+  assert(r3_out[0] == 2.5f && r3_out[1] == 4.0f && r3_out[2] == 2.5f &&
+         r3_out[3] == 5.0f);
+  reduceMaxMat3(&D3_ax1, &R3, 1);
+  assert(r3_out[0] == 4.0f && r3_out[1] == 6.0f && r3_out[2] == 5.0f &&
+         r3_out[3] == 7.0f);
+  argmaxMat3(idx3, &R3, 1);
+  assert(idx3[0] == 1u && idx3[1] == 0u && idx3[2] == 0u && idx3[3] == 1u);
+
+  Mat3 D3_ax2{2, 2, 1, 2, 1, 1, r3_out};
+  reduceSumMat3(&D3_ax2, &R3, 2);
+  assert(r3_out[0] == 7.0f && r3_out[1] == 6.0f && r3_out[2] == 8.0f &&
+         r3_out[3] == 7.0f);
+  reduceMeanMat3(&D3_ax2, &R3, 2);
+  assert(r3_out[0] == 3.5f && r3_out[1] == 3.0f && r3_out[2] == 4.0f &&
+         r3_out[3] == 3.5f);
+  reduceMaxMat3(&D3_ax2, &R3, 2);
+  assert(r3_out[0] == 6.0f && r3_out[1] == 4.0f && r3_out[2] == 5.0f &&
+         r3_out[3] == 7.0f);
+  argmaxMat3(idx3, &R3, 2);
+  assert(idx3[0] == 1u && idx3[1] == 0u && idx3[2] == 0u && idx3[3] == 1u);
 
   return 0;
 }

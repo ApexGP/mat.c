@@ -41,7 +41,16 @@ EXE = $(BIN)/$(NAME)
 APP_SRCS = main.c
 LIB_SRCS = $(wildcard mat/src/*.c mat/src/*/*.c)
 VENDOR_SRCS = $(wildcard vendor/rng/*.c)
-BENCH_SRCS = $(wildcard benchmark/*.c benchmark/*/*.c)
+BENCH_SRCS = $(filter-out benchmark/compare/%,$(wildcard benchmark/*.c benchmark/*/*.c))
+COMPARE_SRC = benchmark/compare/bench_compare.c
+COMPARE_BIN = $(BIN)/benchmark/compare/bench_compare
+ifeq ($(shell uname -s),Darwin)
+COMPARE_CFLAGS ?= -DMAT_COMPARE_ACCELERATE -DACCELERATE_NEW_LAPACK
+COMPARE_LDLIBS ?= -framework Accelerate
+else
+COMPARE_CFLAGS ?=
+COMPARE_LDLIBS ?=
+endif
 TEST_SRCS = $(wildcard tests/*.c)
 
 APP_OBJS = $(patsubst %.c,$(OBJ)/%.o,$(APP_SRCS))
@@ -73,6 +82,13 @@ all: $(EXE)
 lib: $(LIB)
 
 bench: $(BENCH_BINS)
+
+bench-compare: $(COMPARE_BIN)
+	@$(COMPARE_BIN) $(COMPARE_ARGS)
+
+$(COMPARE_BIN): $(COMPARE_SRC) $(VENDOR_OBJS) $(LIB)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(COMPARE_CFLAGS) $(COMPARE_SRC) $(VENDOR_OBJS) $(LIB) $(LDFLAGS) $(LDLIBS) $(COMPARE_LDLIBS) -lm -o $@
 
 test: $(TEST_BINS)
 	@for t in $(TEST_BINS); do $$t || exit 1; done
@@ -142,6 +158,6 @@ cdb:
 
 -include $(DEPS)
 
-.PHONY: all lib bench test sanitize tsan run hot clean cdb
+.PHONY: all lib bench bench-compare test sanitize tsan run hot clean cdb
 .SECONDARY: $(APP_OBJS) $(LIB_OBJS) $(VENDOR_OBJS) $(BENCH_OBJS) $(TEST_OBJS) \
             $(SAN_LIB_OBJS) $(SAN_TEST_OBJS) $(TSAN_LIB_OBJS) $(TSAN_TEST_OBJS)

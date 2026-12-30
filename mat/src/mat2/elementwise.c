@@ -75,6 +75,120 @@ void addMat2InPlace(Mat2 *A, const Mat2 *B) {
                           &ctx);
 }
 
+// =============================== C = A - B ==================================
+
+static void subRows(void *context, uint32_t m0, uint32_t m1) {
+  const AddContext *ctx = (const AddContext *)context;
+  if (ctx->C->col_stride == 1 && ctx->A->col_stride == 1 &&
+      ctx->B->col_stride == 1) {
+    mat2EwSubContiguous(ctx->C->data, ctx->A->data, ctx->B->data, ctx->N, m0,
+                        m1, ctx->C->row_stride, ctx->A->row_stride,
+                        ctx->B->row_stride, ctx->use_nt);
+  } else {
+    mat2EwSubStrided(ctx->C->data, ctx->A->data, ctx->B->data, ctx->N, m0, m1,
+                     ctx->C->row_stride, ctx->C->col_stride, ctx->A->row_stride,
+                     ctx->A->col_stride, ctx->B->row_stride,
+                     ctx->B->col_stride);
+  }
+}
+
+void subtractMat2(Mat2 *C, const Mat2 *A, const Mat2 *B) {
+  assert(C != NULL && A != NULL && B != NULL);
+  assert(A->rows == C->rows && A->cols == C->cols);
+  assert(B->rows == C->rows && B->cols == C->cols);
+  if (C->rows == 0 || C->cols == 0)
+    return;
+  const uint64_t total_work = (uint64_t)C->rows * (uint64_t)C->cols;
+  const int use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK);
+  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
+  AddContext ctx = {C, A, B, C->cols, use_nt};
+  mat2ParallelRowsChunked(C->rows, min_chunk, total_work,
+                          MAT2_ELEMENTWISE_THREAD_MIN_WORK, subRows, &ctx);
+}
+
+// ================================ A -= B ====================================
+
+static void subInPlaceRows(void *context, uint32_t m0, uint32_t m1) {
+  const AddInPlaceContext *ctx = (const AddInPlaceContext *)context;
+  if (ctx->A->col_stride == 1 && ctx->B->col_stride == 1) {
+    mat2EwSubInPlaceContiguous(ctx->A->data, ctx->B->data, ctx->N, m0, m1,
+                               ctx->A->row_stride, ctx->B->row_stride);
+  } else {
+    mat2EwSubInPlaceStrided(ctx->A->data, ctx->B->data, ctx->N, m0, m1,
+                            ctx->A->row_stride, ctx->A->col_stride,
+                            ctx->B->row_stride, ctx->B->col_stride);
+  }
+}
+
+void subtractMat2InPlace(Mat2 *A, const Mat2 *B) {
+  assert(A != NULL && B != NULL);
+  assert(A->rows == B->rows && A->cols == B->cols);
+  if (A->rows == 0 || A->cols == 0)
+    return;
+  const uint32_t min_chunk = A->cols >= 128u ? 1u : 16u;
+  AddInPlaceContext ctx = {A, B, A->cols};
+  mat2ParallelRowsChunked(A->rows, min_chunk, (uint64_t)A->rows * A->cols,
+                          MAT2_ELEMENTWISE_THREAD_MIN_WORK, subInPlaceRows,
+                          &ctx);
+}
+
+// =============================== C = A * B ==================================
+
+static void mulElemRows(void *context, uint32_t m0, uint32_t m1) {
+  const AddContext *ctx = (const AddContext *)context;
+  if (ctx->C->col_stride == 1 && ctx->A->col_stride == 1 &&
+      ctx->B->col_stride == 1) {
+    mat2EwMulContiguous(ctx->C->data, ctx->A->data, ctx->B->data, ctx->N, m0,
+                        m1, ctx->C->row_stride, ctx->A->row_stride,
+                        ctx->B->row_stride, ctx->use_nt);
+  } else {
+    mat2EwMulStrided(ctx->C->data, ctx->A->data, ctx->B->data, ctx->N, m0, m1,
+                     ctx->C->row_stride, ctx->C->col_stride, ctx->A->row_stride,
+                     ctx->A->col_stride, ctx->B->row_stride,
+                     ctx->B->col_stride);
+  }
+}
+
+void mulElemMat2(Mat2 *C, const Mat2 *A, const Mat2 *B) {
+  assert(C != NULL && A != NULL && B != NULL);
+  assert(A->rows == C->rows && A->cols == C->cols);
+  assert(B->rows == C->rows && B->cols == C->cols);
+  if (C->rows == 0 || C->cols == 0)
+    return;
+  const uint64_t total_work = (uint64_t)C->rows * (uint64_t)C->cols;
+  const int use_nt = mat2EwShouldUseNt(total_work, MAT2_EW_NT_MIN_WORK);
+  const uint32_t min_chunk = C->cols >= 128u ? 1u : 16u;
+  AddContext ctx = {C, A, B, C->cols, use_nt};
+  mat2ParallelRowsChunked(C->rows, min_chunk, total_work,
+                          MAT2_ELEMENTWISE_THREAD_MIN_WORK, mulElemRows, &ctx);
+}
+
+// ================================ A *= B ====================================
+
+static void mulElemInPlaceRows(void *context, uint32_t m0, uint32_t m1) {
+  const AddInPlaceContext *ctx = (const AddInPlaceContext *)context;
+  if (ctx->A->col_stride == 1 && ctx->B->col_stride == 1) {
+    mat2EwMulInPlaceContiguous(ctx->A->data, ctx->B->data, ctx->N, m0, m1,
+                               ctx->A->row_stride, ctx->B->row_stride);
+  } else {
+    mat2EwMulInPlaceStrided(ctx->A->data, ctx->B->data, ctx->N, m0, m1,
+                            ctx->A->row_stride, ctx->A->col_stride,
+                            ctx->B->row_stride, ctx->B->col_stride);
+  }
+}
+
+void mulElemMat2InPlace(Mat2 *A, const Mat2 *B) {
+  assert(A != NULL && B != NULL);
+  assert(A->rows == B->rows && A->cols == B->cols);
+  if (A->rows == 0 || A->cols == 0)
+    return;
+  const uint32_t min_chunk = A->cols >= 128u ? 1u : 16u;
+  AddInPlaceContext ctx = {A, B, A->cols};
+  mat2ParallelRowsChunked(A->rows, min_chunk, (uint64_t)A->rows * A->cols,
+                          MAT2_ELEMENTWISE_THREAD_MIN_WORK, mulElemInPlaceRows,
+                          &ctx);
+}
+
 // ============================= Y += alpha * X ===============================
 
 typedef struct {

@@ -2,6 +2,7 @@
 
 #if MAT2_HAVE_NEON
 #include <arm_neon.h>
+#include <assert.h>
 #include <stddef.h>
 
 #if defined(__clang__) && defined(__has_builtin)
@@ -135,6 +136,190 @@ void mat2EwAddInPlaceContiguous(float *restrict a, const float *restrict b,
   }
   for (uint32_t i = m0; i < m1; ++i) {
     neon_ew_add_in_place_1d(a + (size_t)i * a_row_stride,
+                            b + (size_t)i * b_row_stride, (size_t)N);
+  }
+}
+
+static inline void neon_ew_sub_1d(float *restrict cr, const float *restrict ar,
+                                  const float *restrict br, size_t count,
+                                  int use_nt) {
+  size_t j = 0;
+  if (use_nt && count >= 32u && (((uintptr_t)cr & 3u) == 0u)) {
+    const size_t peel = (8u - (size_t)(((uintptr_t)cr >> 2) & 7u)) & 7u;
+    for (; j < peel; ++j)
+      cr[j] = ar[j] - br[j];
+    for (; j + 16u <= count; j += 16u) {
+      float32x4_t v0 =
+          vsubq_f32(vld1q_f32(ar + j + 0u), vld1q_f32(br + j + 0u));
+      float32x4_t v1 =
+          vsubq_f32(vld1q_f32(ar + j + 4u), vld1q_f32(br + j + 4u));
+      float32x4_t v2 =
+          vsubq_f32(vld1q_f32(ar + j + 8u), vld1q_f32(br + j + 8u));
+      float32x4_t v3 =
+          vsubq_f32(vld1q_f32(ar + j + 12u), vld1q_f32(br + j + 12u));
+      neon_stream_store_16(cr + j, v0, v1, v2, v3);
+    }
+  } else {
+    for (; j + 16u <= count; j += 16u) {
+      vst1q_f32(cr + j + 0u,
+                vsubq_f32(vld1q_f32(ar + j + 0u), vld1q_f32(br + j + 0u)));
+      vst1q_f32(cr + j + 4u,
+                vsubq_f32(vld1q_f32(ar + j + 4u), vld1q_f32(br + j + 4u)));
+      vst1q_f32(cr + j + 8u,
+                vsubq_f32(vld1q_f32(ar + j + 8u), vld1q_f32(br + j + 8u)));
+      vst1q_f32(cr + j + 12u,
+                vsubq_f32(vld1q_f32(ar + j + 12u), vld1q_f32(br + j + 12u)));
+    }
+  }
+  for (; j + 4u <= count; j += 4u)
+    vst1q_f32(cr + j, vsubq_f32(vld1q_f32(ar + j), vld1q_f32(br + j)));
+  for (; j < count; ++j)
+    cr[j] = ar[j] - br[j];
+}
+
+void mat2EwSubContiguous(float *restrict c, const float *restrict a,
+                         const float *restrict b, uint32_t N, uint32_t m0,
+                         uint32_t m1, uint32_t c_row_stride,
+                         uint32_t a_row_stride, uint32_t b_row_stride,
+                         int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (c_row_stride == N && a_row_stride == N && b_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t total = (size_t)(m1 - m0) * (size_t)N;
+    neon_ew_sub_1d(c + off, a + off, b + off, total, use_nt);
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    neon_ew_sub_1d(c + (size_t)i * c_row_stride, a + (size_t)i * a_row_stride,
+                   b + (size_t)i * b_row_stride, (size_t)N, use_nt);
+  }
+}
+
+static inline void neon_ew_sub_in_place_1d(float *restrict ar, const float *br,
+                                           size_t count) {
+  size_t j = 0;
+  for (; j + 16u <= count; j += 16u) {
+    vst1q_f32(ar + j + 0u,
+              vsubq_f32(vld1q_f32(ar + j + 0u), vld1q_f32(br + j + 0u)));
+    vst1q_f32(ar + j + 4u,
+              vsubq_f32(vld1q_f32(ar + j + 4u), vld1q_f32(br + j + 4u)));
+    vst1q_f32(ar + j + 8u,
+              vsubq_f32(vld1q_f32(ar + j + 8u), vld1q_f32(br + j + 8u)));
+    vst1q_f32(ar + j + 12u,
+              vsubq_f32(vld1q_f32(ar + j + 12u), vld1q_f32(br + j + 12u)));
+  }
+  for (; j + 4u <= count; j += 4u)
+    vst1q_f32(ar + j, vsubq_f32(vld1q_f32(ar + j), vld1q_f32(br + j)));
+  for (; j < count; ++j)
+    ar[j] -= br[j];
+}
+
+void mat2EwSubInPlaceContiguous(float *restrict a, const float *restrict b,
+                                uint32_t N, uint32_t m0, uint32_t m1,
+                                uint32_t a_row_stride, uint32_t b_row_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (a_row_stride == N && b_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    neon_ew_sub_in_place_1d(a + off, b + off, count);
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    neon_ew_sub_in_place_1d(a + (size_t)i * a_row_stride,
+                            b + (size_t)i * b_row_stride, (size_t)N);
+  }
+}
+
+static inline void neon_ew_mul_1d(float *restrict cr, const float *restrict ar,
+                                  const float *restrict br, size_t count,
+                                  int use_nt) {
+  size_t j = 0;
+  if (use_nt && count >= 32u && (((uintptr_t)cr & 3u) == 0u)) {
+    const size_t peel = (8u - (size_t)(((uintptr_t)cr >> 2) & 7u)) & 7u;
+    for (; j < peel; ++j)
+      cr[j] = ar[j] * br[j];
+    for (; j + 16u <= count; j += 16u) {
+      float32x4_t v0 =
+          vmulq_f32(vld1q_f32(ar + j + 0u), vld1q_f32(br + j + 0u));
+      float32x4_t v1 =
+          vmulq_f32(vld1q_f32(ar + j + 4u), vld1q_f32(br + j + 4u));
+      float32x4_t v2 =
+          vmulq_f32(vld1q_f32(ar + j + 8u), vld1q_f32(br + j + 8u));
+      float32x4_t v3 =
+          vmulq_f32(vld1q_f32(ar + j + 12u), vld1q_f32(br + j + 12u));
+      neon_stream_store_16(cr + j, v0, v1, v2, v3);
+    }
+  } else {
+    for (; j + 16u <= count; j += 16u) {
+      vst1q_f32(cr + j + 0u,
+                vmulq_f32(vld1q_f32(ar + j + 0u), vld1q_f32(br + j + 0u)));
+      vst1q_f32(cr + j + 4u,
+                vmulq_f32(vld1q_f32(ar + j + 4u), vld1q_f32(br + j + 4u)));
+      vst1q_f32(cr + j + 8u,
+                vmulq_f32(vld1q_f32(ar + j + 8u), vld1q_f32(br + j + 8u)));
+      vst1q_f32(cr + j + 12u,
+                vmulq_f32(vld1q_f32(ar + j + 12u), vld1q_f32(br + j + 12u)));
+    }
+  }
+  for (; j + 4u <= count; j += 4u)
+    vst1q_f32(cr + j, vmulq_f32(vld1q_f32(ar + j), vld1q_f32(br + j)));
+  for (; j < count; ++j)
+    cr[j] = ar[j] * br[j];
+}
+
+void mat2EwMulContiguous(float *restrict c, const float *restrict a,
+                         const float *restrict b, uint32_t N, uint32_t m0,
+                         uint32_t m1, uint32_t c_row_stride,
+                         uint32_t a_row_stride, uint32_t b_row_stride,
+                         int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (c_row_stride == N && a_row_stride == N && b_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t total = (size_t)(m1 - m0) * (size_t)N;
+    neon_ew_mul_1d(c + off, a + off, b + off, total, use_nt);
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    neon_ew_mul_1d(c + (size_t)i * c_row_stride, a + (size_t)i * a_row_stride,
+                   b + (size_t)i * b_row_stride, (size_t)N, use_nt);
+  }
+}
+
+static inline void neon_ew_mul_in_place_1d(float *restrict ar, const float *br,
+                                           size_t count) {
+  size_t j = 0;
+  for (; j + 16u <= count; j += 16u) {
+    vst1q_f32(ar + j + 0u,
+              vmulq_f32(vld1q_f32(ar + j + 0u), vld1q_f32(br + j + 0u)));
+    vst1q_f32(ar + j + 4u,
+              vmulq_f32(vld1q_f32(ar + j + 4u), vld1q_f32(br + j + 4u)));
+    vst1q_f32(ar + j + 8u,
+              vmulq_f32(vld1q_f32(ar + j + 8u), vld1q_f32(br + j + 8u)));
+    vst1q_f32(ar + j + 12u,
+              vmulq_f32(vld1q_f32(ar + j + 12u), vld1q_f32(br + j + 12u)));
+  }
+  for (; j + 4u <= count; j += 4u)
+    vst1q_f32(ar + j, vmulq_f32(vld1q_f32(ar + j), vld1q_f32(br + j)));
+  for (; j < count; ++j)
+    ar[j] *= br[j];
+}
+
+void mat2EwMulInPlaceContiguous(float *restrict a, const float *restrict b,
+                                uint32_t N, uint32_t m0, uint32_t m1,
+                                uint32_t a_row_stride, uint32_t b_row_stride) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (a_row_stride == N && b_row_stride == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    neon_ew_mul_in_place_1d(a + off, b + off, count);
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    neon_ew_mul_in_place_1d(a + (size_t)i * a_row_stride,
                             b + (size_t)i * b_row_stride, (size_t)N);
   }
 }
@@ -597,6 +782,258 @@ void mat2EwTransposeSquareInPlaceBlockRow(float *p, uint32_t N, uint32_t rs,
     neon_copy_from_buf32(pa, buf_b, bi, bj, rs, 0);
     neon_copy_from_buf32(pb, buf_a, bj, bi, rs, 0);
     jb += bj;
+  }
+}
+
+// =============================== Reductions =================================
+
+static inline double neon_sum4_to_f64(float32x4_t a0, float32x4_t a1,
+                                      float32x4_t a2, float32x4_t a3) {
+  float64x2_t d0 = vaddq_f64(vcvt_f64_f32(vget_low_f32(a0)),
+                             vcvt_f64_f32(vget_high_f32(a0)));
+  float64x2_t d1 = vaddq_f64(vcvt_f64_f32(vget_low_f32(a1)),
+                             vcvt_f64_f32(vget_high_f32(a1)));
+  float64x2_t d2 = vaddq_f64(vcvt_f64_f32(vget_low_f32(a2)),
+                             vcvt_f64_f32(vget_high_f32(a2)));
+  float64x2_t d3 = vaddq_f64(vcvt_f64_f32(vget_low_f32(a3)),
+                             vcvt_f64_f32(vget_high_f32(a3)));
+  float64x2_t s = vaddq_f64(vaddq_f64(d0, d1), vaddq_f64(d2, d3));
+  return vgetq_lane_f64(s, 0) + vgetq_lane_f64(s, 1);
+}
+
+double mat2EwSum1D(const float *x, size_t count) {
+  double total = 0.0;
+  size_t j = 0u;
+  while (j + 16u <= count) {
+    size_t rem = count - j;
+    size_t blk = rem < 256u ? (rem & ~(size_t)15u) : 256u;
+    size_t end = j + blk;
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f);
+    float32x4_t a3 = vdupq_n_f32(0.0f);
+    for (size_t k = j; k < end; k += 16u) {
+      a0 = vaddq_f32(a0, vld1q_f32(x + k + 0u));
+      a1 = vaddq_f32(a1, vld1q_f32(x + k + 4u));
+      a2 = vaddq_f32(a2, vld1q_f32(x + k + 8u));
+      a3 = vaddq_f32(a3, vld1q_f32(x + k + 12u));
+    }
+    double block_sum = neon_sum4_to_f64(a0, a1, a2, a3);
+    if (block_sum - block_sum != 0.0) {
+      block_sum = 0.0;
+      for (size_t k = j; k < end; ++k)
+        block_sum += (double)x[k];
+    }
+    total += block_sum;
+    j = end;
+  }
+  if (j + 4u <= count) {
+    float64x2_t ds = vdupq_n_f64(0.0);
+    for (; j + 4u <= count; j += 4u) {
+      float32x4_t v = vld1q_f32(x + j);
+      ds = vaddq_f64(ds, vcvt_f64_f32(vget_low_f32(v)));
+      ds = vaddq_f64(ds, vcvt_f64_f32(vget_high_f32(v)));
+    }
+    total += vgetq_lane_f64(ds, 0) + vgetq_lane_f64(ds, 1);
+  }
+  for (; j < count; ++j)
+    total += (double)x[j];
+  return total;
+}
+
+float mat2EwMax1D(const float *x, size_t count) {
+  assert(count > 0);
+  size_t j = 0u;
+  float best = x[0];
+  if (count >= 16u) {
+    float32x4_t m0 = vld1q_f32(x + 0u);
+    float32x4_t m1 = vld1q_f32(x + 4u);
+    float32x4_t m2 = vld1q_f32(x + 8u);
+    float32x4_t m3 = vld1q_f32(x + 12u);
+    j = 16u;
+    for (; j + 16u <= count; j += 16u) {
+      m0 = vmaxq_f32(m0, vld1q_f32(x + j + 0u));
+      m1 = vmaxq_f32(m1, vld1q_f32(x + j + 4u));
+      m2 = vmaxq_f32(m2, vld1q_f32(x + j + 8u));
+      m3 = vmaxq_f32(m3, vld1q_f32(x + j + 12u));
+    }
+    float32x4_t m = vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3));
+    for (; j + 4u <= count; j += 4u)
+      m = vmaxq_f32(m, vld1q_f32(x + j));
+    best = vmaxvq_f32(m);
+  } else if (count >= 4u) {
+    float32x4_t m = vld1q_f32(x);
+    j = 4u;
+    for (; j + 4u <= count; j += 4u)
+      m = vmaxq_f32(m, vld1q_f32(x + j));
+    best = vmaxvq_f32(m);
+  } else {
+    j = 1u;
+  }
+  for (; j < count; ++j) {
+    float v = x[j];
+    if (best == best && (v > best || v != v))
+      best = v;
+  }
+  return best;
+}
+
+static inline uint32_t neon_find_eq_first(const float *xb, uint32_t len,
+                                          float target) {
+  float32x4_t vt = vdupq_n_f32(target);
+  uint32_t k = 0u;
+  for (; k + 4u <= len; k += 4u) {
+    uint32x4_t eq = vceqq_f32(vld1q_f32(xb + k), vt);
+    if (vmaxvq_u32(eq) != 0u) {
+      for (uint32_t t = 0u; t < 4u; ++t) {
+        if (xb[k + t] == target)
+          return k + t;
+      }
+    }
+  }
+  for (; k < len; ++k) {
+    if (xb[k] == target)
+      return k;
+  }
+  return 0u;
+}
+
+uint32_t mat2EwArgmax1D(const float *x, uint32_t count) {
+  assert(count > 0);
+  float best = x[0];
+  if (best != best)
+    return 0u;
+  uint32_t best_idx = 0u;
+  if (count < 32u) {
+    for (uint32_t j = 1u; j < count; ++j) {
+      float v = x[j];
+      if (v != v)
+        return j;
+      if (v > best) {
+        best = v;
+        best_idx = j;
+      }
+    }
+    return best_idx;
+  }
+  for (uint32_t b = 0u; b < count;) {
+    uint32_t len = (count - b) < 256u ? (count - b) : 256u;
+    const float *xb = x + b;
+    float bmax = mat2EwMax1D(xb, (size_t)len);
+    if (bmax != bmax) {
+      for (uint32_t k = 0u; k < len; ++k) {
+        if (xb[k] != xb[k])
+          return b + k;
+      }
+    }
+    if (bmax > best) {
+      best = bmax;
+      best_idx = b + neon_find_eq_first(xb, len, bmax);
+    }
+    b += len;
+  }
+  return best_idx;
+}
+
+void mat2EwColSumContiguous(double *restrict acc, const float *restrict src,
+                            uint32_t width, uint32_t m0, uint32_t m1,
+                            uint32_t src_row_stride) {
+  if (m0 >= m1 || width == 0u)
+    return;
+  for (uint32_t i = m0; i < m1; ++i) {
+    const float *row = src + (size_t)i * src_row_stride;
+    uint32_t j = 0u;
+    for (; j + 8u <= width; j += 8u) {
+      float32x4_t f0 = vld1q_f32(row + j + 0u);
+      float32x4_t f1 = vld1q_f32(row + j + 4u);
+      vst1q_f64(acc + j + 0u, vaddq_f64(vld1q_f64(acc + j + 0u),
+                                        vcvt_f64_f32(vget_low_f32(f0))));
+      vst1q_f64(acc + j + 2u, vaddq_f64(vld1q_f64(acc + j + 2u),
+                                        vcvt_f64_f32(vget_high_f32(f0))));
+      vst1q_f64(acc + j + 4u, vaddq_f64(vld1q_f64(acc + j + 4u),
+                                        vcvt_f64_f32(vget_low_f32(f1))));
+      vst1q_f64(acc + j + 6u, vaddq_f64(vld1q_f64(acc + j + 6u),
+                                        vcvt_f64_f32(vget_high_f32(f1))));
+    }
+    for (; j + 4u <= width; j += 4u) {
+      float32x4_t f0 = vld1q_f32(row + j);
+      vst1q_f64(acc + j + 0u, vaddq_f64(vld1q_f64(acc + j + 0u),
+                                        vcvt_f64_f32(vget_low_f32(f0))));
+      vst1q_f64(acc + j + 2u, vaddq_f64(vld1q_f64(acc + j + 2u),
+                                        vcvt_f64_f32(vget_high_f32(f0))));
+    }
+    for (; j < width; ++j)
+      acc[j] += (double)row[j];
+  }
+}
+
+void mat2EwColMaxContiguous(float *restrict best, const float *restrict src,
+                            uint32_t width, uint32_t m0, uint32_t m1,
+                            uint32_t src_row_stride) {
+  if (m0 >= m1 || width == 0u)
+    return;
+  for (uint32_t i = m0; i < m1; ++i) {
+    const float *row = src + (size_t)i * src_row_stride;
+    uint32_t j = 0u;
+    for (; j + 16u <= width; j += 16u) {
+      vst1q_f32(best + j + 0u,
+                vmaxq_f32(vld1q_f32(best + j + 0u), vld1q_f32(row + j + 0u)));
+      vst1q_f32(best + j + 4u,
+                vmaxq_f32(vld1q_f32(best + j + 4u), vld1q_f32(row + j + 4u)));
+      vst1q_f32(best + j + 8u,
+                vmaxq_f32(vld1q_f32(best + j + 8u), vld1q_f32(row + j + 8u)));
+      vst1q_f32(best + j + 12u,
+                vmaxq_f32(vld1q_f32(best + j + 12u), vld1q_f32(row + j + 12u)));
+    }
+    for (; j + 4u <= width; j += 4u)
+      vst1q_f32(best + j, vmaxq_f32(vld1q_f32(best + j), vld1q_f32(row + j)));
+    for (; j < width; ++j) {
+      float b = best[j];
+      float v = row[j];
+      if (b == b && (v > b || v != v))
+        best[j] = v;
+    }
+  }
+}
+
+void mat2EwColArgmaxContiguous(float *restrict best, uint32_t *restrict idx,
+                               const float *restrict src, uint32_t width,
+                               uint32_t m0, uint32_t m1,
+                               uint32_t src_row_stride) {
+  if (m0 >= m1 || width == 0u)
+    return;
+  for (uint32_t i = m0; i < m1; ++i) {
+    const float *row = src + (size_t)i * src_row_stride;
+    const uint32x4_t vrow = vdupq_n_u32(i);
+    uint32_t j = 0u;
+    for (; j + 8u <= width; j += 8u) {
+      float32x4_t b0 = vld1q_f32(best + j + 0u);
+      float32x4_t v0 = vld1q_f32(row + j + 0u);
+      uint32x4_t take0 = vbicq_u32(vceqq_f32(b0, b0), vcleq_f32(v0, b0));
+      vst1q_f32(best + j + 0u, vbslq_f32(take0, v0, b0));
+      vst1q_u32(idx + j + 0u, vbslq_u32(take0, vrow, vld1q_u32(idx + j + 0u)));
+
+      float32x4_t b1 = vld1q_f32(best + j + 4u);
+      float32x4_t v1 = vld1q_f32(row + j + 4u);
+      uint32x4_t take1 = vbicq_u32(vceqq_f32(b1, b1), vcleq_f32(v1, b1));
+      vst1q_f32(best + j + 4u, vbslq_f32(take1, v1, b1));
+      vst1q_u32(idx + j + 4u, vbslq_u32(take1, vrow, vld1q_u32(idx + j + 4u)));
+    }
+    for (; j + 4u <= width; j += 4u) {
+      float32x4_t b0 = vld1q_f32(best + j);
+      float32x4_t v0 = vld1q_f32(row + j);
+      uint32x4_t take0 = vbicq_u32(vceqq_f32(b0, b0), vcleq_f32(v0, b0));
+      vst1q_f32(best + j, vbslq_f32(take0, v0, b0));
+      vst1q_u32(idx + j, vbslq_u32(take0, vrow, vld1q_u32(idx + j)));
+    }
+    for (; j < width; ++j) {
+      float b = best[j];
+      float v = row[j];
+      if (b == b && (v > b || v != v)) {
+        best[j] = v;
+        idx[j] = i;
+      }
+    }
   }
 }
 

@@ -30,9 +30,31 @@
 #ifndef MATMUL_PACKB_THREAD_MIN_WORK
 #define MATMUL_PACKB_THREAD_MIN_WORK (1u << 16)
 #endif
+#ifndef MATMUL_TINY_MAX_WORK
+#define MATMUL_TINY_MAX_WORK 4096u
+#endif
+#ifndef MATMUL_GEMV_THREAD_MIN_WORK
+#define MATMUL_GEMV_THREAD_MIN_WORK (1u << 19)
+#endif
 
 // Small GEMMs fit packB on the stack and avoid heap allocation entirely.
 #define MATMUL_STACK_PACKB_FLOATS 4096u
+
+// Stack buffer lengths for pack-free GEMV kernels (zero heap allocation).
+#ifndef MATMUL_GEMV_ROWMAJOR_STRIP
+#define MATMUL_GEMV_ROWMAJOR_STRIP 1024u
+#endif
+#ifndef MATMUL_GEMV_AX_BLOCK
+#define MATMUL_GEMV_AX_BLOCK 4096u
+#endif
+
+// Overflow-safe check for M*N*K <= MATMUL_TINY_MAX_WORK (requires m, n, k >=
+// 1).
+static inline int mat2GemmIsTiny(uint32_t m, uint32_t n, uint32_t k) {
+  const uint64_t limit = (uint64_t)MATMUL_TINY_MAX_WORK;
+  const uint64_t mn = (uint64_t)m * (uint64_t)n;
+  return mn <= limit && (uint64_t)k <= limit / mn;
+}
 
 typedef void (*Mat2PackAFn)(const float *a, uint32_t mr, uint32_t kc,
                             uint32_t a_row_stride, uint32_t a_col_stride,
@@ -50,16 +72,86 @@ typedef void (*Mat2MicroKernelFn)(uint32_t kc, const float *restrict pa,
                                   uint32_t nr, float beta, int has_d,
                                   int accumulate);
 
+// Row-GEMV G1: B has unit col_stride (row-major B[k, j] = b[k*b_row_stride+j]).
+// Computes C[0, 0..n-1] = alpha * A[0, 0..k-1] @ B[0..k-1, 0..n-1] + beta * D.
+// `c` and `d` intentionally omit `restrict` to allow D == C in-place.
+typedef void (*Mat2RowGemvRowMajorFn)(const float *a, uint32_t a_col_stride,
+                                      const float *b, uint32_t b_row_stride,
+                                      float *c, uint32_t c_col_stride,
+                                      const float *d, uint32_t d_col_stride,
+                                      uint32_t n, uint32_t k, float alpha,
+                                      float beta, int has_d);
+
+// Row-GEMV G2: B has unit row_stride (col-major B[k, j] = b[j*b_col_stride+k]),
+// and `ax` is a contiguous kc-float vector already equal to alpha * A[0..kc-1].
+// When `accumulate` is non-zero, adds into `c` instead of applying `beta * d`.
+// `c` and `d` intentionally omit `restrict` to allow D == C in-place.
+typedef void (*Mat2RowGemvColMajorFn)(const float *ax, const float *b,
+                                      uint32_t b_col_stride, float *c,
+                                      uint32_t c_col_stride, const float *d,
+                                      uint32_t d_col_stride, uint32_t n,
+                                      uint32_t kc, float beta, int has_d,
+                                      int accumulate);
+
+// Direct pack-free Tiny GEMM for small M x N x K (M > 1, N > 1, K >= 1).
+// `c` and `d` intentionally omit `restrict` to allow D == C in-place.
+typedef void (*Mat2TinyGemmFn)(const float *a, uint32_t a_row_stride,
+                               uint32_t a_col_stride, const float *b,
+                               uint32_t b_row_stride, uint32_t b_col_stride,
+                               float *c, uint32_t c_row_stride,
+                               uint32_t c_col_stride, const float *d,
+                               uint32_t d_row_stride, uint32_t d_col_stride,
+                               uint32_t m, uint32_t n, uint32_t k, float alpha,
+                               float beta, int has_d);
+
 typedef struct {
   uint32_t mr;
   uint32_t nr;
   Mat2PackAFn pack_a;
   Mat2PackBFn pack_b;
   Mat2MicroKernelFn ukernel;
+  Mat2RowGemvRowMajorFn row_gemv_rm;
+  Mat2RowGemvColMajorFn row_gemv_cm;
+  Mat2TinyGemmFn tiny_gemm;
 } Mat2GemmArch;
 
 // Select the best GEMM microkernel architecture for the current CPU.
 Mat2GemmArch mat2GemmSelectArch(void);
+
+// Shared pack-free GEMV / Tiny GEMM helpers (used by Mat2 and Mat3).
+void mat2GemmPrepScaledVec(const float *a, uint32_t a_col_stride, uint32_t kc,
+                           float alpha, float *restrict dst);
+void mat2GemmRowGemvStrided(const float *a, uint32_t a_col_stride,
+                            const float *b, uint32_t b_row_stride,
+                            uint32_t b_col_stride, float *c,
+                            uint32_t c_col_stride, const float *d,
+                            uint32_t d_col_stride, uint32_t n, uint32_t k,
+                            float alpha, float beta, int has_d);
+void mat2GemmTinyGeneric(const float *a, uint32_t a_row_stride,
+                         uint32_t a_col_stride, const float *b,
+                         uint32_t b_row_stride, uint32_t b_col_stride, float *c,
+                         uint32_t c_row_stride, uint32_t c_col_stride,
+                         const float *d, uint32_t d_row_stride,
+                         uint32_t d_col_stride, uint32_t m, uint32_t n,
+                         uint32_t k, float alpha, float beta, int has_d);
+void mat2GemmRowGemvInline(const Mat2GemmArch *arch, const float *a,
+                           uint32_t a_col_stride, const float *b,
+                           uint32_t b_row_stride, uint32_t b_col_stride,
+                           float *c, uint32_t c_col_stride, const float *d,
+                           uint32_t d_col_stride, uint32_t n, uint32_t k,
+                           float alpha, float beta, int has_d);
+
+static inline void
+mat2GemmTinyInline(const Mat2GemmArch *arch, const float *a,
+                   uint32_t a_row_stride, uint32_t a_col_stride, const float *b,
+                   uint32_t b_row_stride, uint32_t b_col_stride, float *c,
+                   uint32_t c_row_stride, uint32_t c_col_stride, const float *d,
+                   uint32_t d_row_stride, uint32_t d_col_stride, uint32_t m,
+                   uint32_t n, uint32_t k, float alpha, float beta, int has_d) {
+  arch->tiny_gemm(a, a_row_stride, a_col_stride, b, b_row_stride, b_col_stride,
+                  c, c_row_stride, c_col_stride, d, d_row_stride, d_col_stride,
+                  m, n, k, alpha, beta, has_d);
+}
 
 // Generic edge / strided tile write-back shared across all microkernels.
 void mat2GemmStoreTileGeneric(const float *tmp, uint32_t tmp_stride, float *c,
@@ -126,6 +218,24 @@ void mat2GemmUkernelNeon8x12(uint32_t kc, const float *restrict pa,
                              const float *d, uint32_t d_row_stride,
                              uint32_t d_col_stride, uint32_t mr, uint32_t nr,
                              float beta, int has_d, int accumulate);
+void mat2GemmRowGemvRowMajorNeon(const float *a, uint32_t a_col_stride,
+                                 const float *b, uint32_t b_row_stride,
+                                 float *c, uint32_t c_col_stride,
+                                 const float *d, uint32_t d_col_stride,
+                                 uint32_t n, uint32_t k, float alpha,
+                                 float beta, int has_d);
+void mat2GemmRowGemvColMajorNeon(const float *ax, const float *b,
+                                 uint32_t b_col_stride, float *c,
+                                 uint32_t c_col_stride, const float *d,
+                                 uint32_t d_col_stride, uint32_t n, uint32_t kc,
+                                 float beta, int has_d, int accumulate);
+void mat2GemmTinyNeon(const float *a, uint32_t a_row_stride,
+                      uint32_t a_col_stride, const float *b,
+                      uint32_t b_row_stride, uint32_t b_col_stride, float *c,
+                      uint32_t c_row_stride, uint32_t c_col_stride,
+                      const float *d, uint32_t d_row_stride,
+                      uint32_t d_col_stride, uint32_t m, uint32_t n, uint32_t k,
+                      float alpha, float beta, int has_d);
 #endif
 
 #if MAT2_HAVE_AVX2_STATIC || MAT2_HAVE_AVX2_RUNTIME
@@ -141,6 +251,24 @@ void mat2GemmUkernelAvx2_6x16(uint32_t kc, const float *restrict pa,
                               const float *d, uint32_t d_row_stride,
                               uint32_t d_col_stride, uint32_t mr, uint32_t nr,
                               float beta, int has_d, int accumulate);
+void mat2GemmRowGemvRowMajorAvx2(const float *a, uint32_t a_col_stride,
+                                 const float *b, uint32_t b_row_stride,
+                                 float *c, uint32_t c_col_stride,
+                                 const float *d, uint32_t d_col_stride,
+                                 uint32_t n, uint32_t k, float alpha,
+                                 float beta, int has_d);
+void mat2GemmRowGemvColMajorAvx2(const float *ax, const float *b,
+                                 uint32_t b_col_stride, float *c,
+                                 uint32_t c_col_stride, const float *d,
+                                 uint32_t d_col_stride, uint32_t n, uint32_t kc,
+                                 float beta, int has_d, int accumulate);
+void mat2GemmTinyAvx2(const float *a, uint32_t a_row_stride,
+                      uint32_t a_col_stride, const float *b,
+                      uint32_t b_row_stride, uint32_t b_col_stride, float *c,
+                      uint32_t c_row_stride, uint32_t c_col_stride,
+                      const float *d, uint32_t d_row_stride,
+                      uint32_t d_col_stride, uint32_t m, uint32_t n, uint32_t k,
+                      float alpha, float beta, int has_d);
 #endif
 
 #if !MAT2_HAVE_NEON && !MAT2_HAVE_AVX2_STATIC
@@ -150,6 +278,25 @@ void mat2GemmUkernelScalar4x8(uint32_t kc, const float *restrict pa,
                               const float *d, uint32_t d_row_stride,
                               uint32_t d_col_stride, uint32_t mr, uint32_t nr,
                               float beta, int has_d, int accumulate);
+void mat2GemmRowGemvRowMajorScalar(const float *a, uint32_t a_col_stride,
+                                   const float *b, uint32_t b_row_stride,
+                                   float *c, uint32_t c_col_stride,
+                                   const float *d, uint32_t d_col_stride,
+                                   uint32_t n, uint32_t k, float alpha,
+                                   float beta, int has_d);
+void mat2GemmRowGemvColMajorScalar(const float *ax, const float *b,
+                                   uint32_t b_col_stride, float *c,
+                                   uint32_t c_col_stride, const float *d,
+                                   uint32_t d_col_stride, uint32_t n,
+                                   uint32_t kc, float beta, int has_d,
+                                   int accumulate);
+void mat2GemmTinyScalar(const float *a, uint32_t a_row_stride,
+                        uint32_t a_col_stride, const float *b,
+                        uint32_t b_row_stride, uint32_t b_col_stride, float *c,
+                        uint32_t c_row_stride, uint32_t c_col_stride,
+                        const float *d, uint32_t d_row_stride,
+                        uint32_t d_col_stride, uint32_t m, uint32_t n,
+                        uint32_t k, float alpha, float beta, int has_d);
 #endif
 
 #endif // MAT2_KERNELS_GEMM_KERNEL_H

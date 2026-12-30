@@ -122,9 +122,27 @@ main.c                # small benchmark / smoke test
 
 ## TODO
 
-- [ ] Add arbitrary-rank `MatN` support under `mat/src/matn/`, reusing
-      `mat/src/runtime/` and `mat/src/kernels/`.
-- [ ] Explore Apple Silicon AMX/SME or ARMv8.2+ dot/matrix extensions to push
-      past standard NEON throughput.
-- [ ] Replace inline fallback with a shared work queue under high multi-caller
-      contention.
+`mat.c` stays focused on zero-dependency (`<math.h>`-free), non-owning C11
+numerical primitives; neural-network semantics (owning tensors, autograd,
+activations, losses, optimizers) live in the companion `nn.c` layer.
+
+- **P1 — Broadcasting, block-level SIMD map & epilogue bias fusion**
+  - [ ] Support row/column broadcasting (`[M, N] ⊕ [1, N]` / `[M, 1]`) across
+        `Mat2` and `Mat3` elementwise ops.
+  - [ ] Add block-level map callbacks (`mapBlockMat{2,3}[Parallel]`) so callers
+        can plug in vectorized activation kernels while keeping `libmat.a` free
+        of `<math.h>`.
+  - [ ] Support `[1, N]` row-bias broadcast directly in `gemmMat{2,3}` epilogue
+        write-back.
+- **P2 — Inference reuse, arbitrary-rank tensors & next-gen CPU kernels**
+  - [ ] Add reusable pre-packed weights (`Mat2PackedB`) for repeated inference.
+  - [ ] Add arbitrary-rank `MatN` support under `mat/src/matn/`, reusing
+        `mat/src/runtime/` and `mat/src/kernels/`.
+  - [ ] Explore x86-64 AVX-512 and Apple Silicon AMX/SME (or ARMv8.2+ dot/matrix
+        extensions) to push past AVX2/NEON peak throughput.
+  - [ ] Replace inline fallback with a shared work queue under high multi-caller
+        contention.
+- **P3 — Future / on-demand (explicitly deferred)**
+  - [ ] Additional dtypes (`FP16`, `BF16`, `INT8`, `FP64`) and heterogeneous
+        device backends (`Metal`, `CUDA`) if downstream workloads justify the
+        complexity.

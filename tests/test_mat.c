@@ -1,5 +1,6 @@
 #include "elementwise.h"
 #include "mul.h"
+#include "reduce.h"
 #include "rng.h"
 #include "utils.h"
 #include <float.h>
@@ -3930,7 +3931,7 @@ static void nt2_check_row_pad(const char *tag, const float *ptr, uint32_t M,
 }
 
 // op: 0=fill(scalar), 1=clear(+0.0f), 2=add(A+B), 3=copy(copy_src),
-//     4=scale(scalar*B)
+//     4=scale(scalar*B), 5=sub(A-B), 6=mul(A*B)
 static void nt2_verify_elem(const char *tag, const Mat2 *C, uint32_t i,
                             uint32_t j, int op, float scalar,
                             const float *pat_a, size_t off_a, uint32_t rs_a,
@@ -3948,9 +3949,17 @@ static void nt2_verify_elem(const char *tag, const Mat2 *C, uint32_t i,
     exp = va + vb;
   } else if (op == 3) {
     exp = get_elem(copy_src, i, j);
-  } else {
+  } else if (op == 4) {
     float vb = pat_b[(off_b + (size_t)i * rs_b + j) % NT2_PAT_LEN];
     exp = scalar * vb;
+  } else if (op == 5) {
+    float va = pat_a[(off_a + (size_t)i * rs_a + j) % NT2_PAT_LEN];
+    float vb = pat_b[(off_b + (size_t)i * rs_b + j) % NT2_PAT_LEN];
+    exp = va - vb;
+  } else {
+    float va = pat_a[(off_a + (size_t)i * rs_a + j) % NT2_PAT_LEN];
+    float vb = pat_b[(off_b + (size_t)i * rs_b + j) % NT2_PAT_LEN];
+    exp = va * vb;
   }
   if (!float_bits_eq(got, exp)) {
     if (*errs < 6)
@@ -4147,6 +4156,20 @@ static void test_large_nt_streaming2(void) {
     nt2_verify_grid("nt2_compact_add", &C, 2, 0.0f, pat_a, off, N, pat_b, off,
                     N, NULL);
 
+    // 1d2) subtractMat2 NT
+    subtractMat2(&C, &A, &B);
+    nt2_check_guards("nt2_compact_sub_guard", cp, COMPACT_SPAN, GUARD,
+                     SENTINEL);
+    nt2_verify_grid("nt2_compact_sub", &C, 5, 0.0f, pat_a, off, N, pat_b, off,
+                    N, NULL);
+
+    // 1d3) mulElemMat2 NT
+    mulElemMat2(&C, &A, &B);
+    nt2_check_guards("nt2_compact_mul_guard", cp, COMPACT_SPAN, GUARD,
+                     SENTINEL);
+    nt2_verify_grid("nt2_compact_mul", &C, 6, 0.0f, pat_a, off, N, pat_b, off,
+                    N, NULL);
+
     // 1e) copyMat2 NT (with planted special IEEE-754 bit patterns)
     const size_t sp_idx[3] = {1u, (size_t)(M / 2u) * N + 64u,
                               (size_t)(M - 1u) * N + (N - 2u)};
@@ -4212,6 +4235,20 @@ static void test_large_nt_streaming2(void) {
     nt2_verify_grid("nt2_pad_add", &C, 2, 0.0f, pat_a, off_a, PAD_RS, pat_b,
                     off_bc, PAD_RS, NULL);
 
+    // 2b2) subtractMat2 padded
+    subtractMat2(&C, &A, &B);
+    nt2_check_guards("nt2_pad_sub_guard", cp, PAD_SPAN, GUARD, SENTINEL);
+    nt2_check_row_pad("nt2_pad_sub_pad", cp, M, N, PAD_RS, SENTINEL);
+    nt2_verify_grid("nt2_pad_sub", &C, 5, 0.0f, pat_a, off_a, PAD_RS, pat_b,
+                    off_bc, PAD_RS, NULL);
+
+    // 2b3) mulElemMat2 padded
+    mulElemMat2(&C, &A, &B);
+    nt2_check_guards("nt2_pad_mul_guard", cp, PAD_SPAN, GUARD, SENTINEL);
+    nt2_check_row_pad("nt2_pad_mul_pad", cp, M, N, PAD_RS, SENTINEL);
+    nt2_verify_grid("nt2_pad_mul", &C, 6, 0.0f, pat_a, off_a, PAD_RS, pat_b,
+                    off_bc, PAD_RS, NULL);
+
     // 2c) copyMat2 padded (with planted special IEEE-754 bit patterns)
     const size_t sp_idx[3] = {1u, (size_t)(M / 2u) * PAD_RS + 64u,
                               (size_t)(M - 1u) * PAD_RS + (N - 2u)};
@@ -4266,6 +4303,16 @@ static void test_large_nt_streaming2(void) {
     nt2_verify_grid("nt2_wide_add", &C, 2, 0.0f, pat_a, off, WIDE_N, pat_b, off,
                     WIDE_N, NULL);
 
+    subtractMat2(&C, &A, &B);
+    nt2_check_guards("nt2_wide_sub_guard", cp, WIDE_SPAN, GUARD, SENTINEL);
+    nt2_verify_grid("nt2_wide_sub", &C, 5, 0.0f, pat_a, off, WIDE_N, pat_b, off,
+                    WIDE_N, NULL);
+
+    mulElemMat2(&C, &A, &B);
+    nt2_check_guards("nt2_wide_mul_guard", cp, WIDE_SPAN, GUARD, SENTINEL);
+    nt2_verify_grid("nt2_wide_mul", &C, 6, 0.0f, pat_a, off, WIDE_N, pat_b, off,
+                    WIDE_N, NULL);
+
     // Reuse buf_a (disjoint from C and D=B) for alpha=0 dummy A/B operands.
     for (uint32_t i = 0; i < WIDE_M; ++i)
       base_a[i] = NAN;
@@ -4298,33 +4345,99 @@ static void test_large_nt_streaming2(void) {
 // Wide-short MT in-place & tall-skinny compact 1D flattening coverage
 // ============================================================================
 
-static void verify_ew2_inplace_flat_case(const char *tag, uint32_t M,
-                                         uint32_t N, uint32_t pad, size_t off_a,
-                                         size_t off_b, float scale_beta,
-                                         float *base_a, float *base_b,
-                                         const float *pat_a, const float *pat_b,
-                                         float *nan_buf, size_t guard) {
+static void verify_ew2_inplace_flat_case(
+    const char *tag, uint32_t M, uint32_t N, uint32_t pad, size_t off_a,
+    size_t off_b, float scale_beta, float *base_a, float *base_b, float *base_c,
+    const float *pat_a, const float *pat_b, float *nan_buf, size_t guard) {
   const float SENTINEL = 12345.625f;
   const float AXPY_ALPHA = -1.5f;
   const uint32_t rs = N + pad;
   const size_t span = (size_t)M * rs;
   float *ap = base_a + off_a;
   float *bp = base_b + off_b;
+  float *cp = base_c + off_a;
   char step_tag[96];
 
   nt2_fill_repeat(ap, span, pat_a, NT2_PAT_LEN);
   nt2_fill_repeat(bp, span, pat_b, NT2_PAT_LEN);
   nt2_set_guards(ap, span, guard, SENTINEL);
   nt2_set_guards(bp, span, guard, SENTINEL);
+  nt2_set_guards(cp, span, guard, SENTINEL);
   if (pad > 0u) {
     nt2_set_row_pad(ap, M, N, rs, SENTINEL);
     nt2_set_row_pad(bp, M, N, rs, SENTINEL);
+    nt2_set_row_pad(cp, M, N, rs, SENTINEL);
   }
 
   Mat2 A = {M, N, rs, 1u, ap};
   Mat2 B = {M, N, rs, 1u, bp};
+  Mat2 C = {M, N, rs, 1u, cp};
   Mat2 Ga = {M, 1u, 1u, 1u, nan_buf};
   Mat2 Gb = {1u, N, N, 1u, nan_buf};
+
+  // 0a) subtractMat2 out-of-place: C = a0 - b0
+  subtractMat2(&C, &A, &B);
+  snprintf(step_tag, sizeof(step_tag), "%s_sub_guard", tag);
+  nt2_check_guards(step_tag, cp, span, guard, SENTINEL);
+  if (pad > 0u) {
+    snprintf(step_tag, sizeof(step_tag), "%s_sub_pad", tag);
+    nt2_check_row_pad(step_tag, cp, M, N, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_sub", tag);
+  {
+    size_t idx = 0u;
+    int errs = 0;
+    for (uint32_t i = 0; i < M; ++i) {
+      const float *row = cp + (size_t)i * rs;
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = pat_a[idx] - pat_b[idx];
+        if (!float_bits_eq(row[j], exp)) {
+          if (errs < 6)
+            check_fail(step_tag, row[j], exp, i, j);
+          else
+            ++g_failures;
+          ++errs;
+        }
+        if (++idx == NT2_PAT_LEN)
+          idx = 0u;
+      }
+      idx += pad;
+      if (idx >= NT2_PAT_LEN)
+        idx -= NT2_PAT_LEN;
+    }
+  }
+
+  // 0b) mulElemMat2 out-of-place: C = a0 * b0
+  mulElemMat2(&C, &A, &B);
+  snprintf(step_tag, sizeof(step_tag), "%s_mul_guard", tag);
+  nt2_check_guards(step_tag, cp, span, guard, SENTINEL);
+  if (pad > 0u) {
+    snprintf(step_tag, sizeof(step_tag), "%s_mul_pad", tag);
+    nt2_check_row_pad(step_tag, cp, M, N, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_mul", tag);
+  {
+    size_t idx = 0u;
+    int errs = 0;
+    for (uint32_t i = 0; i < M; ++i) {
+      const float *row = cp + (size_t)i * rs;
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = pat_a[idx] * pat_b[idx];
+        if (!float_bits_eq(row[j], exp)) {
+          if (errs < 6)
+            check_fail(step_tag, row[j], exp, i, j);
+          else
+            ++g_failures;
+          ++errs;
+        }
+        if (++idx == NT2_PAT_LEN)
+          idx = 0u;
+      }
+      idx += pad;
+      if (idx >= NT2_PAT_LEN)
+        idx -= NT2_PAT_LEN;
+    }
+  }
 
   // 1) addMat2InPlace: A = a0 + b0
   addMat2InPlace(&A, &B);
@@ -4423,6 +4536,73 @@ static void verify_ew2_inplace_flat_case(const char *tag, uint32_t M,
         idx -= NT2_PAT_LEN;
     }
   }
+
+  // 4) Reset A = a0, then subtractMat2InPlace: A = a0 - b0
+  nt2_fill_repeat(ap, span, pat_a, NT2_PAT_LEN);
+  if (pad > 0u)
+    nt2_set_row_pad(ap, M, N, rs, SENTINEL);
+  subtractMat2InPlace(&A, &B);
+  snprintf(step_tag, sizeof(step_tag), "%s_sub_ip_guard", tag);
+  nt2_check_guards(step_tag, ap, span, guard, SENTINEL);
+  if (pad > 0u) {
+    snprintf(step_tag, sizeof(step_tag), "%s_sub_ip_pad", tag);
+    nt2_check_row_pad(step_tag, ap, M, N, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_sub_ip", tag);
+  {
+    size_t idx = 0u;
+    int errs = 0;
+    for (uint32_t i = 0; i < M; ++i) {
+      const float *row = ap + (size_t)i * rs;
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = pat_a[idx] - pat_b[idx];
+        if (!float_bits_eq(row[j], exp)) {
+          if (errs < 6)
+            check_fail(step_tag, row[j], exp, i, j);
+          else
+            ++g_failures;
+          ++errs;
+        }
+        if (++idx == NT2_PAT_LEN)
+          idx = 0u;
+      }
+      idx += pad;
+      if (idx >= NT2_PAT_LEN)
+        idx -= NT2_PAT_LEN;
+    }
+  }
+
+  // 5) mulElemMat2InPlace: A = (a0 - b0) * b0
+  mulElemMat2InPlace(&A, &B);
+  snprintf(step_tag, sizeof(step_tag), "%s_mul_ip_guard", tag);
+  nt2_check_guards(step_tag, ap, span, guard, SENTINEL);
+  if (pad > 0u) {
+    snprintf(step_tag, sizeof(step_tag), "%s_mul_ip_pad", tag);
+    nt2_check_row_pad(step_tag, ap, M, N, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_mul_ip", tag);
+  {
+    size_t idx = 0u;
+    int errs = 0;
+    for (uint32_t i = 0; i < M; ++i) {
+      const float *row = ap + (size_t)i * rs;
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = (pat_a[idx] - pat_b[idx]) * pat_b[idx];
+        if (!float_bits_eq(row[j], exp)) {
+          if (errs < 6)
+            check_fail(step_tag, row[j], exp, i, j);
+          else
+            ++g_failures;
+          ++errs;
+        }
+        if (++idx == NT2_PAT_LEN)
+          idx = 0u;
+      }
+      idx += pad;
+      if (idx >= NT2_PAT_LEN)
+        idx -= NT2_PAT_LEN;
+    }
+  }
 }
 
 static void test_ew2_wide_and_tall_flat(void) {
@@ -4436,14 +4616,16 @@ static void test_ew2_wide_and_tall_flat(void) {
 
   float *raw_a = (float *)malloc(RAW_CAP * sizeof(float));
   float *raw_b = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_c = (float *)malloc(RAW_CAP * sizeof(float));
   float *pat_a = (float *)malloc((size_t)NT2_PAT_LEN * sizeof(float));
   float *pat_b = (float *)malloc((size_t)NT2_PAT_LEN * sizeof(float));
   float *nan_buf = (float *)malloc((size_t)WIDE_N * sizeof(float));
-  if (!raw_a || !raw_b || !pat_a || !pat_b || !nan_buf) {
+  if (!raw_a || !raw_b || !raw_c || !pat_a || !pat_b || !nan_buf) {
     fprintf(stderr, "FAIL [test_ew2_wide_and_tall_flat]: allocation failed\n");
     ++g_failures;
     free(raw_a);
     free(raw_b);
+    free(raw_c);
     free(pat_a);
     free(pat_b);
     free(nan_buf);
@@ -4451,8 +4633,8 @@ static void test_ew2_wide_and_tall_flat(void) {
   }
 
   // Exact dyadic patterns (odd/16 and non-zero halves) guarantee bit-exact
-  // results across addInPlace, axpy(-1.5f), and scaleInPlace(1.75f / -2.25f)
-  // regardless of FMA contraction.
+  // results across addInPlace, axpy(-1.5f), scaleInPlace(1.75f / -2.25f),
+  // subtract[InPlace], and mulElem[InPlace] regardless of FMA contraction.
   for (uint32_t k = 0; k < NT2_PAT_LEN; ++k) {
     uint64_t ha = nt2_splitmix64((uint64_t)k ^ 0x55AA33CC11EE7799ULL);
     int32_t qa = (int32_t)(ha % 512u) - 256;
@@ -4469,33 +4651,1760 @@ static void test_ew2_wide_and_tall_flat(void) {
 
   float *base_a = nt2_align64_guard_base(raw_a, GUARD);
   float *base_b = nt2_align64_guard_base(raw_b, GUARD);
+  float *base_c = nt2_align64_guard_base(raw_c, GUARD);
 
   // 1) Wide-short matrices (8 x 131072 = 1M > MAT2_ELEMENTWISE_THREAD_MIN_WORK)
   //    in both compact and row-padded layouts.
   verify_ew2_inplace_flat_case("ew2_wide_compact_8x131072", WIDE_M, WIDE_N, 0u,
-                               1u, 4u, 1.75f, base_a, base_b, pat_a, pat_b,
-                               nan_buf, GUARD);
-  verify_ew2_inplace_flat_case("ew2_wide_padded_8x131072", WIDE_M, WIDE_N,
-                               WIDE_PAD, 1u, 4u, 1.75f, base_a, base_b, pat_a,
+                               1u, 4u, 1.75f, base_a, base_b, base_c, pat_a,
                                pat_b, nan_buf, GUARD);
+  verify_ew2_inplace_flat_case("ew2_wide_padded_8x131072", WIDE_M, WIDE_N,
+                               WIDE_PAD, 1u, 4u, 1.75f, base_a, base_b, base_c,
+                               pat_a, pat_b, nan_buf, GUARD);
 
   // 2) Compact tall-skinny matrices with odd short columns (> 512K -> MT)
   //    exercising 1D flattening and unaligned starts / odd scalar tails.
   verify_ew2_inplace_flat_case("ew2_tall_131072x5", 131072u, 5u, 0u, 1u, 1u,
-                               -2.25f, base_a, base_b, pat_a, pat_b, nan_buf,
-                               GUARD);
+                               -2.25f, base_a, base_b, base_c, pat_a, pat_b,
+                               nan_buf, GUARD);
   verify_ew2_inplace_flat_case("ew2_tall_131072x7", 131072u, 7u, 0u, 4u, 1u,
-                               -2.25f, base_a, base_b, pat_a, pat_b, nan_buf,
-                               GUARD);
+                               -2.25f, base_a, base_b, base_c, pat_a, pat_b,
+                               nan_buf, GUARD);
   verify_ew2_inplace_flat_case("ew2_tall_65537x9_odd", 65537u, 9u, 0u, 3u, 2u,
-                               -2.25f, base_a, base_b, pat_a, pat_b, nan_buf,
-                               GUARD);
+                               -2.25f, base_a, base_b, base_c, pat_a, pat_b,
+                               nan_buf, GUARD);
 
   free(raw_a);
   free(raw_b);
+  free(raw_c);
   free(pat_a);
   free(pat_b);
   free(nan_buf);
+}
+
+// ============================================================================
+// P0-3: subtractMat2[InPlace] & mulElemMat2[InPlace] comprehensive coverage
+// ============================================================================
+
+static void test_sub_mul_elem2(Rng *rng) {
+  const float SENTINEL = 12345.625f;
+
+  // 1) Zero dimensions: safely no-op without touching guarded memory.
+  {
+    const uint32_t zdims[3][2] = {{0u, 0u}, {0u, 5u}, {5u, 0u}};
+    float guard[16];
+    for (size_t i = 0; i < 16u; ++i)
+      guard[i] = SENTINEL;
+    for (size_t t = 0; t < 3u; ++t) {
+      uint32_t r = zdims[t][0], c = zdims[t][1];
+      Mat2 A = {r, c, c + 2u, 1u, guard};
+      Mat2 B = {r, c, c + 2u, 1u, guard + 8u};
+      Mat2 C = {r, c, c + 2u, 1u, guard};
+      subtractMat2(&C, &A, &B);
+      subtractMat2InPlace(&A, &B);
+      mulElemMat2(&C, &A, &B);
+      mulElemMat2InPlace(&A, &B);
+      for (size_t i = 0; i < 16u; ++i) {
+        if (!float_bits_eq(guard[i], SENTINEL)) {
+          check_fail("sub_mul_zero_guard", guard[i], SENTINEL, (uint32_t)t,
+                     (uint32_t)i);
+          break;
+        }
+      }
+    }
+  }
+
+  // 2) Small/medium shapes across compact, padded, transposed, and
+  //    double-non-1 arbitrary strides with sentinel verification.
+  const uint32_t dims[][2] = {
+      {1u, 1u},   {1u, 17u},  {17u, 1u},    {3u, 19u},
+      {19u, 33u}, {64u, 65u}, {257u, 263u},
+  };
+  for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); ++d) {
+    const uint32_t M = dims[d][0];
+    const uint32_t N = dims[d][1];
+
+    // 2a) Compact (pad=0), padded (pad=5), transposed (pad=5).
+    for (int mode = 0; mode < 3; ++mode) {
+      const int trans = (mode == 2);
+      const uint32_t pad = (mode == 0) ? 0u : 5u;
+      const uint32_t br = trans ? N : M;
+      const uint32_t bc = trans ? M : N;
+      const uint32_t stride = bc + pad;
+      const size_t total = (size_t)(br + 1u) * stride + 1u;
+
+      float *ab = (float *)malloc(total * sizeof(float));
+      float *a0 = (float *)malloc(total * sizeof(float));
+      float *bb = (float *)malloc(total * sizeof(float));
+      float *cb = (float *)malloc(total * sizeof(float));
+      for (size_t idx = 0; idx < total; ++idx) {
+        ab[idx] = SENTINEL;
+        bb[idx] = SENTINEL;
+        cb[idx] = SENTINEL;
+      }
+
+      Mat2 Ab = {br, bc, stride, 1u, ab};
+      Mat2 Bb = {br, bc, stride, 1u, bb};
+      Mat2 Cb = {br, bc, stride, 1u, cb};
+      Mat2 A = trans ? transposeMat2(&Ab) : Ab;
+      Mat2 B = trans ? transposeMat2(&Bb) : Bb;
+      Mat2 C = trans ? transposeMat2(&Cb) : Cb;
+      fill_rand(&A, rng);
+      fill_rand(&B, rng);
+      memcpy(a0, ab, total * sizeof(float));
+      Mat2 A0b = {br, bc, stride, 1u, a0};
+      Mat2 A0 = trans ? transposeMat2(&A0b) : A0b;
+
+      subtractMat2(&C, &A, &B);
+      check_padded_sentinels("sub2_pad", cb, br, bc, stride, total, SENTINEL);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_elem(&A0, i, j) - get_elem(&B, i, j);
+          float got = get_elem(&C, i, j);
+          if (isnan(got) || fabsf(got - exp) > 1e-6f) {
+            check_fail("subtractMat2", got, exp, i, j);
+            i = M;
+            break;
+          }
+        }
+      }
+
+      mulElemMat2(&C, &A, &B);
+      check_padded_sentinels("mul2_pad", cb, br, bc, stride, total, SENTINEL);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_elem(&A0, i, j) * get_elem(&B, i, j);
+          float got = get_elem(&C, i, j);
+          if (isnan(got) || fabsf(got - exp) > 1e-6f) {
+            check_fail("mulElemMat2", got, exp, i, j);
+            i = M;
+            break;
+          }
+        }
+      }
+
+      subtractMat2InPlace(&A, &B);
+      check_padded_sentinels("sub2_ip_pad", ab, br, bc, stride, total,
+                             SENTINEL);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_elem(&A0, i, j) - get_elem(&B, i, j);
+          float got = get_elem(&A, i, j);
+          if (isnan(got) || fabsf(got - exp) > 1e-6f) {
+            check_fail("subtractMat2InPlace", got, exp, i, j);
+            i = M;
+            break;
+          }
+        }
+      }
+
+      memcpy(ab, a0, total * sizeof(float));
+      mulElemMat2InPlace(&A, &B);
+      check_padded_sentinels("mul2_ip_pad", ab, br, bc, stride, total,
+                             SENTINEL);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_elem(&A0, i, j) * get_elem(&B, i, j);
+          float got = get_elem(&A, i, j);
+          if (isnan(got) || fabsf(got - exp) > 1e-6f) {
+            check_fail("mulElemMat2InPlace", got, exp, i, j);
+            i = M;
+            break;
+          }
+        }
+      }
+
+      free(ab);
+      free(a0);
+      free(bb);
+      free(cb);
+    }
+
+    // 2b) Arbitrary double-non-1 strides + full sentinel verification.
+    if (M <= 64u && N <= 65u) {
+      const uint32_t rs = 3u;
+      const uint32_t cs = M * rs + 5u;
+      const size_t cap = (size_t)M * rs + (size_t)N * cs + 8u;
+      float *ab = (float *)malloc(cap * sizeof(float));
+      float *a0 = (float *)malloc(cap * sizeof(float));
+      float *bb = (float *)malloc(cap * sizeof(float));
+      float *cb = (float *)malloc(cap * sizeof(float));
+      unsigned char *in_view = (unsigned char *)calloc(cap, 1u);
+      for (size_t idx = 0; idx < cap; ++idx) {
+        ab[idx] = SENTINEL;
+        bb[idx] = SENTINEL;
+        cb[idx] = SENTINEL;
+      }
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j)
+          in_view[(size_t)i * rs + (size_t)j * cs] = 1u;
+
+      Mat2 A = {M, N, rs, cs, ab};
+      Mat2 A0 = {M, N, rs, cs, a0};
+      Mat2 B = {M, N, rs, cs, bb};
+      Mat2 C = {M, N, rs, cs, cb};
+      fill_rand(&A, rng);
+      fill_rand(&B, rng);
+      memcpy(a0, ab, cap * sizeof(float));
+
+      subtractMat2(&C, &A, &B);
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_elem(&A0, i, j) - get_elem(&B, i, j);
+          if (fabsf(get_elem(&C, i, j) - exp) > 1e-6f) {
+            check_fail("sub2_arb", get_elem(&C, i, j), exp, i, j);
+            i = M;
+            break;
+          }
+        }
+      for (size_t idx = 0; idx < cap; ++idx)
+        if (!in_view[idx] && !float_bits_eq(cb[idx], SENTINEL)) {
+          check_fail("sub2_arb_sent", cb[idx], SENTINEL, (uint32_t)idx, 0u);
+          break;
+        }
+
+      mulElemMat2(&C, &A, &B);
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_elem(&A0, i, j) * get_elem(&B, i, j);
+          if (fabsf(get_elem(&C, i, j) - exp) > 1e-6f) {
+            check_fail("mul2_arb", get_elem(&C, i, j), exp, i, j);
+            i = M;
+            break;
+          }
+        }
+      for (size_t idx = 0; idx < cap; ++idx)
+        if (!in_view[idx] && !float_bits_eq(cb[idx], SENTINEL)) {
+          check_fail("mul2_arb_sent", cb[idx], SENTINEL, (uint32_t)idx, 0u);
+          break;
+        }
+
+      subtractMat2InPlace(&A, &B);
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_elem(&A0, i, j) - get_elem(&B, i, j);
+          if (fabsf(get_elem(&A, i, j) - exp) > 1e-6f) {
+            check_fail("sub2_ip_arb", get_elem(&A, i, j), exp, i, j);
+            i = M;
+            break;
+          }
+        }
+      for (size_t idx = 0; idx < cap; ++idx)
+        if (!in_view[idx] && !float_bits_eq(ab[idx], SENTINEL)) {
+          check_fail("sub2_ip_arb_sent", ab[idx], SENTINEL, (uint32_t)idx, 0u);
+          break;
+        }
+
+      memcpy(ab, a0, cap * sizeof(float));
+      mulElemMat2InPlace(&A, &B);
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_elem(&A0, i, j) * get_elem(&B, i, j);
+          if (fabsf(get_elem(&A, i, j) - exp) > 1e-6f) {
+            check_fail("mul2_ip_arb", get_elem(&A, i, j), exp, i, j);
+            i = M;
+            break;
+          }
+        }
+      for (size_t idx = 0; idx < cap; ++idx)
+        if (!in_view[idx] && !float_bits_eq(ab[idx], SENTINEL)) {
+          check_fail("mul2_ip_arb_sent", ab[idx], SENTINEL, (uint32_t)idx, 0u);
+          break;
+        }
+
+      free(in_view);
+      free(ab);
+      free(a0);
+      free(bb);
+      free(cb);
+    }
+  }
+}
+
+// ============================================================================
+// P0-2: Tiny GEMM & Bidirectional Pack-Free GEMV (Row-GEMV + Col-GEMV)
+// ============================================================================
+
+static void verify_gemm2_arb_and_nan_dc(const char *tag, uint32_t M, uint32_t N,
+                                        uint32_t K, Rng *rng) {
+  const float SENTINEL = 12345.625f;
+  const uint32_t a_rs = 2u, a_cs = M * a_rs + 3u;
+  const uint32_t b_rs = 3u, b_cs = K * b_rs + 2u;
+  const uint32_t c_rs = 2u, c_cs = M * c_rs + 3u;
+  const uint32_t d_rs = 3u, d_cs = M * d_rs + 2u;
+  const size_t cap_a = (size_t)M * a_rs + (size_t)K * a_cs + 8u;
+  const size_t cap_b = (size_t)K * b_rs + (size_t)N * b_cs + 8u;
+  const size_t cap_c = (size_t)M * c_rs + (size_t)N * c_cs + 8u;
+  const size_t cap_d = (size_t)M * d_rs + (size_t)N * d_cs + 8u;
+
+  float *ab = (float *)calloc(cap_a, sizeof(float));
+  float *bb = (float *)calloc(cap_b, sizeof(float));
+  float *cb = (float *)malloc(cap_c * sizeof(float));
+  float *db = (float *)calloc(cap_d, sizeof(float));
+  double *ref = (double *)calloc((size_t)M * N + 1u, sizeof(double));
+  unsigned char *in_c = (unsigned char *)calloc(cap_c, 1u);
+  if (!ab || !bb || !cb || !db || !ref || !in_c) {
+    fprintf(stderr, "FAIL [%s]: allocation failed\n", tag);
+    ++g_failures;
+    free(ab);
+    free(bb);
+    free(cb);
+    free(db);
+    free(ref);
+    free(in_c);
+    return;
+  }
+
+  for (size_t idx = 0; idx < cap_c; ++idx)
+    cb[idx] = SENTINEL;
+  for (uint32_t i = 0; i < M; ++i)
+    for (uint32_t j = 0; j < N; ++j)
+      in_c[(size_t)i * c_rs + (size_t)j * c_cs] = 1u;
+
+  Mat2 A = {M, K, a_rs, a_cs, ab};
+  Mat2 B = {K, N, b_rs, b_cs, bb};
+  Mat2 C = {M, N, c_rs, c_cs, cb};
+  Mat2 D = {M, N, d_rs, d_cs, db};
+  fill_rand(&A, rng);
+  fill_rand(&B, rng);
+  fill_rand(&D, rng);
+
+  // Case 1: D == C with NaN-filled C and beta == 0.0f (must NOT produce NaN).
+  fillMat2(&C, NAN);
+  ref_gemm(ref, &A, &B, -1.5f, &C, 0.0f, M, N, K);
+  gemmMat2(&C, &A, &B, -1.5f, &C, 0.0f);
+  float tol = 1e-4f * (1.0f + sqrtf((float)K) * 2.5f);
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float got = get_elem(&C, i, j);
+      float exp = (float)ref[(size_t)i * N + j];
+      if (isnan(got) || fabsf(got - exp) > tol) {
+        check_fail(tag, got, exp, i, j);
+        i = M;
+        break;
+      }
+    }
+  }
+  for (size_t idx = 0; idx < cap_c; ++idx) {
+    if (!in_c[idx] && !float_bits_eq(cb[idx], SENTINEL)) {
+      check_fail(tag, cb[idx], SENTINEL, (uint32_t)idx, 0u);
+      break;
+    }
+  }
+
+  // Case 2: D != C with alpha=-1.5, beta=-0.75.
+  ref_gemm(ref, &A, &B, -1.5f, &D, -0.75f, M, N, K);
+  gemmMat2(&C, &A, &B, -1.5f, &D, -0.75f);
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float got = get_elem(&C, i, j);
+      float exp = (float)ref[(size_t)i * N + j];
+      if (isnan(got) || fabsf(got - exp) > tol) {
+        check_fail(tag, got, exp, i, j);
+        i = M;
+        break;
+      }
+    }
+  }
+  for (size_t idx = 0; idx < cap_c; ++idx) {
+    if (!in_c[idx] && !float_bits_eq(cb[idx], SENTINEL)) {
+      check_fail(tag, cb[idx], SENTINEL, (uint32_t)idx, 0u);
+      break;
+    }
+  }
+
+  // Case 3: D == C in-place with finite C and beta=1.0f.
+  fill_rand(&C, rng);
+  ref_gemm(ref, &A, &B, 1.0f, &C, 1.0f, M, N, K);
+  gemmMat2(&C, &A, &B, 1.0f, &C, 1.0f);
+  for (uint32_t i = 0; i < M; ++i) {
+    for (uint32_t j = 0; j < N; ++j) {
+      float got = get_elem(&C, i, j);
+      float exp = (float)ref[(size_t)i * N + j];
+      if (isnan(got) || fabsf(got - exp) > tol) {
+        check_fail(tag, got, exp, i, j);
+        i = M;
+        break;
+      }
+    }
+  }
+  for (size_t idx = 0; idx < cap_c; ++idx) {
+    if (!in_c[idx] && !float_bits_eq(cb[idx], SENTINEL)) {
+      check_fail(tag, cb[idx], SENTINEL, (uint32_t)idx, 0u);
+      break;
+    }
+  }
+
+  free(ab);
+  free(bb);
+  free(cb);
+  free(db);
+  free(ref);
+  free(in_c);
+}
+
+static void check_1d_vec_sentinels(const char *tag, const float *base,
+                                   size_t guard, uint32_t len, uint32_t stride,
+                                   float sentinel) {
+  for (size_t g = 0; g < guard; ++g) {
+    if (!float_bits_eq(base[g], sentinel)) {
+      check_fail(tag, base[g], sentinel, 0u, (uint32_t)g);
+      return;
+    }
+  }
+  const float *p = base + guard;
+  if (stride > 1u) {
+    for (uint32_t i = 0; i < len; ++i) {
+      for (uint32_t s = 1u; s < stride; ++s) {
+        float v = p[(size_t)i * stride + s];
+        if (!float_bits_eq(v, sentinel)) {
+          check_fail(tag, v, sentinel, i, s);
+          return;
+        }
+      }
+    }
+  }
+  const size_t end = (size_t)len * stride;
+  for (size_t g = 0; g < guard; ++g) {
+    if (!float_bits_eq(p[end + g], sentinel)) {
+      check_fail(tag, p[end + g], sentinel, 1u, (uint32_t)g);
+      return;
+    }
+  }
+}
+
+// Run all (alpha, d_mode, beta) combinations on a prepared Row-GEMV view
+// (M == 1) against precomputed dot_ref[j] = sum_k A[0,k] * B[k,j].
+static void run_row_gemv_combos(const char *tag, const Mat2 *A, const Mat2 *B,
+                                Mat2 *C, float *c_raw, size_t c_guard,
+                                const Mat2 *D, const float *c_orig,
+                                const double *dot_ref, float sentinel) {
+  const uint32_t N = C->cols;
+  const uint32_t K = A->cols;
+  const float alphas[2] = {1.0f, -1.5f};
+  // {d_mode: 0=NULL, 1=D!=C, 2=D==C, beta}
+  const int d_modes[8] = {0, 0, 1, 1, 1, 2, 2, 2};
+  const float betas[8] = {0.0f, 1.0f, 0.0f, 1.0f, -0.75f, 0.0f, 1.0f, -0.75f};
+
+  for (int ai = 0; ai < 2; ++ai) {
+    const float alpha = alphas[ai];
+    for (int ci = 0; ci < 8; ++ci) {
+      const int d_mode = d_modes[ci];
+      const float beta = betas[ci];
+      const int has_d = (d_mode != 0 && beta != 0.0f);
+      const float tol =
+          1e-4f *
+          (1.0f + sqrtf((float)K) * (fabsf(alpha) + 1.0f) + fabsf(beta));
+
+      // Reset C sentinels and logical contents.
+      const size_t c_span = (size_t)N * C->col_stride;
+      for (size_t idx = 0; idx < c_guard + c_span + c_guard; ++idx)
+        c_raw[idx] = sentinel;
+      if (d_mode == 2 && beta != 0.0f) {
+        for (uint32_t j = 0; j < N; ++j)
+          C->data[(size_t)j * C->col_stride] = c_orig[j];
+      } else {
+        for (uint32_t j = 0; j < N; ++j)
+          C->data[(size_t)j * C->col_stride] = NAN;
+      }
+
+      const Mat2 *D_ptr = (d_mode == 0) ? NULL : (d_mode == 2 ? C : D);
+      if (alpha == 1.0f && d_mode == 0 && beta == 0.0f)
+        mulMat2(C, A, B);
+      else
+        gemmMat2(C, A, B, alpha, D_ptr, beta);
+
+      int errs = 0;
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        double acc = (double)alpha * dot_ref[j];
+        if (has_d) {
+          float dv = (d_mode == 2) ? c_orig[j] : get_elem(D, 0u, j);
+          acc += (double)beta * (double)dv;
+        }
+        float got = get_elem(C, 0u, j);
+        float exp = (float)acc;
+        if (isnan(got) || fabsf(got - exp) > tol) {
+          check_fail(tag, got, exp, (uint32_t)(ai * 8 + ci), j);
+          ++errs;
+        }
+      }
+      check_1d_vec_sentinels(tag, c_raw, c_guard, N, C->col_stride, sentinel);
+    }
+  }
+}
+
+// Run all (alpha, d_mode, beta) combinations on a prepared Col-GEMV view
+// (N == 1) against precomputed dot_ref[i] = sum_k A[i,k] * B[k,0].
+static void run_col_gemv_combos(const char *tag, const Mat2 *A, const Mat2 *B,
+                                Mat2 *C, float *c_raw, size_t c_guard,
+                                const Mat2 *D, const float *c_orig,
+                                const double *dot_ref, float sentinel) {
+  const uint32_t M = C->rows;
+  const uint32_t K = A->cols;
+  const float alphas[2] = {1.0f, -1.25f};
+  const int d_modes[7] = {0, 1, 1, 1, 2, 2, 2};
+  const float betas[7] = {0.0f, 0.0f, 1.0f, -0.75f, 0.0f, 1.0f, -0.75f};
+
+  for (int ai = 0; ai < 2; ++ai) {
+    const float alpha = alphas[ai];
+    for (int ci = 0; ci < 7; ++ci) {
+      const int d_mode = d_modes[ci];
+      const float beta = betas[ci];
+      const int has_d = (d_mode != 0 && beta != 0.0f);
+      const float tol =
+          1e-4f *
+          (1.0f + sqrtf((float)K) * (fabsf(alpha) + 1.0f) + fabsf(beta));
+
+      const size_t c_span = (size_t)M * C->row_stride;
+      for (size_t idx = 0; idx < c_guard + c_span + c_guard; ++idx)
+        c_raw[idx] = sentinel;
+      if (d_mode == 2 && beta != 0.0f) {
+        for (uint32_t i = 0; i < M; ++i)
+          C->data[(size_t)i * C->row_stride] = c_orig[i];
+      } else {
+        for (uint32_t i = 0; i < M; ++i)
+          C->data[(size_t)i * C->row_stride] = NAN;
+      }
+
+      const Mat2 *D_ptr = (d_mode == 0) ? NULL : (d_mode == 2 ? C : D);
+      if (alpha == 1.0f && d_mode == 0 && beta == 0.0f)
+        mulMat2(C, A, B);
+      else
+        gemmMat2(C, A, B, alpha, D_ptr, beta);
+
+      int errs = 0;
+      for (uint32_t i = 0; i < M && errs < 3; ++i) {
+        double acc = (double)alpha * dot_ref[i];
+        if (has_d) {
+          float dv = (d_mode == 2) ? c_orig[i] : get_elem(D, i, 0u);
+          acc += (double)beta * (double)dv;
+        }
+        float got = get_elem(C, i, 0u);
+        float exp = (float)acc;
+        if (isnan(got) || fabsf(got - exp) > tol) {
+          check_fail(tag, got, exp, i, (uint32_t)(ai * 7 + ci));
+          ++errs;
+        }
+      }
+      check_1d_vec_sentinels(tag, c_raw, c_guard, M, C->row_stride, sentinel);
+    }
+  }
+}
+
+static void test_tiny_and_gemv2(Rng *rng) {
+  const float SENTINEL = 12345.625f;
+  const size_t GUARD = 16u;
+
+  // 1) Teaching & boundary Tiny GEMM + 1x1xK shapes (incl. >4096 K-block and
+  //    extreme aspect ratio 2x2048x1 == MATMUL_TINY_MAX_WORK).
+  {
+    const uint32_t tiny_shapes[][3] = {
+        {1u, 1u, 1u},    {1u, 1u, 17u},   {1u, 1u, 4500u}, {4u, 2u, 3u},
+        {4u, 1u, 3u},    {2u, 3u, 4u},    {4u, 4u, 4u},    {7u, 9u, 13u},
+        {16u, 16u, 16u}, {2u, 2048u, 1u},
+    };
+    for (size_t s = 0; s < sizeof(tiny_shapes) / sizeof(tiny_shapes[0]); ++s) {
+      uint32_t M = tiny_shapes[s][0];
+      uint32_t N = tiny_shapes[s][1];
+      uint32_t K = tiny_shapes[s][2];
+      char tag[64];
+      snprintf(tag, sizeof(tag), "tiny_%ux%ux%u_NN", M, N, K);
+      verify_gemm_case(tag, M, N, K, 0, 0, 0, 0, 0, 1.0f, 0.0f, rng);
+      snprintf(tag, sizeof(tag), "tiny_%ux%ux%u_NT_D", M, N, K);
+      verify_gemm_case(tag, M, N, K, 0, 1, 0, 0, 1, -1.5f, -0.75f, rng);
+      snprintf(tag, sizeof(tag), "tiny_%ux%ux%u_TN_DC", M, N, K);
+      verify_gemm_case(tag, M, N, K, 1, 0, 0, 0, 2, 1.25f, 0.5f, rng);
+      snprintf(tag, sizeof(tag), "tiny_%ux%ux%u_TT_tC", M, N, K);
+      verify_gemm_case(tag, M, N, K, 1, 1, 1, 1, 1, 1.0f, 1.0f, rng);
+      snprintf(tag, sizeof(tag), "tiny_%ux%ux%u_arb_nanDC", M, N, K);
+      verify_gemm2_arb_and_nan_dc(tag, M, N, K, rng);
+    }
+  }
+
+  // 2) Comprehensive Row-GEMV (M == 1) sweep across strip boundaries,
+  //    G1/G2/strided-A/strided-CD/double-non-1 layouts, alpha, beta, D modes.
+  {
+    const uint32_t Ns[] = {1u, 3u, 4u, 7u, 16u, 33u, 64u, 1025u, 2049u};
+    const uint32_t Ks[] = {1u, 7u, 65u, 513u};
+    const uint32_t MAX_N = 2049u;
+    const uint32_t MAX_K = 513u;
+    const size_t A_CAP = (size_t)MAX_K * 3u + 16u;
+    const size_t B_CAP = (size_t)MAX_N * ((size_t)MAX_K * 2u + 8u) + 16u;
+    const size_t C_CAP = GUARD + (size_t)MAX_N * 3u + GUARD;
+    const size_t D_CAP = (size_t)MAX_N * 3u + 16u;
+
+    float *a_buf = (float *)malloc(A_CAP * sizeof(float));
+    float *b_buf = (float *)malloc(B_CAP * sizeof(float));
+    float *c_raw = (float *)malloc(C_CAP * sizeof(float));
+    float *d_buf = (float *)malloc(D_CAP * sizeof(float));
+    float *c_orig = (float *)malloc((size_t)MAX_N * sizeof(float));
+    double *dot_ref = (double *)malloc((size_t)MAX_N * sizeof(double));
+    if (!a_buf || !b_buf || !c_raw || !d_buf || !c_orig || !dot_ref) {
+      fprintf(stderr, "FAIL [test_tiny_and_gemv2]: Row-GEMV alloc failed\n");
+      ++g_failures;
+      free(a_buf);
+      free(b_buf);
+      free(c_raw);
+      free(d_buf);
+      free(c_orig);
+      free(dot_ref);
+      return;
+    }
+
+    for (size_t ni = 0; ni < sizeof(Ns) / sizeof(Ns[0]); ++ni) {
+      const uint32_t N = Ns[ni];
+      for (size_t ki = 0; ki < sizeof(Ks) / sizeof(Ks[0]); ++ki) {
+        const uint32_t K = Ks[ki];
+        // Layout:
+        //   0: G1 row-major (unit A/C/D)
+        //   1: G2 col-major B^T (unit A/C/D)
+        //   2: G1 + non-unit A & C/D
+        //   3: G2 + non-unit A & C/D
+        //   4: double-non-1 arbitrary B + non-unit A/C/D
+        for (int lay = 0; lay < 5; ++lay) {
+          uint32_t a_cs = (lay == 0 || lay == 1) ? 1u : (lay == 4 ? 2u : 3u);
+          uint32_t c_cs = (lay == 0 || lay == 1) ? 1u : (lay == 4 ? 2u : 3u);
+          uint32_t d_cs = (lay == 0 || lay == 1) ? 1u : (lay == 4 ? 3u : 2u);
+          uint32_t b_rs, b_cs;
+          if (lay == 0 || lay == 2) {
+            b_rs = N + 5u;
+            b_cs = 1u;
+          } else if (lay == 1 || lay == 3) {
+            b_rs = 1u;
+            b_cs = K + 5u;
+          } else {
+            b_rs = 2u;
+            b_cs = K * 2u + 3u;
+          }
+
+          Mat2 A = {1u, K, K * a_cs + 3u, a_cs, a_buf};
+          Mat2 B = {K, N, b_rs, b_cs, b_buf};
+          Mat2 C = {1u, N, N * c_cs + 3u, c_cs, c_raw + GUARD};
+          Mat2 D = {1u, N, N * d_cs + 3u, d_cs, d_buf};
+
+          fill_rand(&A, rng);
+          fill_rand(&B, rng);
+          fill_rand(&D, rng);
+          for (uint32_t j = 0; j < N; ++j)
+            c_orig[j] = rng_f(rng) * 2.0f - 1.0f;
+
+          for (uint32_t j = 0; j < N; ++j) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; ++k)
+              acc += (double)get_elem(&A, 0u, k) * (double)get_elem(&B, k, j);
+            dot_ref[j] = acc;
+          }
+
+          char tag[64];
+          snprintf(tag, sizeof(tag), "rgemv_N%u_K%u_L%d", N, K, lay);
+          run_row_gemv_combos(tag, &A, &B, &C, c_raw, GUARD, &D, c_orig,
+                              dot_ref, SENTINEL);
+        }
+      }
+    }
+
+    free(a_buf);
+    free(b_buf);
+    free(c_raw);
+    free(d_buf);
+    free(c_orig);
+    free(dot_ref);
+  }
+
+  // 3) Large multi-threaded Row-GEMV (>= 524,288) & multi-block K > 4096.
+  {
+    const uint32_t cases[][2] = {
+        {769u, 1029u}, // 791,301 >= 524,288 (MT G1, G2 zero-copy/scaled, arb)
+        {4200u, 200u}, // 840,000 >= 524,288, crosses MATMUL_GEMV_AX_BLOCK=4096
+        {4200u, 33u},  // inline < 524,288, crosses MATMUL_GEMV_AX_BLOCK=4096
+    };
+    const size_t MAX_K = 4200u;
+    const size_t MAX_N = 1029u;
+    const size_t B_CAP_ARB =
+        (size_t)769u * 2u + (size_t)MAX_N * (769u * 2u + 3u) + 16u;
+    const size_t B_CAP_BIGK = (size_t)MAX_K * (200u + 8u) + 16u;
+    const size_t B_CAP = B_CAP_ARB > B_CAP_BIGK ? B_CAP_ARB : B_CAP_BIGK;
+    float *a_buf = (float *)malloc((MAX_K * 3u + 16u) * sizeof(float));
+    float *b_buf = (float *)malloc(B_CAP * sizeof(float));
+    float *c_raw =
+        (float *)malloc((GUARD + MAX_N * 3u + GUARD) * sizeof(float));
+    float *d_buf = (float *)malloc((MAX_N * 3u + 16u) * sizeof(float));
+    float *c_orig = (float *)malloc(MAX_N * sizeof(float));
+    double *dot_ref = (double *)malloc(MAX_N * sizeof(double));
+    if (!a_buf || !b_buf || !c_raw || !d_buf || !c_orig || !dot_ref) {
+      fprintf(stderr, "FAIL [test_tiny_and_gemv2]: MT Row-GEMV alloc failed\n");
+      ++g_failures;
+      free(a_buf);
+      free(b_buf);
+      free(c_raw);
+      free(d_buf);
+      free(c_orig);
+      free(dot_ref);
+      return;
+    }
+
+    for (size_t ci = 0; ci < 3u; ++ci) {
+      const uint32_t K = cases[ci][0];
+      const uint32_t N = cases[ci][1];
+      const int max_lay = (ci == 0u) ? 5 : 4;
+      for (int lay = 0; lay < max_lay; ++lay) {
+        // 0: G1 unit, 1: G2 unit (tests alpha=1 zero-copy & alpha=-1.5 scaled),
+        // 2: G1 strided A/C/D, 3: G2 strided A/C/D, 4: double-non-1 strided B
+        uint32_t a_cs = (lay == 0 || lay == 1) ? 1u : 3u;
+        uint32_t c_cs = (lay == 0 || lay == 1) ? 1u : 2u;
+        uint32_t d_cs = (lay == 0 || lay == 1) ? 1u : 3u;
+        uint32_t b_rs, b_cs;
+        if (lay == 0 || lay == 2) {
+          b_rs = N + 5u;
+          b_cs = 1u;
+        } else if (lay == 1 || lay == 3) {
+          b_rs = 1u;
+          b_cs = K + 5u;
+        } else {
+          b_rs = 2u;
+          b_cs = K * 2u + 3u;
+        }
+
+        Mat2 A = {1u, K, K * a_cs + 3u, a_cs, a_buf};
+        Mat2 B = {K, N, b_rs, b_cs, b_buf};
+        Mat2 C = {1u, N, N * c_cs + 3u, c_cs, c_raw + GUARD};
+        Mat2 D = {1u, N, N * d_cs + 3u, d_cs, d_buf};
+        fill_rand(&A, rng);
+        fill_rand(&B, rng);
+        fill_rand(&D, rng);
+        for (uint32_t j = 0; j < N; ++j)
+          c_orig[j] = rng_f(rng) * 2.0f - 1.0f;
+        for (uint32_t j = 0; j < N; ++j) {
+          double acc = 0.0;
+          for (uint32_t k = 0; k < K; ++k)
+            acc += (double)get_elem(&A, 0u, k) * (double)get_elem(&B, k, j);
+          dot_ref[j] = acc;
+        }
+        char tag[64];
+        snprintf(tag, sizeof(tag), "mt_rgemv_K%u_N%u_L%d", K, N, lay);
+        run_row_gemv_combos(tag, &A, &B, &C, c_raw, GUARD, &D, c_orig, dot_ref,
+                            SENTINEL);
+      }
+    }
+
+    free(a_buf);
+    free(b_buf);
+    free(c_raw);
+    free(d_buf);
+    free(c_orig);
+    free(dot_ref);
+  }
+
+  // 4) Col-GEMV (N == 1): small/medium + large MT (M=1029, K=769) +
+  //    multi-block (M=200, K=4200), covering A row-major, A^T col-major,
+  //    double-non-1 strided A, strided B/C/D, D==C, NaN-C, and sentinels.
+  {
+    const uint32_t col_cases[][2] = {
+        {1u, 1u},     {3u, 7u},      {33u, 65u},
+        {1025u, 65u}, {1029u, 769u}, {200u, 4200u},
+    };
+    const size_t MAX_M = 1029u;
+    const size_t MAX_K = 4200u;
+    const size_t A_CAP_ARB =
+        (size_t)MAX_M * 2u + (size_t)769u * (MAX_M * 2u + 3u) + 16u;
+    const size_t A_CAP_BIGK = (size_t)MAX_K * (200u + 8u) + 16u;
+    const size_t A_CAP = A_CAP_ARB > A_CAP_BIGK ? A_CAP_ARB : A_CAP_BIGK;
+    float *a_buf = (float *)malloc(A_CAP * sizeof(float));
+    float *b_buf = (float *)malloc((MAX_K * 3u + 16u) * sizeof(float));
+    float *c_raw =
+        (float *)malloc((GUARD + MAX_M * 3u + GUARD) * sizeof(float));
+    float *d_buf = (float *)malloc((MAX_M * 3u + 16u) * sizeof(float));
+    float *c_orig = (float *)malloc(MAX_M * sizeof(float));
+    double *dot_ref = (double *)malloc(MAX_M * sizeof(double));
+    if (!a_buf || !b_buf || !c_raw || !d_buf || !c_orig || !dot_ref) {
+      fprintf(stderr, "FAIL [test_tiny_and_gemv2]: Col-GEMV alloc failed\n");
+      ++g_failures;
+      free(a_buf);
+      free(b_buf);
+      free(c_raw);
+      free(d_buf);
+      free(c_orig);
+      free(dot_ref);
+      return;
+    }
+
+    for (size_t ci = 0; ci < sizeof(col_cases) / sizeof(col_cases[0]); ++ci) {
+      const uint32_t M = col_cases[ci][0];
+      const uint32_t K = col_cases[ci][1];
+      const int max_lay = (K <= 769u) ? 5 : 4;
+      for (int lay = 0; lay < max_lay; ++lay) {
+        // 0: A row-major (transposed to G2 col-major in gemv_row_mat2), unit
+        // B/C 1: A^T col-major (transposed to G1 row-major), unit B/C 2: A
+        // row-major + strided B/C/D 3: A^T col-major + strided B/C/D 4: A
+        // double-non-1 arbitrary stride + strided B/C/D
+        uint32_t b_rs = (lay == 0 || lay == 1) ? 1u : 3u;
+        uint32_t c_rs = (lay == 0 || lay == 1) ? 1u : 3u;
+        uint32_t d_rs = (lay == 0 || lay == 1) ? 1u : 2u;
+        uint32_t a_rs, a_cs;
+        if (lay == 0 || lay == 2) {
+          a_rs = K + 5u;
+          a_cs = 1u;
+        } else if (lay == 1 || lay == 3) {
+          a_rs = 1u;
+          a_cs = M + 5u;
+        } else {
+          a_rs = 2u;
+          a_cs = M * 2u + 3u;
+        }
+
+        Mat2 A = {M, K, a_rs, a_cs, a_buf};
+        Mat2 B = {K, 1u, b_rs, 1u, b_buf};
+        Mat2 C = {M, 1u, c_rs, 1u, c_raw + GUARD};
+        Mat2 D = {M, 1u, d_rs, 1u, d_buf};
+        fill_rand(&A, rng);
+        fill_rand(&B, rng);
+        fill_rand(&D, rng);
+        for (uint32_t i = 0; i < M; ++i)
+          c_orig[i] = rng_f(rng) * 2.0f - 1.0f;
+
+        for (uint32_t i = 0; i < M; ++i) {
+          double acc = 0.0;
+          for (uint32_t k = 0; k < K; ++k)
+            acc += (double)get_elem(&A, i, k) * (double)get_elem(&B, k, 0u);
+          dot_ref[i] = acc;
+        }
+
+        char tag[64];
+        snprintf(tag, sizeof(tag), "cgemv_M%u_K%u_L%d", M, K, lay);
+        run_col_gemv_combos(tag, &A, &B, &C, c_raw, GUARD, &D, c_orig, dot_ref,
+                            SENTINEL);
+      }
+    }
+
+    free(a_buf);
+    free(b_buf);
+    free(c_raw);
+    free(d_buf);
+    free(c_orig);
+    free(dot_ref);
+  }
+}
+
+// ============================================================================
+// P0-4: Mat2 Reductions (sum, mean, max, reduceSum/Mean/Max, argmax)
+// ============================================================================
+
+static int float_reduce_eq(float got, double ref, double rel_tol,
+                           double abs_tol) {
+  if (isnan(ref))
+    return isnan(got) != 0;
+  if (isnan(got))
+    return 0;
+  if (isinf(ref))
+    return isinf(got) && ((got > 0.0f) == (ref > 0.0));
+  if (isinf(got))
+    return 0;
+  double tol = rel_tol * fabs(ref) + abs_tol;
+  return fabs((double)got - ref) <= tol;
+}
+
+static void ref_reduce2_full(const Mat2 *m, double *out_sum, double *out_mean,
+                             float *out_max) {
+  double s = 0.0;
+  float best = 0.0f;
+  int have_best = 0;
+  for (uint32_t i = 0; i < m->rows; ++i) {
+    for (uint32_t j = 0; j < m->cols; ++j) {
+      float v = get_elem(m, i, j);
+      s += (double)v;
+      if (!have_best) {
+        best = v;
+        have_best = 1;
+      } else if (!isnan(best) && (v > best || isnan(v))) {
+        best = v;
+      }
+    }
+  }
+  *out_sum = s;
+  *out_mean = (m->rows > 0u && m->cols > 0u)
+                  ? (s / ((double)m->rows * (double)m->cols))
+                  : 0.0;
+  if (out_max)
+    *out_max = best;
+}
+
+static void ref_reduce2_axis(const Mat2 *m, uint32_t axis, double *out_sum,
+                             double *out_mean, float *out_max,
+                             uint32_t *out_argmax) {
+  if (axis == 0u) {
+    for (uint32_t j = 0; j < m->cols; ++j) {
+      double s = 0.0;
+      float best = 0.0f;
+      uint32_t best_idx = 0u;
+      for (uint32_t i = 0; i < m->rows; ++i) {
+        float v = get_elem(m, i, j);
+        s += (double)v;
+        if (i == 0u) {
+          best = v;
+          best_idx = 0u;
+        } else if (!isnan(best) && (v > best || isnan(v))) {
+          best = v;
+          best_idx = i;
+        }
+      }
+      out_sum[j] = s;
+      out_mean[j] = (m->rows > 0u) ? (s / (double)m->rows) : 0.0;
+      if (out_max)
+        out_max[j] = best;
+      if (out_argmax)
+        out_argmax[j] = best_idx;
+    }
+  } else {
+    for (uint32_t i = 0; i < m->rows; ++i) {
+      double s = 0.0;
+      float best = 0.0f;
+      uint32_t best_idx = 0u;
+      for (uint32_t j = 0; j < m->cols; ++j) {
+        float v = get_elem(m, i, j);
+        s += (double)v;
+        if (j == 0u) {
+          best = v;
+          best_idx = 0u;
+        } else if (!isnan(best) && (v > best || isnan(v))) {
+          best = v;
+          best_idx = j;
+        }
+      }
+      out_sum[i] = s;
+      out_mean[i] = (m->cols > 0u) ? (s / (double)m->cols) : 0.0;
+      if (out_max)
+        out_max[i] = best;
+      if (out_argmax)
+        out_argmax[i] = best_idx;
+    }
+  }
+}
+
+static void check_u32_guards(const char *tag, const uint32_t *raw, size_t guard,
+                             uint32_t len, uint32_t sentinel) {
+  for (size_t g = 0; g < guard; ++g) {
+    if (raw[g] != sentinel || raw[guard + len + g] != sentinel) {
+      fprintf(stderr, "FAIL [%s]: u32 guard corrupt at %u\n", tag, (uint32_t)g);
+      ++g_failures;
+      return;
+    }
+  }
+}
+
+static void verify_reduce2_all_ops(const char *tag, const Mat2 *M,
+                                   uint32_t dst_stride) {
+  const float SENTINEL = 12345.625f;
+  const uint32_t IDX_SENTINEL = 0xDEADBEEFu;
+  const size_t GUARD = 16u;
+  const uint32_t rows = M->rows;
+  const uint32_t cols = M->cols;
+
+  // Full reductions
+  double ref_sum = 0.0, ref_mean = 0.0;
+  float ref_max = 0.0f;
+  ref_reduce2_full(M, &ref_sum, &ref_mean, &ref_max);
+  float got_sum = sumMat2(M);
+  float got_mean = meanMat2(M);
+  float got_max = maxMat2(M);
+  if (!float_reduce_eq(got_sum, ref_sum, 1e-5, 1e-5))
+    check_fail_tol(tag, got_sum, ref_sum, 1e-5 * fabs(ref_sum) + 1e-5, 0u, 0u);
+  if (!float_reduce_eq(got_mean, ref_mean, 1e-5, 1e-5))
+    check_fail_tol(tag, got_mean, ref_mean, 1e-5 * fabs(ref_mean) + 1e-5, 0u,
+                   1u);
+  if (!float_reduce_eq(got_max, (double)ref_max, 0.0, 0.0))
+    check_fail(tag, got_max, ref_max, 0u, 2u);
+
+  // Dual-axis reductions (axis 0 and axis 1)
+  for (uint32_t axis = 0u; axis <= 1u; ++axis) {
+    const uint32_t out_len = (axis == 0u) ? cols : rows;
+    const size_t raw_n = GUARD + (size_t)out_len * dst_stride + GUARD;
+    float *d_raw = (float *)malloc(raw_n * sizeof(float));
+    uint32_t *i_raw =
+        (uint32_t *)malloc((GUARD + out_len + GUARD) * sizeof(uint32_t));
+    double *r_sum = (double *)malloc((size_t)out_len * sizeof(double));
+    double *r_mean = (double *)malloc((size_t)out_len * sizeof(double));
+    float *r_max = (float *)malloc((size_t)out_len * sizeof(float));
+    uint32_t *r_arg = (uint32_t *)malloc((size_t)out_len * sizeof(uint32_t));
+
+    ref_reduce2_axis(M, axis, r_sum, r_mean, r_max, r_arg);
+
+    Mat2 D;
+    if (axis == 0u) {
+      D.rows = 1u;
+      D.cols = cols;
+      D.row_stride = cols * dst_stride + 3u;
+      D.col_stride = dst_stride;
+      D.data = d_raw + GUARD;
+    } else {
+      D.rows = rows;
+      D.cols = 1u;
+      D.row_stride = dst_stride;
+      D.col_stride = 1u;
+      D.data = d_raw + GUARD;
+    }
+
+    // reduceSumMat2
+    for (size_t k = 0; k < raw_n; ++k)
+      d_raw[k] = SENTINEL;
+    reduceSumMat2(&D, M, axis);
+    check_1d_vec_sentinels(tag, d_raw, GUARD, out_len, dst_stride, SENTINEL);
+    for (uint32_t k = 0; k < out_len; ++k) {
+      float got = (axis == 0u) ? get_elem(&D, 0u, k) : get_elem(&D, k, 0u);
+      if (!float_reduce_eq(got, r_sum[k], 1e-5, 1e-5)) {
+        check_fail_tol(tag, got, r_sum[k], 1e-5 * fabs(r_sum[k]) + 1e-5, axis,
+                       k);
+        break;
+      }
+    }
+
+    // reduceMeanMat2
+    for (size_t k = 0; k < raw_n; ++k)
+      d_raw[k] = SENTINEL;
+    reduceMeanMat2(&D, M, axis);
+    check_1d_vec_sentinels(tag, d_raw, GUARD, out_len, dst_stride, SENTINEL);
+    for (uint32_t k = 0; k < out_len; ++k) {
+      float got = (axis == 0u) ? get_elem(&D, 0u, k) : get_elem(&D, k, 0u);
+      if (!float_reduce_eq(got, r_mean[k], 1e-5, 1e-5)) {
+        check_fail_tol(tag, got, r_mean[k], 1e-5 * fabs(r_mean[k]) + 1e-5, axis,
+                       k);
+        break;
+      }
+    }
+
+    // reduceMaxMat2
+    for (size_t k = 0; k < raw_n; ++k)
+      d_raw[k] = SENTINEL;
+    reduceMaxMat2(&D, M, axis);
+    check_1d_vec_sentinels(tag, d_raw, GUARD, out_len, dst_stride, SENTINEL);
+    for (uint32_t k = 0; k < out_len; ++k) {
+      float got = (axis == 0u) ? get_elem(&D, 0u, k) : get_elem(&D, k, 0u);
+      if (!float_reduce_eq(got, (double)r_max[k], 0.0, 0.0)) {
+        check_fail(tag, got, r_max[k], axis, k);
+        break;
+      }
+    }
+
+    // argmaxMat2
+    for (size_t k = 0; k < GUARD + out_len + GUARD; ++k)
+      i_raw[k] = IDX_SENTINEL;
+    argmaxMat2(i_raw + GUARD, M, axis);
+    check_u32_guards(tag, i_raw, GUARD, out_len, IDX_SENTINEL);
+    for (uint32_t k = 0; k < out_len; ++k) {
+      if (i_raw[GUARD + k] != r_arg[k]) {
+        fprintf(stderr, "FAIL [%s argmax ax=%u] at %u: got=%u exp=%u\n", tag,
+                axis, k, i_raw[GUARD + k], r_arg[k]);
+        ++g_failures;
+        break;
+      }
+    }
+
+    free(d_raw);
+    free(i_raw);
+    free(r_sum);
+    free(r_mean);
+    free(r_max);
+    free(r_arg);
+  }
+}
+
+static void test_reduce2(Rng *rng) {
+  const float SENTINEL = 12345.625f;
+
+  // 1) Empty matrices: 0x0, 0x5, 5x0 (guarded & NULL data).
+  {
+    const uint32_t zdims[3][2] = {{0u, 0u}, {0u, 5u}, {5u, 0u}};
+    float guard[16];
+    for (size_t i = 0; i < 16u; ++i)
+      guard[i] = SENTINEL;
+    for (size_t t = 0; t < 3u; ++t) {
+      uint32_t r = zdims[t][0], c = zdims[t][1];
+      Mat2 z = {r, c, c + 2u, 1u, guard};
+      Mat2 zn = {r, c, 1u, 1u, NULL};
+      if (sumMat2(&z) != 0.0f || meanMat2(&z) != 0.0f || sumMat2(&zn) != 0.0f ||
+          meanMat2(&zn) != 0.0f) {
+        fprintf(stderr, "FAIL [reduce2_empty (%u,%u)]: non-zero sum/mean\n", r,
+                c);
+        ++g_failures;
+      }
+    }
+
+    // 0x5 axis=0 -> dst 1x5 filled with 0.0f (unit & strided dst + sentinels).
+    for (uint32_t ds = 1u; ds <= 3u; ds += 2u) {
+      float d_raw[16 + 5 * 3 + 16];
+      Mat2 src05 = {0u, 5u, 5u, 1u, NULL};
+      Mat2 dst15 = {1u, 5u, 5u * ds + 2u, ds, d_raw + 16};
+
+      for (size_t k = 0; k < sizeof(d_raw) / sizeof(d_raw[0]); ++k)
+        d_raw[k] = SENTINEL;
+      for (uint32_t j = 0; j < 5u; ++j)
+        dst15.data[(size_t)j * ds] = NAN;
+      reduceSumMat2(&dst15, &src05, 0u);
+      check_1d_vec_sentinels("rsum2_0x5_ax0_sent", d_raw, 16u, 5u, ds,
+                             SENTINEL);
+      for (uint32_t j = 0; j < 5u; ++j)
+        if (!float_bits_eq(get_elem(&dst15, 0u, j), 0.0f))
+          check_fail("rsum2_0x5_ax0", get_elem(&dst15, 0u, j), 0.0f, 0u, j);
+
+      for (uint32_t j = 0; j < 5u; ++j)
+        dst15.data[(size_t)j * ds] = 99.5f;
+      reduceMeanMat2(&dst15, &src05, 0u);
+      check_1d_vec_sentinels("rmean2_0x5_ax0_sent", d_raw, 16u, 5u, ds,
+                             SENTINEL);
+      for (uint32_t j = 0; j < 5u; ++j)
+        if (!float_bits_eq(get_elem(&dst15, 0u, j), 0.0f))
+          check_fail("rmean2_0x5_ax0", get_elem(&dst15, 0u, j), 0.0f, 0u, j);
+    }
+
+    // 5x0 axis=1 -> dst 5x1 filled with 0.0f (unit & strided dst + sentinels).
+    for (uint32_t ds = 1u; ds <= 3u; ds += 2u) {
+      float d_raw[16 + 5 * 3 + 16];
+      Mat2 src50 = {5u, 0u, 1u, 1u, NULL};
+      Mat2 dst51 = {5u, 1u, ds, 1u, d_raw + 16};
+
+      for (size_t k = 0; k < sizeof(d_raw) / sizeof(d_raw[0]); ++k)
+        d_raw[k] = SENTINEL;
+      for (uint32_t i = 0; i < 5u; ++i)
+        dst51.data[(size_t)i * ds] = NAN;
+      reduceSumMat2(&dst51, &src50, 1u);
+      check_1d_vec_sentinels("rsum2_5x0_ax1_sent", d_raw, 16u, 5u, ds,
+                             SENTINEL);
+      for (uint32_t i = 0; i < 5u; ++i)
+        if (!float_bits_eq(get_elem(&dst51, i, 0u), 0.0f))
+          check_fail("rsum2_5x0_ax1", get_elem(&dst51, i, 0u), 0.0f, i, 0u);
+
+      for (uint32_t i = 0; i < 5u; ++i)
+        dst51.data[(size_t)i * ds] = 99.5f;
+      reduceMeanMat2(&dst51, &src50, 1u);
+      check_1d_vec_sentinels("rmean2_5x0_ax1_sent", d_raw, 16u, 5u, ds,
+                             SENTINEL);
+      for (uint32_t i = 0; i < 5u; ++i)
+        if (!float_bits_eq(get_elem(&dst51, i, 0u), 0.0f))
+          check_fail("rmean2_5x0_ax1", get_elem(&dst51, i, 0u), 0.0f, i, 0u);
+    }
+
+    // Zero output dim no-ops for sum/mean/max/argmax.
+    {
+      Mat2 src50 = {5u, 0u, 1u, 1u, guard};
+      Mat2 dst10 = {1u, 0u, 1u, 1u, guard};
+      Mat2 src05 = {0u, 5u, 5u, 1u, guard};
+      Mat2 dst01 = {0u, 1u, 1u, 1u, guard};
+      Mat2 src00 = {0u, 0u, 1u, 1u, guard};
+      Mat2 dst10z = {1u, 0u, 1u, 1u, guard};
+      Mat2 dst01z = {0u, 1u, 1u, 1u, guard};
+      reduceSumMat2(&dst10, &src50, 0u);
+      reduceMeanMat2(&dst10, &src50, 0u);
+      reduceMaxMat2(&dst10, &src50, 0u);
+      argmaxMat2(NULL, &src50, 0u);
+      reduceSumMat2(&dst01, &src05, 1u);
+      reduceMeanMat2(&dst01, &src05, 1u);
+      reduceMaxMat2(&dst01, &src05, 1u);
+      argmaxMat2(NULL, &src05, 1u);
+      reduceSumMat2(&dst10z, &src00, 0u);
+      reduceMeanMat2(&dst01z, &src00, 1u);
+      for (size_t i = 0; i < 16u; ++i) {
+        if (!float_bits_eq(guard[i], SENTINEL)) {
+          check_fail("reduce2_zero_out_guard", guard[i], SENTINEL, 0u,
+                     (uint32_t)i);
+          break;
+        }
+      }
+    }
+  }
+
+  // 2) Scalar & dual-axis reductions across shapes & layouts
+  //    (incl. 65x1033 crossing 1024 column strip).
+  {
+    const uint32_t shapes[][2] = {
+        {1u, 1u}, {1u, 17u}, {17u, 1u}, {33u, 65u}, {65u, 1033u},
+    };
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); ++s) {
+      const uint32_t M = shapes[s][0];
+      const uint32_t N = shapes[s][1];
+      for (int lay = 0; lay < 4; ++lay) {
+        // 0: compact, 1: padded, 2: transposed (row_stride==1), 3: double-non-1
+        size_t cap;
+        Mat2 V;
+        if (lay == 0 || lay == 1) {
+          uint32_t rs = N + (lay == 1 ? 7u : 0u);
+          cap = (size_t)M * rs + 8u;
+          float *buf = (float *)calloc(cap, sizeof(float));
+          V.rows = M;
+          V.cols = N;
+          V.row_stride = rs;
+          V.col_stride = 1u;
+          V.data = buf;
+        } else if (lay == 2) {
+          uint32_t cs = M + 7u;
+          cap = (size_t)N * cs + 8u;
+          float *buf = (float *)calloc(cap, sizeof(float));
+          Mat2 base = {N, M, cs, 1u, buf};
+          V = transposeMat2(&base);
+        } else {
+          uint32_t rs = 3u;
+          uint32_t cs = M * rs + 5u;
+          cap = (size_t)M * rs + (size_t)N * cs + 8u;
+          float *buf = (float *)calloc(cap, sizeof(float));
+          V.rows = M;
+          V.cols = N;
+          V.row_stride = rs;
+          V.col_stride = cs;
+          V.data = buf;
+        }
+        fill_rand(&V, rng);
+        char tag[64];
+        snprintf(tag, sizeof(tag), "red2_%ux%u_L%d_ds1", M, N, lay);
+        verify_reduce2_all_ops(tag, &V, 1u);
+        snprintf(tag, sizeof(tag), "red2_%ux%u_L%d_ds3", M, N, lay);
+        verify_reduce2_all_ops(tag, &V, 3u);
+        free(V.data);
+      }
+    }
+  }
+
+  // 3) IEEE-754 extremes: all-negative, all--INFINITY, ties, NaN propagation
+  //    & first-NaN index (incl. 65x1033 strip boundary), and 1e38f overflow.
+  {
+    // 3a) All-negative & all--INFINITY & ties across compact/transposed/arb.
+    const uint32_t M = 35u, N = 39u;
+    for (int lay = 0; lay < 3; ++lay) {
+      uint32_t rs, cs;
+      size_t cap;
+      if (lay == 0) {
+        rs = N + 5u;
+        cs = 1u;
+        cap = (size_t)M * rs + 8u;
+      } else if (lay == 1) {
+        rs = 1u;
+        cs = M + 5u;
+        cap = (size_t)N * cs + 8u;
+      } else {
+        rs = 2u;
+        cs = M * 2u + 3u;
+        cap = (size_t)M * rs + (size_t)N * cs + 8u;
+      }
+      float *buf = (float *)calloc(cap, sizeof(float));
+      Mat2 V = {M, N, rs, cs, buf};
+      char tag[64];
+
+      // All negative in [-500.0f, -0.5f]
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j)
+          V.data[(size_t)i * rs + (size_t)j * cs] = -0.5f - rng_f(rng) * 499.5f;
+      snprintf(tag, sizeof(tag), "red2_allneg_L%d", lay);
+      verify_reduce2_all_ops(tag, &V, 1u);
+
+      // All -INFINITY
+      fillMat2(&V, -INFINITY);
+      snprintf(tag, sizeof(tag), "red2_neginf_L%d", lay);
+      verify_reduce2_all_ops(tag, &V, 1u);
+      // Plant -FLT_MAX at non-zero positions
+      V.data[(size_t)17u * rs + (size_t)23u * cs] = -FLT_MAX;
+      V.data[(size_t)(M - 1u) * rs + (size_t)(N - 1u) * cs] = -FLT_MAX;
+      snprintf(tag, sizeof(tag), "red2_neginf_fltmax_L%d", lay);
+      verify_reduce2_all_ops(tag, &V, 1u);
+
+      // All equal ties -> must return index 0 everywhere
+      fillMat2(&V, -3.5f);
+      snprintf(tag, sizeof(tag), "red2_alleq_L%d", lay);
+      verify_reduce2_all_ops(tag, &V, 1u);
+
+      // Planted ties at indices {3, 7, 15, 31, dim-1} -> must pick index 3
+      fillMat2(&V, -10.0f);
+      const uint32_t tie_pos[5] = {3u, 7u, 15u, 31u, 34u};
+      for (uint32_t j = 0; j < N; ++j)
+        for (int p = 0; p < 5; ++p)
+          V.data[(size_t)tie_pos[p] * rs + (size_t)j * cs] = 42.25f;
+      snprintf(tag, sizeof(tag), "red2_ties_ax0_L%d", lay);
+      verify_reduce2_all_ops(tag, &V, 1u);
+
+      fillMat2(&V, -10.0f);
+      for (uint32_t i = 0; i < M; ++i)
+        for (int p = 0; p < 5; ++p)
+          V.data[(size_t)i * rs + (size_t)tie_pos[p] * cs] = 42.25f;
+      snprintf(tag, sizeof(tag), "red2_ties_ax1_L%d", lay);
+      verify_reduce2_all_ops(tag, &V, 1u);
+
+      free(buf);
+    }
+
+    // 3b) NaN propagation & exact first-NaN index (first/mid/SIMD/tail,
+    //     multiple NaNs + earlier +INFINITY, clean neighbor slices).
+    const uint32_t NM = 37u, NN = 39u;
+    for (int lay = 0; lay < 4; ++lay) {
+      uint32_t rs, cs;
+      size_t cap;
+      if (lay == 0) {
+        rs = NN;
+        cs = 1u;
+        cap = (size_t)NM * rs + 8u;
+      } else if (lay == 1) {
+        rs = NN + 5u;
+        cs = 1u;
+        cap = (size_t)NM * rs + 8u;
+      } else if (lay == 2) {
+        rs = 1u;
+        cs = NM + 5u;
+        cap = (size_t)NN * cs + 8u;
+      } else {
+        rs = 3u;
+        cs = NM * 3u + 5u;
+        cap = (size_t)NM * rs + (size_t)NN * cs + 8u;
+      }
+      float *buf = (float *)calloc(cap, sizeof(float));
+      Mat2 V = {NM, NN, rs, cs, buf};
+      char tag[64];
+
+      // Single NaN at first / middle / last for maxMat2
+      const uint32_t nan_pts[3][2] = {
+          {0u, 0u}, {NM / 2u, NN / 2u}, {NM - 1u, NN - 1u}};
+      for (int p = 0; p < 3; ++p) {
+        fill_rand(&V, rng);
+        V.data[(size_t)nan_pts[p][0] * rs + (size_t)nan_pts[p][1] * cs] = NAN;
+        if (!isnan(maxMat2(&V))) {
+          fprintf(stderr, "FAIL [maxMat2_nan L%d pt=%d]: did not return NaN\n",
+                  lay, p);
+          ++g_failures;
+        }
+      }
+
+      // Patterned NaNs along axis=0 & axis=1 (leaving adjacent slices clean).
+      fill_rand(&V, rng);
+      // Col 0: NaN at 0; Col 1: clean; Col 2: +INF at 1, NaN at 5 & 19;
+      // Col 3..10: NaNs at SIMD boundaries {3, 4, 7, 8, 15, 16, 31, 32};
+      // Col 11: clean; Col 38 (tail): NaN at NM-1.
+      V.data[(size_t)0u * rs + (size_t)0u * cs] = NAN;
+      V.data[(size_t)1u * rs + (size_t)2u * cs] = INFINITY;
+      V.data[(size_t)5u * rs + (size_t)2u * cs] = NAN;
+      V.data[(size_t)19u * rs + (size_t)2u * cs] = NAN;
+      const uint32_t simd_idx[8] = {3u, 4u, 7u, 8u, 15u, 16u, 31u, 32u};
+      for (uint32_t k = 0; k < 8u; ++k)
+        V.data[(size_t)simd_idx[k] * rs + (size_t)(3u + k) * cs] = NAN;
+      V.data[(size_t)(NM - 1u) * rs + (size_t)(NN - 1u) * cs] = NAN;
+      // Also plant row-oriented NaN + earlier +INF on row 25, clean row 24/26.
+      V.data[(size_t)25u * rs + (size_t)1u * cs] = INFINITY;
+      V.data[(size_t)25u * rs + (size_t)17u * cs] = NAN;
+      V.data[(size_t)25u * rs + (size_t)33u * cs] = NAN;
+      V.data[(size_t)27u * rs + (size_t)(NN - 1u) * cs] = NAN;
+
+      snprintf(tag, sizeof(tag), "red2_nan_L%d", lay);
+      verify_reduce2_all_ops(tag, &V, 1u);
+      free(buf);
+    }
+
+    // 3c) NaN across 1024-column strip boundary (65 x 1033).
+    {
+      const uint32_t SM = 65u, SN = 1033u;
+      float *buf = (float *)malloc((size_t)SM * SN * sizeof(float));
+      Mat2 V = {SM, SN, SN, 1u, buf};
+      fill_rand(&V, rng);
+      V.data[(size_t)0u * SN + 0u] = NAN;
+      V.data[(size_t)3u * SN + 1023u] = INFINITY;
+      V.data[(size_t)17u * SN + 1023u] = NAN;
+      V.data[(size_t)40u * SN + 1023u] = NAN;
+      V.data[(size_t)64u * SN + 1024u] = NAN;
+      V.data[(size_t)11u * SN + 1032u] = NAN;
+      verify_reduce2_all_ops("red2_nan_strip_65x1033", &V, 1u);
+      free(buf);
+    }
+
+    // 3d) Large magnitude 1e38f array: meanMat2 & reduceMeanMat2 must NOT
+    //     overflow to INF (verifies double-precision accumulation).
+    {
+      const uint32_t OM = 100u, ON = 100u;
+      for (int lay = 0; lay < 3; ++lay) {
+        uint32_t rs = (lay == 0) ? ON : (lay == 1 ? 1u : 2u);
+        uint32_t cs = (lay == 0) ? 1u : (lay == 1 ? OM + 3u : OM * 2u + 3u);
+        size_t cap = (lay == 0)
+                         ? (size_t)OM * rs
+                         : (lay == 1 ? (size_t)ON * cs
+                                     : (size_t)OM * rs + (size_t)ON * cs);
+        float *buf = (float *)calloc(cap + 8u, sizeof(float));
+        Mat2 V = {OM, ON, rs, cs, buf};
+        for (uint32_t i = 0; i < OM; ++i)
+          for (uint32_t j = 0; j < ON; ++j)
+            V.data[(size_t)i * rs + (size_t)j * cs] =
+                (((i + j) & 1u) == 0u) ? 1e38f : 2e38f;
+        const float exp_mean = 1.5e38f;
+        float gm = meanMat2(&V);
+        if (!isfinite(gm) || fabsf(gm - exp_mean) > 1e-5f * exp_mean)
+          check_fail("mean2_1e38", gm, exp_mean, (uint32_t)lay, 0u);
+
+        float d0[100], d1[100];
+        Mat2 D0 = {1u, ON, ON, 1u, d0};
+        Mat2 D1 = {OM, 1u, 1u, 1u, d1};
+        reduceMeanMat2(&D0, &V, 0u);
+        reduceMeanMat2(&D1, &V, 1u);
+        for (uint32_t j = 0; j < ON; ++j) {
+          if (!isfinite(d0[j]) || fabsf(d0[j] - exp_mean) > 1e-5f * exp_mean) {
+            check_fail("rmean2_1e38_ax0", d0[j], exp_mean, (uint32_t)lay, j);
+            break;
+          }
+        }
+        for (uint32_t i = 0; i < OM; ++i) {
+          if (!isfinite(d1[i]) || fabsf(d1[i] - exp_mean) > 1e-5f * exp_mean) {
+            check_fail("rmean2_1e38_ax1", d1[i], exp_mean, (uint32_t)lay, i);
+            break;
+          }
+        }
+        free(buf);
+      }
+    }
+  }
+
+  // 4) Multi-threaded determinism & correctness (>= 512K):
+  //    4a) 1024 x 769 (787,456 >= 524,288) across compact/padded/trans/arb.
+  {
+    const uint32_t M = 1024u, N = 769u;
+    double *ref_s0 = (double *)malloc((size_t)N * sizeof(double));
+    double *ref_m0 = (double *)malloc((size_t)N * sizeof(double));
+    float *ref_x0 = (float *)malloc((size_t)N * sizeof(float));
+    uint32_t *ref_a0 = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+    double *ref_s1 = (double *)malloc((size_t)M * sizeof(double));
+    double *ref_m1 = (double *)malloc((size_t)M * sizeof(double));
+    float *ref_x1 = (float *)malloc((size_t)M * sizeof(float));
+    uint32_t *ref_a1 = (uint32_t *)malloc((size_t)M * sizeof(uint32_t));
+
+    float *r0_t1 = (float *)malloc((size_t)N * sizeof(float));
+    float *r0_mt0 = (float *)malloc((size_t)N * sizeof(float));
+    float *r0_mt1 = (float *)malloc((size_t)N * sizeof(float));
+    float *r1_t1 = (float *)malloc((size_t)M * sizeof(float));
+    float *r1_mt0 = (float *)malloc((size_t)M * sizeof(float));
+    float *r1_mt1 = (float *)malloc((size_t)M * sizeof(float));
+    uint32_t *a0_t1 = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+    uint32_t *a0_mt = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+    uint32_t *a1_t1 = (uint32_t *)malloc((size_t)M * sizeof(uint32_t));
+    uint32_t *a1_mt = (uint32_t *)malloc((size_t)M * sizeof(uint32_t));
+
+    for (int lay = 0; lay < 4; ++lay) {
+      uint32_t rs, cs;
+      size_t cap;
+      if (lay == 0) {
+        rs = N;
+        cs = 1u;
+        cap = (size_t)M * rs;
+      } else if (lay == 1) {
+        rs = N + 7u;
+        cs = 1u;
+        cap = (size_t)M * rs;
+      } else if (lay == 2) {
+        rs = 1u;
+        cs = M + 7u;
+        cap = (size_t)N * cs;
+      } else {
+        rs = 2u;
+        cs = M * 2u + 3u;
+        cap = (size_t)M * rs + (size_t)N * cs;
+      }
+      float *buf = (float *)malloc((cap + 8u) * sizeof(float));
+      Mat2 V = {M, N, rs, cs, buf};
+      HashInitCtx hc = {0x98765432ULL + (uint64_t)lay * 131ULL, -1.0f, 1.0f};
+      initMat2Parallel(&V, hash_coord_init, &hc);
+
+      double ref_sum = 0.0, ref_mean = 0.0;
+      float ref_max = 0.0f;
+      ref_reduce2_full(&V, &ref_sum, &ref_mean, &ref_max);
+      ref_reduce2_axis(&V, 0u, ref_s0, ref_m0, ref_x0, ref_a0);
+      ref_reduce2_axis(&V, 1u, ref_s1, ref_m1, ref_x1, ref_a1);
+
+      Mat2 D0_t1 = {1u, N, N, 1u, r0_t1};
+      Mat2 D0_mt0 = {1u, N, N, 1u, r0_mt0};
+      Mat2 D0_mt1 = {1u, N, N, 1u, r0_mt1};
+      Mat2 D1_t1 = {M, 1u, 1u, 1u, r1_t1};
+      Mat2 D1_mt0 = {M, 1u, 1u, 1u, r1_mt0};
+      Mat2 D1_mt1 = {M, 1u, 1u, 1u, r1_mt1};
+
+      // Single-thread baseline
+      mat2SetNumThreads(1u);
+      float sum_t1 = sumMat2(&V);
+      float mean_t1 = meanMat2(&V);
+      float max_t1 = maxMat2(&V);
+      reduceSumMat2(&D0_t1, &V, 0u);
+      reduceSumMat2(&D1_t1, &V, 1u);
+      argmaxMat2(a0_t1, &V, 0u);
+      argmaxMat2(a1_t1, &V, 1u);
+
+      if (!float_reduce_eq(sum_t1, ref_sum, 1e-5, 1e-5) ||
+          !float_reduce_eq(mean_t1, ref_mean, 1e-5, 1e-5) ||
+          !float_bits_eq(max_t1, ref_max)) {
+        fprintf(stderr, "FAIL [red2_mt_1024x769_t1 L%d]\n", lay);
+        ++g_failures;
+      }
+
+      // Multi-threaded runs (T=4 x 3 + T=2): verify accuracy + bit-exact
+      // determinism across runs and across thread counts >= 2.
+      const uint32_t t_seq[4] = {4u, 4u, 4u, 2u};
+      float sum_first = 0.0f, mean_first = 0.0f, max_first = 0.0f;
+      for (int run = 0; run < 4; ++run) {
+        mat2SetNumThreads(t_seq[run]);
+        float s_got = sumMat2(&V);
+        float m_got = meanMat2(&V);
+        float x_got = maxMat2(&V);
+        if (!float_reduce_eq(s_got, ref_sum, 1e-5, 1e-5) ||
+            !float_reduce_eq(m_got, ref_mean, 1e-5, 1e-5) ||
+            !float_bits_eq(x_got, ref_max) || !float_bits_eq(x_got, max_t1)) {
+          fprintf(stderr, "FAIL [red2_mt_1024x769 L%d run=%d]\n", lay, run);
+          ++g_failures;
+        }
+        if (run == 0) {
+          sum_first = s_got;
+          mean_first = m_got;
+          max_first = x_got;
+        } else if (!float_bits_eq(s_got, sum_first) ||
+                   !float_bits_eq(m_got, mean_first) ||
+                   !float_bits_eq(x_got, max_first)) {
+          fprintf(stderr, "FAIL [red2_mt_1024x769_det L%d run=%d]\n", lay, run);
+          ++g_failures;
+        }
+
+        Mat2 *D0_cur = (run == 0) ? &D0_mt0 : &D0_mt1;
+        Mat2 *D1_cur = (run == 0) ? &D1_mt0 : &D1_mt1;
+        reduceSumMat2(D0_cur, &V, 0u);
+        reduceSumMat2(D1_cur, &V, 1u);
+        for (uint32_t j = 0; j < N; ++j) {
+          if (!float_reduce_eq(D0_cur->data[j], ref_s0[j], 1e-5, 1e-5) ||
+              (run > 0 && !float_bits_eq(D0_cur->data[j], r0_mt0[j])) ||
+              !float_bits_eq(D0_cur->data[j], r0_t1[j])) {
+            check_fail("red2_mt_rsum0", D0_cur->data[j], r0_t1[j],
+                       (uint32_t)lay, j);
+            break;
+          }
+        }
+        for (uint32_t i = 0; i < M; ++i) {
+          if (!float_reduce_eq(D1_cur->data[i], ref_s1[i], 1e-5, 1e-5) ||
+              (run > 0 && !float_bits_eq(D1_cur->data[i], r1_mt0[i])) ||
+              !float_bits_eq(D1_cur->data[i], r1_t1[i])) {
+            check_fail("red2_mt_rsum1", D1_cur->data[i], r1_t1[i],
+                       (uint32_t)lay, i);
+            break;
+          }
+        }
+
+        if (run == 0 || run == 3) {
+          reduceMeanMat2(&D0_mt1, &V, 0u);
+          reduceMeanMat2(&D1_mt1, &V, 1u);
+          for (uint32_t j = 0; j < N; ++j)
+            if (!float_reduce_eq(D0_mt1.data[j], ref_m0[j], 1e-5, 1e-5)) {
+              check_fail("red2_mt_rmean0", D0_mt1.data[j], (float)ref_m0[j],
+                         (uint32_t)lay, j);
+              break;
+            }
+          for (uint32_t i = 0; i < M; ++i)
+            if (!float_reduce_eq(D1_mt1.data[i], ref_m1[i], 1e-5, 1e-5)) {
+              check_fail("red2_mt_rmean1", D1_mt1.data[i], (float)ref_m1[i],
+                         (uint32_t)lay, i);
+              break;
+            }
+
+          reduceMaxMat2(&D0_mt1, &V, 0u);
+          reduceMaxMat2(&D1_mt1, &V, 1u);
+          argmaxMat2(a0_mt, &V, 0u);
+          argmaxMat2(a1_mt, &V, 1u);
+          for (uint32_t j = 0; j < N; ++j) {
+            if (!float_bits_eq(D0_mt1.data[j], ref_x0[j]) ||
+                a0_mt[j] != ref_a0[j] || a0_mt[j] != a0_t1[j]) {
+              fprintf(stderr, "FAIL [red2_mt_max0 L%d j=%u]\n", lay, j);
+              ++g_failures;
+              break;
+            }
+          }
+          for (uint32_t i = 0; i < M; ++i) {
+            if (!float_bits_eq(D1_mt1.data[i], ref_x1[i]) ||
+                a1_mt[i] != ref_a1[i] || a1_mt[i] != a1_t1[i]) {
+              fprintf(stderr, "FAIL [red2_mt_max1 L%d i=%u]\n", lay, i);
+              ++g_failures;
+              break;
+            }
+          }
+        }
+      }
+
+      // Plant NaN at tail (M-1, N-1) and verify MT NaN propagation.
+      if (lay == 0) {
+        mat2SetNumThreads(4u);
+        V.data[(size_t)(M - 1u) * rs + (size_t)(N - 1u) * cs] = NAN;
+        if (!isnan(maxMat2(&V))) {
+          fprintf(stderr, "FAIL [red2_mt_1024x769_nan max]\n");
+          ++g_failures;
+        }
+        reduceMaxMat2(&D0_mt0, &V, 0u);
+        reduceMaxMat2(&D1_mt0, &V, 1u);
+        argmaxMat2(a0_mt, &V, 0u);
+        argmaxMat2(a1_mt, &V, 1u);
+        if (!isnan(D0_mt0.data[N - 1u]) || a0_mt[N - 1u] != M - 1u ||
+            isnan(D0_mt0.data[N - 2u]) || !isnan(D1_mt0.data[M - 1u]) ||
+            a1_mt[M - 1u] != N - 1u || isnan(D1_mt0.data[M - 2u])) {
+          fprintf(stderr, "FAIL [red2_mt_1024x769_nan axis]\n");
+          ++g_failures;
+        }
+      }
+
+      free(buf);
+    }
+
+    free(ref_s0);
+    free(ref_m0);
+    free(ref_x0);
+    free(ref_a0);
+    free(ref_s1);
+    free(ref_m1);
+    free(ref_x1);
+    free(ref_a1);
+    free(r0_t1);
+    free(r0_mt0);
+    free(r0_mt1);
+    free(r1_t1);
+    free(r1_mt0);
+    free(r1_mt1);
+    free(a0_t1);
+    free(a0_mt);
+    free(a1_t1);
+    free(a1_mt);
+  }
+
+  //    4b) Narrow-tall 65536 x 17 (1,114,112 >= 524,288, N < 64 -> hits
+  //        Tall*Axis0Slots multi-slot parallel path!).
+  {
+    const uint32_t TM = 65536u, TN = 17u;
+    double ref_s0[17], ref_m0[17];
+    float ref_x0[17];
+    uint32_t ref_a0[17];
+    float d_t1[17], d_mt0[17], d_mt1[17];
+    uint32_t a_t1[17], a_mt0[17], a_mt1[17];
+    Mat2 Dt1 = {1u, TN, TN, 1u, d_t1};
+    Mat2 Dmt0 = {1u, TN, TN, 1u, d_mt0};
+    Mat2 Dmt1 = {1u, TN, TN, 1u, d_mt1};
+
+    for (int lay = 0; lay < 3; ++lay) {
+      // 0: compact (col_stride==1), 1: transposed (row_stride==1), 2: arb
+      uint32_t rs, cs;
+      size_t cap;
+      if (lay == 0) {
+        rs = TN;
+        cs = 1u;
+        cap = (size_t)TM * rs;
+      } else if (lay == 1) {
+        rs = 1u;
+        cs = TM + 5u;
+        cap = (size_t)TN * cs;
+      } else {
+        rs = 2u;
+        cs = TM * 2u + 3u;
+        cap = (size_t)TM * rs + (size_t)TN * cs;
+      }
+      float *buf = (float *)malloc((cap + 8u) * sizeof(float));
+      Mat2 V = {TM, TN, rs, cs, buf};
+      HashInitCtx hc = {0x13572468ULL + (uint64_t)lay * 97ULL, -1.0f, 1.0f};
+      initMat2Parallel(&V, hash_coord_init, &hc);
+
+      double ref_sum = 0.0, ref_mean = 0.0;
+      float ref_max = 0.0f;
+      ref_reduce2_full(&V, &ref_sum, &ref_mean, &ref_max);
+      ref_reduce2_axis(&V, 0u, ref_s0, ref_m0, ref_x0, ref_a0);
+
+      mat2SetNumThreads(1u);
+      float s_t1 = sumMat2(&V);
+      float x_t1 = maxMat2(&V);
+      reduceSumMat2(&Dt1, &V, 0u);
+      argmaxMat2(a_t1, &V, 0u);
+      if (!float_reduce_eq(s_t1, ref_sum, 1e-5, 1e-5) ||
+          !float_bits_eq(x_t1, ref_max)) {
+        fprintf(stderr, "FAIL [red2_tall_t1 L%d]\n", lay);
+        ++g_failures;
+      }
+
+      const uint32_t t_seq[4] = {4u, 4u, 4u, 2u};
+      float s_first = 0.0f;
+      for (int run = 0; run < 4; ++run) {
+        mat2SetNumThreads(t_seq[run]);
+        float s_got = sumMat2(&V);
+        float m_got = meanMat2(&V);
+        float x_got = maxMat2(&V);
+        if (!float_reduce_eq(s_got, ref_sum, 1e-5, 1e-5) ||
+            !float_reduce_eq(m_got, ref_mean, 1e-5, 1e-5) ||
+            !float_bits_eq(x_got, ref_max)) {
+          fprintf(stderr, "FAIL [red2_tall_full L%d run=%d]\n", lay, run);
+          ++g_failures;
+        }
+        if (run == 0)
+          s_first = s_got;
+        else if (!float_bits_eq(s_got, s_first)) {
+          fprintf(stderr, "FAIL [red2_tall_sum_det L%d run=%d]\n", lay, run);
+          ++g_failures;
+        }
+
+        Mat2 *Dc = (run == 0) ? &Dmt0 : &Dmt1;
+        reduceSumMat2(Dc, &V, 0u);
+        for (uint32_t j = 0; j < TN; ++j) {
+          if (!float_reduce_eq(Dc->data[j], ref_s0[j], 1e-5, 1e-5) ||
+              (run > 0 && !float_bits_eq(Dc->data[j], d_mt0[j]))) {
+            check_fail("red2_tall_rsum0", Dc->data[j], (float)ref_s0[j],
+                       (uint32_t)lay, j);
+            break;
+          }
+        }
+        reduceMeanMat2(&Dmt1, &V, 0u);
+        for (uint32_t j = 0; j < TN; ++j) {
+          if (!float_reduce_eq(Dmt1.data[j], ref_m0[j], 1e-5, 1e-5)) {
+            check_fail("red2_tall_rmean0", Dmt1.data[j], (float)ref_m0[j],
+                       (uint32_t)lay, j);
+            break;
+          }
+        }
+        reduceMaxMat2(&Dmt1, &V, 0u);
+        uint32_t *ac = (run == 0) ? a_mt0 : a_mt1;
+        argmaxMat2(ac, &V, 0u);
+        for (uint32_t j = 0; j < TN; ++j) {
+          if (!float_bits_eq(Dmt1.data[j], ref_x0[j]) || ac[j] != ref_a0[j] ||
+              ac[j] != a_t1[j] || (run > 0 && ac[j] != a_mt0[j])) {
+            fprintf(stderr, "FAIL [red2_tall_max0 L%d run=%d j=%u]\n", lay, run,
+                    j);
+            ++g_failures;
+            break;
+          }
+        }
+      }
+
+      // Cross-slot ties, first-NaN across slots, and 1e38f mean on compact tall
+      if (lay == 0) {
+        mat2SetNumThreads(4u);
+        // Col 3: cross-slot tie at rows 4096 and 30000 -> must pick 4096.
+        V.data[(size_t)4096u * TN + 3u] = 999.5f;
+        V.data[(size_t)30000u * TN + 3u] = 999.5f;
+        // Col 5: +INFINITY at 100, NaN at 10000 and 50000 -> max NaN, arg 10000
+        V.data[(size_t)100u * TN + 5u] = INFINITY;
+        V.data[(size_t)10000u * TN + 5u] = NAN;
+        V.data[(size_t)50000u * TN + 5u] = NAN;
+        // Col 16 (SIMD tail): NaN at last row TM - 1
+        V.data[(size_t)(TM - 1u) * TN + 16u] = NAN;
+
+        reduceMaxMat2(&Dmt0, &V, 0u);
+        argmaxMat2(a_mt0, &V, 0u);
+        if (!float_bits_eq(d_mt0[3], 999.5f) || a_mt0[3] != 4096u ||
+            !isnan(d_mt0[5]) || a_mt0[5] != 10000u || isnan(d_mt0[4]) ||
+            isnan(d_mt0[6]) || !isnan(d_mt0[16]) || a_mt0[16] != TM - 1u) {
+          fprintf(stderr, "FAIL [red2_tall_cross_slot_tie_nan]\n");
+          ++g_failures;
+        }
+
+        // 1e38f filled tall matrix -> finite meanMat2 & reduceMeanMat2(axis=0)
+        fillMat2(&V, 1e38f);
+        float gm = meanMat2(&V);
+        reduceMeanMat2(&Dmt0, &V, 0u);
+        if (!isfinite(gm) || fabsf(gm - 1e38f) > 1e-5f * 1e38f)
+          check_fail("red2_tall_mean_1e38", gm, 1e38f, 0u, 0u);
+        for (uint32_t j = 0; j < TN; ++j) {
+          if (!isfinite(d_mt0[j]) || fabsf(d_mt0[j] - 1e38f) > 1e-5f * 1e38f) {
+            check_fail("red2_tall_rmean0_1e38", d_mt0[j], 1e38f, 0u, j);
+            break;
+          }
+        }
+      }
+
+      free(buf);
+    }
+
+    mat2SetNumThreads(0u);
+  }
 }
 
 static void test_env_num_threads_parsing(Rng *rng) {
@@ -4580,6 +6489,8 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   const uint32_t CM = 523, CN = 1019; // 532937 > 512K, non-multiple of 32
   const uint32_t SQN = 737;           // 543169 > 512K, odd in-place square
   const uint32_t OR = 37, OC = 43, OS = 48;
+  const uint32_t GK = 769u, GN = 700u; // 538,300 >= 524,288 MT GEMV
+  const uint32_t TM = 7u, TN = 9u, TK = 13u;
   float *a = (float *)malloc((size_t)N * N * sizeof(float));
   float *b = (float *)malloc((size_t)N * N * sizeof(float));
   float *c = (float *)malloc((size_t)N * N * sizeof(float));
@@ -4592,6 +6503,20 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   float *sq = (float *)malloc((size_t)SQN * SQN * sizeof(float));
   float *ov = (float *)malloc((size_t)OR * OS * sizeof(float));
   float *ov_snap = (float *)malloc((size_t)OR * OC * sizeof(float));
+  float *gv_a = (float *)malloc((size_t)GK * sizeof(float));
+  float *gv_b = (float *)malloc((size_t)GK * GN * sizeof(float));
+  float *gv_c = (float *)malloc((size_t)GN * sizeof(float));
+  float *gv_d = (float *)malloc((size_t)GN * sizeof(float));
+  float *ta = (float *)malloc((size_t)TM * TK * sizeof(float));
+  float *tb = (float *)malloc((size_t)TK * TN * sizeof(float));
+  float *tc = (float *)malloc((size_t)TM * TN * sizeof(float));
+  float *td = (float *)malloc((size_t)TM * TN * sizeof(float));
+  float *ew_b = (float *)malloc((size_t)CM * CN * sizeof(float));
+  float *ew_c = (float *)malloc((size_t)CM * CN * sizeof(float));
+  float *red_rsum0 = (float *)malloc((size_t)CN * sizeof(float));
+  float *red_rmax1 = (float *)malloc((size_t)CM * sizeof(float));
+  uint32_t *red_arg0 = (uint32_t *)malloc((size_t)CN * sizeof(uint32_t));
+  uint32_t *red_arg1 = (uint32_t *)malloc((size_t)CM * sizeof(uint32_t));
   Mat2 A = {N, N, N, 1, a};
   Mat2 B = {N, N, N, 1, b};
   Mat2 C = {N, N, N, 1, c};
@@ -4605,6 +6530,24 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   Mat2 SQ = {SQN, SQN, SQN, 1, sq};
   Mat2 SQT = transposeMat2(&SQ);
   Mat2 OV = {OR, OC, OS, 1, ov};
+  Mat2 GV_A = {1u, GK, GK, 1u, gv_a};
+  Mat2 GV_B_RM = {GK, GN, GN, 1u, gv_b};
+  Mat2 GV_B_CM_BASE = {GN, GK, GK, 1u, gv_b};
+  Mat2 GV_B_CM = transposeMat2(&GV_B_CM_BASE);
+  Mat2 GV_C = {1u, GN, GN, 1u, gv_c};
+  Mat2 GV_D = {1u, GN, GN, 1u, gv_d};
+  Mat2 CGV_A = {GN, GK, GK, 1u, gv_b};
+  Mat2 CGV_B = {GK, 1u, 1u, 1u, gv_a};
+  Mat2 CGV_C = {GN, 1u, 1u, 1u, gv_c};
+  Mat2 CGV_D = {GN, 1u, 1u, 1u, gv_d};
+  Mat2 TA = {TM, TK, TK, 1u, ta};
+  Mat2 TB = {TK, TN, TN, 1u, tb};
+  Mat2 TC = {TM, TN, TN, 1u, tc};
+  Mat2 TD = {TM, TN, TN, 1u, td};
+  Mat2 EW_B = {CM, CN, CN, 1u, ew_b};
+  Mat2 EW_C = {CM, CN, CN, 1u, ew_c};
+  Mat2 RED_RSUM0 = {1u, CN, CN, 1u, red_rsum0};
+  Mat2 RED_RMAX1 = {CM, 1u, 1u, 1u, red_rmax1};
 
   uint64_t base = 0x12345678ULL + (uint64_t)ca->tid * 997ULL;
   HashInitCtx ctx_a = {base + 1u, -1.0f, 1.0f};
@@ -4612,14 +6555,44 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   HashInitCtx ctx_d = {base + 3u, -1.0f, 1.0f};
   HashInitCtx ctx_cp = {base + 4u, -5.0f, 5.0f};
   HashInitCtx ctx_sq = {base + 5u, -5.0f, 5.0f};
+  HashInitCtx ctx_gv_a = {base + 6u, -1.0f, 1.0f};
+  HashInitCtx ctx_gv_b = {base + 7u, -1.0f, 1.0f};
+  HashInitCtx ctx_gv_d = {base + 8u, -1.0f, 1.0f};
+  HashInitCtx ctx_ew_b = {base + 9u, -2.0f, 2.0f};
   initMat2Parallel(&A, hash_coord_init, &ctx_a);
   initMat2Parallel(&B, hash_coord_init, &ctx_b);
   initMat2Parallel(&D, hash_coord_init, &ctx_d);
   initMat2Parallel(&CP_S, hash_coord_init, &ctx_cp);
   initMat2Parallel(&SQ, hash_coord_init, &ctx_sq);
+  initMat2(&GV_A, hash_coord_init, &ctx_gv_a);
+  initMat2Parallel(&GV_B_RM, hash_coord_init, &ctx_gv_b);
+  initMat2(&GV_D, hash_coord_init, &ctx_gv_d);
+  initMat2(&TA, hash_coord_init, &ctx_a);
+  initMat2(&TB, hash_coord_init, &ctx_b);
+  initMat2(&TD, hash_coord_init, &ctx_d);
+  initMat2Parallel(&EW_B, hash_coord_init, &ctx_ew_b);
 
   double *ref = (double *)malloc((size_t)N * N * sizeof(double));
+  double *ref_rg_rm = (double *)malloc((size_t)GN * sizeof(double));
+  double *ref_rg_cm = (double *)malloc((size_t)GN * sizeof(double));
+  double *ref_tiny = (double *)malloc((size_t)TM * TN * sizeof(double));
+  double *ref_rsum0 = (double *)malloc((size_t)CN * sizeof(double));
+  double *ref_rmean0 = (double *)malloc((size_t)CN * sizeof(double));
+  float *ref_rmax0 = (float *)malloc((size_t)CN * sizeof(float));
+  uint32_t *ref_arg0 = (uint32_t *)malloc((size_t)CN * sizeof(uint32_t));
+  double *ref_rsum1 = (double *)malloc((size_t)CM * sizeof(double));
+  double *ref_rmean1 = (double *)malloc((size_t)CM * sizeof(double));
+  float *ref_rmax1 = (float *)malloc((size_t)CM * sizeof(float));
+  uint32_t *ref_arg1 = (uint32_t *)malloc((size_t)CM * sizeof(uint32_t));
   ref_gemm(ref, &A, &B, 1.5f, &D, -0.5f, N, N, N);
+  ref_gemm(ref_rg_rm, &GV_A, &GV_B_RM, -1.25f, &GV_D, 0.5f, 1u, GN, GK);
+  ref_gemm(ref_rg_cm, &GV_A, &GV_B_CM, -1.25f, &GV_D, 0.5f, 1u, GN, GK);
+  ref_gemm(ref_tiny, &TA, &TB, 1.25f, &TD, -0.75f, TM, TN, TK);
+  double ref_cp_sum = 0.0, ref_cp_mean = 0.0;
+  float ref_cp_max = 0.0f;
+  ref_reduce2_full(&CP_S, &ref_cp_sum, &ref_cp_mean, &ref_cp_max);
+  ref_reduce2_axis(&CP_S, 0u, ref_rsum0, ref_rmean0, ref_rmax0, ref_arg0);
+  ref_reduce2_axis(&CP_S, 1u, ref_rsum1, ref_rmean1, ref_rmax1, ref_arg1);
 
   const int ov_dirs[8][2] = {
       {-5, 0}, {5, 0}, {0, -7}, {0, 7}, {-5, -7}, {-5, 7}, {5, -7}, {5, 7},
@@ -4692,6 +6665,75 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
           ++ca->errors;
       }
     }
+
+    // Concurrent P0-2: Row-GEMV (G1 & G2), Col-GEMV, Tiny GEMM.
+    gemmMat2(&GV_C, &GV_A, &GV_B_RM, -1.25f, &GV_D, 0.5f);
+    for (uint32_t j = 0; j < GN; j += 19u) {
+      if (fabsf(gv_c[j] - (float)ref_rg_rm[j]) > 5e-3f)
+        ++ca->errors;
+    }
+    gemmMat2(&GV_C, &GV_A, &GV_B_CM, -1.25f, &GV_D, 0.5f);
+    for (uint32_t j = 0; j < GN; j += 19u) {
+      if (fabsf(gv_c[j] - (float)ref_rg_cm[j]) > 5e-3f)
+        ++ca->errors;
+    }
+    // Col-GEMV: CGV_A is identical to GV_B_CM^T, so CGV_A * CGV_B == ref_rg_cm.
+    gemmMat2(&CGV_C, &CGV_A, &CGV_B, -1.25f, &CGV_D, 0.5f);
+    for (uint32_t i = 0; i < GN; i += 19u) {
+      if (fabsf(gv_c[i] - (float)ref_rg_cm[i]) > 5e-3f)
+        ++ca->errors;
+    }
+    gemmMat2(&TC, &TA, &TB, 1.25f, &TD, -0.75f);
+    for (uint32_t i = 0; i < TM; ++i) {
+      for (uint32_t j = 0; j < TN; ++j) {
+        if (fabsf(get_elem(&TC, i, j) - (float)ref_tiny[(size_t)i * TN + j]) >
+            1e-3f)
+          ++ca->errors;
+      }
+    }
+
+    // Concurrent P0-3: subtractMat2[InPlace] & mulElemMat2[InPlace] (>512K).
+    subtractMat2(&EW_C, &CP_S, &EW_B);
+    subtractMat2InPlace(&EW_C, &EW_B);
+    for (uint32_t i = 0; i < CM; i += 37u) {
+      for (uint32_t j = 0; j < CN; j += 53u) {
+        float exp = (get_elem(&CP_S, i, j) - get_elem(&EW_B, i, j)) -
+                    get_elem(&EW_B, i, j);
+        if (fabsf(get_elem(&EW_C, i, j) - exp) > 1e-5f)
+          ++ca->errors;
+      }
+    }
+    mulElemMat2(&EW_C, &CP_S, &EW_B);
+    mulElemMat2InPlace(&EW_C, &EW_B);
+    for (uint32_t i = 0; i < CM; i += 37u) {
+      for (uint32_t j = 0; j < CN; j += 53u) {
+        float exp = (get_elem(&CP_S, i, j) * get_elem(&EW_B, i, j)) *
+                    get_elem(&EW_B, i, j);
+        if (fabsf(get_elem(&EW_C, i, j) - exp) > 1e-4f)
+          ++ca->errors;
+      }
+    }
+
+    // Concurrent P0-4: sumMat2 / meanMat2 / maxMat2 / reduceSum / reduceMax /
+    // argmax (>512K).
+    if (!float_reduce_eq(sumMat2(&CP_S), ref_cp_sum, 1e-5, 1e-4) ||
+        !float_reduce_eq(meanMat2(&CP_S), ref_cp_mean, 1e-5, 1e-5) ||
+        !float_bits_eq(maxMat2(&CP_S), ref_cp_max))
+      ++ca->errors;
+    reduceSumMat2(&RED_RSUM0, &CP_S, 0u);
+    reduceMaxMat2(&RED_RMAX1, &CP_S, 1u);
+    argmaxMat2(red_arg0, &CP_S, 0u);
+    argmaxMat2(red_arg1, &CP_S, 1u);
+    for (uint32_t j = 0; j < CN; j += 29u) {
+      if (!float_reduce_eq(red_rsum0[j], ref_rsum0[j], 1e-5, 1e-4) ||
+          red_arg0[j] != ref_arg0[j])
+        ++ca->errors;
+    }
+    for (uint32_t i = 0; i < CM; i += 23u) {
+      if (!float_bits_eq(red_rmax1[i], ref_rmax1[i]) ||
+          red_arg1[i] != ref_arg1[i])
+        ++ca->errors;
+    }
   }
   free(a);
   free(b);
@@ -4705,7 +6747,32 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   free(sq);
   free(ov);
   free(ov_snap);
+  free(gv_a);
+  free(gv_b);
+  free(gv_c);
+  free(gv_d);
+  free(ta);
+  free(tb);
+  free(tc);
+  free(td);
+  free(ew_b);
+  free(ew_c);
+  free(red_rsum0);
+  free(red_rmax1);
+  free(red_arg0);
+  free(red_arg1);
   free(ref);
+  free(ref_rg_rm);
+  free(ref_rg_cm);
+  free(ref_tiny);
+  free(ref_rsum0);
+  free(ref_rmean0);
+  free(ref_rmax0);
+  free(ref_arg0);
+  free(ref_rsum1);
+  free(ref_rmean1);
+  free(ref_rmax1);
+  free(ref_arg1);
   TEST_THREAD_RETURN;
 }
 
@@ -4754,6 +6821,7 @@ int main(void) {
                    &rng);
 
   test_elementwise(&rng);
+  test_sub_mul_elem2(&rng);
   test_init_fill2(&rng);
   test_copy_sub2(&rng);
   test_map2(&rng);
@@ -4761,8 +6829,10 @@ int main(void) {
   test_gemm_tight_boundaries(&rng);
   test_gemm_precision(&rng);
   test_gemm2_same_view_degenerate();
+  test_tiny_and_gemv2(&rng);
   test_large_nt_streaming2();
   test_ew2_wide_and_tall_flat();
+  test_reduce2(&rng);
 
   // Arbitrary double-non-1 strides (both inline and multi-threaded paths).
   {
@@ -4853,6 +6923,22 @@ int main(void) {
         if (fabsf(get_elem(&EC, i, j) - 2.5f * get_elem(&ED, i, j)) > 1e-5f)
           check_fail("arbitrary_stride_ew2_mt", get_elem(&EC, i, j),
                      2.5f * get_elem(&ED, i, j), i, j);
+    subtractMat2(&EC, &ED, &ED);
+    subtractMat2InPlace(&EC, &ED);
+    for (uint32_t i = 0; i < EM; ++i)
+      for (uint32_t j = 0; j < EN; ++j)
+        if (fabsf(get_elem(&EC, i, j) - (-get_elem(&ED, i, j))) > 1e-5f)
+          check_fail("arbitrary_stride_sub2_mt", get_elem(&EC, i, j),
+                     -get_elem(&ED, i, j), i, j);
+    mulElemMat2(&EC, &ED, &ED);
+    mulElemMat2InPlace(&EC, &ED);
+    for (uint32_t i = 0; i < EM; ++i)
+      for (uint32_t j = 0; j < EN; ++j) {
+        float d = get_elem(&ED, i, j);
+        if (fabsf(get_elem(&EC, i, j) - (d * d) * d) > 1e-5f)
+          check_fail("arbitrary_stride_mul2_mt", get_elem(&EC, i, j),
+                     (d * d) * d, i, j);
+      }
     for (size_t idx = 0; idx < ecap; ++idx)
       if (!ein[idx] && ec[idx] != SENTINEL)
         check_fail("arbitrary_stride_ew2_mt_sentinel", ec[idx], SENTINEL,

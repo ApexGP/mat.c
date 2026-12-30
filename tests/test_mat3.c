@@ -1,5 +1,6 @@
 #include "elementwise.h"
 #include "mul.h"
+#include "reduce.h"
 #include "rng.h"
 #include "utils.h"
 #include <float.h>
@@ -3857,6 +3858,10 @@ static void ew3_init_dyadic_patterns(float *pat_a, float *pat_b) {
 //   6 = axpy(-1.25f) after addInPlace: ((a + b) + b) + (-1.25f) * b
 //   7 = scaleInPlace(scalar) after axpy: (((a + b) + b) + (-1.25f) * b) *
 //   scalar
+//   8 = sub(a - b)
+//   9 = subInPlace after sub: (a - b) - b
+//  10 = mul(a * b)
+//  11 = mulInPlace after mul: (a * b) * b
 static void ew3_verify_all(const char *tag, const Mat3 *C, int mode,
                            float scalar, const float *a_src, const float *pat_a,
                            const float *pat_b, size_t b1_pat_base, uint32_t bs,
@@ -3893,9 +3898,17 @@ static void ew3_verify_all(const char *tag, const Mat3 *C, int mode,
           exp = (pat_a[ia] + pat_b[ib]) + pat_b[ib];
         } else if (mode == 6) {
           exp = ((pat_a[ia] + pat_b[ib]) + pat_b[ib]) + (-1.25f) * pat_b[ib];
-        } else {
+        } else if (mode == 7) {
           exp = (((pat_a[ia] + pat_b[ib]) + pat_b[ib]) + (-1.25f) * pat_b[ib]) *
                 scalar;
+        } else if (mode == 8) {
+          exp = pat_a[ia] - pat_b[ib];
+        } else if (mode == 9) {
+          exp = (pat_a[ia] - pat_b[ib]) - pat_b[ib];
+        } else if (mode == 10) {
+          exp = pat_a[ia] * pat_b[ib];
+        } else {
+          exp = (pat_a[ia] * pat_b[ib]) * pat_b[ib];
         }
         if (!float_bit_eq(got, exp)) {
           if (errs < 6)
@@ -4038,6 +4051,30 @@ static void test_large_batch_packed_nt3(void) {
     nt3_check_guards("lb_packed_src_b_guard", bp, SPAN, GUARD, SENTINEL);
     ew3_verify_all("lb_packed_scale_ip", &C, 7, -0.75f, NULL, pat_a, pat_b, 0u,
                    BS, RS, 0);
+
+    // 9) subtractMat3 (packed NT >= 8M)
+    subtractMat3(&C, &A, &Bm);
+    nt3_check_guards("lb_packed_sub_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_sub", &C, 8, 0.0f, NULL, pat_a, pat_b, 0u, BS, RS,
+                   0);
+
+    // 10) subtractMat3InPlace (packed 1D flatten >= 8M)
+    subtractMat3InPlace(&C, &Bm);
+    nt3_check_guards("lb_packed_sub_ip_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_sub_ip", &C, 9, 0.0f, NULL, pat_a, pat_b, 0u, BS,
+                   RS, 0);
+
+    // 11) mulElemMat3 (packed NT >= 8M)
+    mulElemMat3(&C, &A, &Bm);
+    nt3_check_guards("lb_packed_mul_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_mul", &C, 10, 0.0f, NULL, pat_a, pat_b, 0u, BS,
+                   RS, 0);
+
+    // 12) mulElemMat3InPlace (packed 1D flatten >= 8M)
+    mulElemMat3InPlace(&C, &Bm);
+    nt3_check_guards("lb_packed_mul_ip_guard", cp, SPAN, GUARD, SENTINEL);
+    ew3_verify_all("lb_packed_mul_ip", &C, 11, 0.0f, NULL, pat_a, pat_b, 0u, BS,
+                   RS, 0);
   }
 
   free(raw_a);
@@ -4125,6 +4162,34 @@ static void verify_small_slice3_case(const char *prefix, uint32_t B, uint32_t M,
     nt3_check_guards(tag, cp, span, guard, SENTINEL);
     snprintf(tag, sizeof(tag), "%s_axpy_b1", prefix);
     ew3_verify_all(tag, &C, 6, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   1);
+
+    subtractMat3(&C, &A, &B1);
+    snprintf(tag, sizeof(tag), "%s_sub_b1_guard", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_sub_b1", prefix);
+    ew3_verify_all(tag, &C, 8, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   1);
+
+    subtractMat3InPlace(&C, &B1);
+    snprintf(tag, sizeof(tag), "%s_sub_ip_b1_guard", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_sub_ip_b1", prefix);
+    ew3_verify_all(tag, &C, 9, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   1);
+
+    mulElemMat3(&C, &A, &B1);
+    snprintf(tag, sizeof(tag), "%s_mul_b1_guard", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_mul_b1", prefix);
+    ew3_verify_all(tag, &C, 10, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                   1);
+
+    mulElemMat3InPlace(&C, &B1);
+    snprintf(tag, sizeof(tag), "%s_mul_ip_b1_guard", prefix);
+    nt3_check_guards(tag, cp, span, guard, SENTINEL);
+    snprintf(tag, sizeof(tag), "%s_mul_ip_b1", prefix);
+    ew3_verify_all(tag, &C, 11, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
                    1);
     return;
   }
@@ -4254,6 +4319,49 @@ static void verify_small_slice3_case(const char *prefix, uint32_t B, uint32_t M,
   snprintf(tag, sizeof(tag), "%s_scale_ip", prefix);
   ew3_verify_all(tag, &C, 7, -0.75f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
                  1);
+
+  // Padded non-packed subtractMat3 & mulElemMat3 (regular + B[1] broadcast)
+  subtractMat3(&C, &A, &Bm);
+  snprintf(tag, sizeof(tag), "%s_sub_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_sub", prefix);
+  ew3_verify_all(tag, &C, 8, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 0);
+
+  mulElemMat3(&C, &A, &Bm);
+  snprintf(tag, sizeof(tag), "%s_mul_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_mul", prefix);
+  ew3_verify_all(tag, &C, 10, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 0);
+
+  subtractMat3(&C, &A, &B1);
+  snprintf(tag, sizeof(tag), "%s_sub_b1_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_sub_b1", prefix);
+  ew3_verify_all(tag, &C, 8, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 1);
+
+  subtractMat3InPlace(&C, &B1);
+  snprintf(tag, sizeof(tag), "%s_sub_ip_b1_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_sub_ip_b1", prefix);
+  ew3_verify_all(tag, &C, 9, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 1);
+
+  mulElemMat3(&C, &A, &B1);
+  snprintf(tag, sizeof(tag), "%s_mul_b1_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_mul_b1", prefix);
+  ew3_verify_all(tag, &C, 10, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 1);
+
+  mulElemMat3InPlace(&C, &B1);
+  snprintf(tag, sizeof(tag), "%s_mul_ip_b1_pad", prefix);
+  nt3_check_guards(tag, cp, span, guard, SENTINEL);
+  nt3_check_padding(tag, cp, B, M, N, bs, rs, SENTINEL);
+  snprintf(tag, sizeof(tag), "%s_mul_ip_b1", prefix);
+  ew3_verify_all(tag, &C, 11, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs, 1);
 }
 
 static void test_small_slice_nonpacked_bcast3(void) {
@@ -4320,7 +4428,7 @@ static void verify_wide_short_inplace3_case(const char *tag, uint32_t rpad,
                                             uint32_t bpad, size_t off_a,
                                             size_t off_b, int b_bcast,
                                             float *base_a, float *base_b,
-                                            const float *pat_a,
+                                            float *base_c, const float *pat_a,
                                             const float *pat_b, size_t guard) {
   const uint32_t B = 2u;
   const uint32_t M = 4u;
@@ -4336,19 +4444,134 @@ static void verify_wide_short_inplace3_case(const char *tag, uint32_t rpad,
 
   float *ap = base_a + off_a;
   float *bp = base_b + off_b;
+  float *cp = base_c + off_a;
   nt3_fill_repeat(ap, span, pat_a, NT3_PAT_LEN);
   nt3_fill_repeat(bp, span, pat_b, NT3_PAT_LEN);
   nt3_set_guards(ap, span, guard, SENTINEL);
   nt3_set_guards(bp, span, guard, SENTINEL);
+  nt3_set_guards(cp, span, guard, SENTINEL);
   if (padded) {
     nt3_set_padding(ap, B, M, N, bs, rs, SENTINEL);
     nt3_set_padding(bp, B, M, N, bs, rs, SENTINEL);
+    nt3_set_padding(cp, B, M, N, bs, rs, SENTINEL);
   }
 
   Mat3 A = {B, M, N, bs, rs, 1u, ap};
+  Mat3 A1 = {1u, M, N, bs + 11u, rs, 1u, ap + (size_t)bs};
   Mat3 Bm = {B, M, N, bs, rs, 1u, bp};
   Mat3 B1 = {1u, M, N, bs + 13u, rs, 1u, bp + (size_t)bs};
+  Mat3 C = {B, M, N, bs, rs, 1u, cp};
   const Mat3 *B_op = b_bcast ? &B1 : &Bm;
+
+  // 0a) subtractMat3 & mulElemMat3 out-of-place (regular & B[1] broadcast)
+  subtractMat3(&C, &A, B_op);
+  snprintf(step_tag, sizeof(step_tag), "%s_sub_guard", tag);
+  nt3_check_guards(step_tag, cp, span, guard, SENTINEL);
+  if (padded) {
+    snprintf(step_tag, sizeof(step_tag), "%s_sub_pad", tag);
+    nt3_check_padding(step_tag, cp, B, M, N, bs, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_sub", tag);
+  ew3_verify_all(step_tag, &C, 8, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                 b_bcast);
+
+  mulElemMat3(&C, &A, B_op);
+  snprintf(step_tag, sizeof(step_tag), "%s_mul_guard", tag);
+  nt3_check_guards(step_tag, cp, span, guard, SENTINEL);
+  if (padded) {
+    snprintf(step_tag, sizeof(step_tag), "%s_mul_pad", tag);
+    nt3_check_padding(step_tag, cp, B, M, N, bs, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_mul", tag);
+  ew3_verify_all(step_tag, &C, 10, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs,
+                 rs, b_bcast);
+
+  // 0b) A[1] broadcast for subtractMat3 & mulElemMat3
+  if (b_bcast) {
+    subtractMat3(&C, &A1, &Bm);
+    snprintf(step_tag, sizeof(step_tag), "%s_sub_a1_guard", tag);
+    nt3_check_guards(step_tag, cp, span, guard, SENTINEL);
+    if (padded) {
+      snprintf(step_tag, sizeof(step_tag), "%s_sub_a1_pad", tag);
+      nt3_check_padding(step_tag, cp, B, M, N, bs, rs, SENTINEL);
+    }
+    snprintf(step_tag, sizeof(step_tag), "%s_sub_a1", tag);
+    {
+      size_t ib = 0u;
+      int errs = 0;
+      for (uint32_t b = 0; b < B; ++b) {
+        size_t ia = b1_pat_base;
+        for (uint32_t i = 0; i < M; ++i) {
+          const float *cr = cp + (size_t)b * bs + (size_t)i * rs;
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp = pat_a[ia] - pat_b[ib];
+            if (!float_bit_eq(cr[j], exp)) {
+              if (errs < 6)
+                check_fail(step_tag, cr[j], exp, b, i, j);
+              else
+                ++g_failures;
+              ++errs;
+            }
+            if (++ia == NT3_PAT_LEN)
+              ia = 0u;
+            if (++ib == NT3_PAT_LEN)
+              ib = 0u;
+          }
+          ia += rpad;
+          if (ia >= NT3_PAT_LEN)
+            ia -= NT3_PAT_LEN;
+          ib += rpad;
+          if (ib >= NT3_PAT_LEN)
+            ib -= NT3_PAT_LEN;
+        }
+        ib += bpad;
+        if (ib >= NT3_PAT_LEN)
+          ib -= NT3_PAT_LEN;
+      }
+    }
+
+    mulElemMat3(&C, &A1, &Bm);
+    snprintf(step_tag, sizeof(step_tag), "%s_mul_a1_guard", tag);
+    nt3_check_guards(step_tag, cp, span, guard, SENTINEL);
+    if (padded) {
+      snprintf(step_tag, sizeof(step_tag), "%s_mul_a1_pad", tag);
+      nt3_check_padding(step_tag, cp, B, M, N, bs, rs, SENTINEL);
+    }
+    snprintf(step_tag, sizeof(step_tag), "%s_mul_a1", tag);
+    {
+      size_t ib = 0u;
+      int errs = 0;
+      for (uint32_t b = 0; b < B; ++b) {
+        size_t ia = b1_pat_base;
+        for (uint32_t i = 0; i < M; ++i) {
+          const float *cr = cp + (size_t)b * bs + (size_t)i * rs;
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp = pat_a[ia] * pat_b[ib];
+            if (!float_bit_eq(cr[j], exp)) {
+              if (errs < 6)
+                check_fail(step_tag, cr[j], exp, b, i, j);
+              else
+                ++g_failures;
+              ++errs;
+            }
+            if (++ia == NT3_PAT_LEN)
+              ia = 0u;
+            if (++ib == NT3_PAT_LEN)
+              ib = 0u;
+          }
+          ia += rpad;
+          if (ia >= NT3_PAT_LEN)
+            ia -= NT3_PAT_LEN;
+          ib += rpad;
+          if (ib >= NT3_PAT_LEN)
+            ib -= NT3_PAT_LEN;
+        }
+        ib += bpad;
+        if (ib >= NT3_PAT_LEN)
+          ib -= NT3_PAT_LEN;
+      }
+    }
+  }
 
   // 1) addMat3InPlace: A = a0 + b0
   addMat3InPlace(&A, B_op);
@@ -4406,12 +4629,71 @@ static void verify_wide_short_inplace3_case(const char *tag, uint32_t rpad,
         ia -= NT3_PAT_LEN;
     }
   }
+
+  // 3) Reset A = a0, then subtractMat3InPlace & mulElemMat3InPlace
+  nt3_fill_repeat(ap, span, pat_a, NT3_PAT_LEN);
+  if (padded)
+    nt3_set_padding(ap, B, M, N, bs, rs, SENTINEL);
+  subtractMat3InPlace(&A, B_op);
+  snprintf(step_tag, sizeof(step_tag), "%s_sub_ip_guard", tag);
+  nt3_check_guards(step_tag, ap, span, guard, SENTINEL);
+  if (padded) {
+    snprintf(step_tag, sizeof(step_tag), "%s_sub_ip_pad", tag);
+    nt3_check_padding(step_tag, ap, B, M, N, bs, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_sub_ip", tag);
+  ew3_verify_all(step_tag, &A, 8, 0.0f, NULL, pat_a, pat_b, b1_pat_base, bs, rs,
+                 b_bcast);
+
+  mulElemMat3InPlace(&A, B_op);
+  snprintf(step_tag, sizeof(step_tag), "%s_mul_ip_guard", tag);
+  nt3_check_guards(step_tag, ap, span, guard, SENTINEL);
+  if (padded) {
+    snprintf(step_tag, sizeof(step_tag), "%s_mul_ip_pad", tag);
+    nt3_check_padding(step_tag, ap, B, M, N, bs, rs, SENTINEL);
+  }
+  snprintf(step_tag, sizeof(step_tag), "%s_mul_ip", tag);
+  {
+    size_t ia = 0u;
+    int errs = 0;
+    for (uint32_t b = 0; b < B; ++b) {
+      const float *ab = ap + (size_t)b * bs;
+      size_t ib = b_bcast ? b1_pat_base : ia;
+      for (uint32_t i = 0; i < M; ++i) {
+        const float *ar = ab + (size_t)i * rs;
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = (pat_a[ia] - pat_b[ib]) * pat_b[ib];
+          if (!float_bit_eq(ar[j], exp)) {
+            if (errs < 6)
+              check_fail(step_tag, ar[j], exp, b, i, j);
+            else
+              ++g_failures;
+            ++errs;
+          }
+          if (++ia == NT3_PAT_LEN)
+            ia = 0u;
+          if (++ib == NT3_PAT_LEN)
+            ib = 0u;
+        }
+        ia += rpad;
+        if (ia >= NT3_PAT_LEN)
+          ia -= NT3_PAT_LEN;
+        ib += rpad;
+        if (ib >= NT3_PAT_LEN)
+          ib -= NT3_PAT_LEN;
+      }
+      ia += bpad;
+      if (ia >= NT3_PAT_LEN)
+        ia -= NT3_PAT_LEN;
+    }
+  }
 }
 
 static void test_wide_short_inplace3(void) {
   // Wide-short [2, 4, 131072] (1,048,576 > 512K, 8 flat rows):
-  // exercises min_chunk = 1 parallel partitioning in addMat3InPlace & axpyMat3
-  // across compact/padded and regular/B[1]-broadcast layouts.
+  // exercises min_chunk = 1 parallel partitioning in addMat3InPlace, axpyMat3,
+  // subtractMat3[InPlace], and mulElemMat3[InPlace] across compact/padded and
+  // regular / A[1] / B[1]-broadcast layouts.
   const uint32_t B = 2u;
   const uint32_t M = 4u;
   const uint32_t N = 131072u;
@@ -4424,13 +4706,15 @@ static void test_wide_short_inplace3(void) {
 
   float *raw_a = (float *)malloc(RAW_CAP * sizeof(float));
   float *raw_b = (float *)malloc(RAW_CAP * sizeof(float));
+  float *raw_c = (float *)malloc(RAW_CAP * sizeof(float));
   float *pat_a = (float *)malloc((size_t)NT3_PAT_LEN * sizeof(float));
   float *pat_b = (float *)malloc((size_t)NT3_PAT_LEN * sizeof(float));
-  if (!raw_a || !raw_b || !pat_a || !pat_b) {
+  if (!raw_a || !raw_b || !raw_c || !pat_a || !pat_b) {
     fprintf(stderr, "FAIL [test_wide_short_inplace3]: allocation failed\n");
     ++g_failures;
     free(raw_a);
     free(raw_b);
+    free(raw_c);
     free(pat_a);
     free(pat_b);
     return;
@@ -4440,20 +4724,1282 @@ static void test_wide_short_inplace3(void) {
 
   float *base_a = nt3_align64_guard_base(raw_a, GUARD);
   float *base_b = nt3_align64_guard_base(raw_b, GUARD);
+  float *base_c = nt3_align64_guard_base(raw_c, GUARD);
 
   verify_wide_short_inplace3_case("ws3_compact", 0u, 0u, 1u, 4u, 0, base_a,
-                                  base_b, pat_a, pat_b, GUARD);
+                                  base_b, base_c, pat_a, pat_b, GUARD);
   verify_wide_short_inplace3_case("ws3_compact_b1", 0u, 0u, 4u, 1u, 1, base_a,
-                                  base_b, pat_a, pat_b, GUARD);
+                                  base_b, base_c, pat_a, pat_b, GUARD);
   verify_wide_short_inplace3_case("ws3_padded", RPAD, BPAD, 1u, 4u, 0, base_a,
-                                  base_b, pat_a, pat_b, GUARD);
+                                  base_b, base_c, pat_a, pat_b, GUARD);
   verify_wide_short_inplace3_case("ws3_padded_b1", RPAD, BPAD, 4u, 1u, 1,
-                                  base_a, base_b, pat_a, pat_b, GUARD);
+                                  base_a, base_b, base_c, pat_a, pat_b, GUARD);
 
   free(raw_a);
   free(raw_b);
+  free(raw_c);
   free(pat_a);
   free(pat_b);
+}
+
+// ============================================================================
+// P0-2: Mat3 Tiny GEMM & Row/Col-GEMV Batch-Parallel + Broadcast Tests
+// ============================================================================
+
+static void verify_gemm3_nan_dc_beta0(const char *name, uint32_t batch,
+                                      uint32_t M, uint32_t N, uint32_t K,
+                                      uint32_t ba, uint32_t bb, int transA,
+                                      int transB, float alpha, Rng *rng) {
+  const uint32_t row_pad = 5u;
+  const uint32_t batch_pad = 11u;
+  const float SENTINEL = 54321.125f;
+
+  uint32_t a_rows = transA ? K : M;
+  uint32_t a_cols = transA ? M : K;
+  uint32_t a_rs = a_cols + row_pad;
+  uint32_t a_bs = a_rows * a_rs + batch_pad;
+  float *a_buf = (float *)calloc((size_t)(ba + 1u) * a_bs + 1u, sizeof(float));
+
+  uint32_t b_rows = transB ? N : K;
+  uint32_t b_cols = transB ? K : N;
+  uint32_t b_rs = b_cols + row_pad;
+  uint32_t b_bs = b_rows * b_rs + batch_pad;
+  float *b_buf = (float *)calloc((size_t)(bb + 1u) * b_bs + 1u, sizeof(float));
+
+  uint32_t c_rs = N + row_pad;
+  uint32_t c_bs = M * c_rs + batch_pad;
+  size_t c_total = (size_t)(batch + 1u) * c_bs + 1u;
+  float *c_buf = (float *)malloc(c_total * sizeof(float));
+  fill_sentinel_buf(c_buf, c_total, SENTINEL);
+
+  Mat3 A_base = {ba, a_rows, a_cols, a_bs, a_rs, 1u, a_buf};
+  Mat3 B_base = {bb, b_rows, b_cols, b_bs, b_rs, 1u, b_buf};
+  Mat3 C = {batch, M, N, c_bs, c_rs, 1u, c_buf};
+  fill_rand3(&A_base, rng);
+  fill_rand3(&B_base, rng);
+  fillMat3(&C, NAN);
+
+  Mat3 A = transA ? transposeMat3(&A_base) : A_base;
+  Mat3 B = transB ? transposeMat3(&B_base) : B_base;
+
+  double *ref = (double *)calloc((size_t)batch * M * N + 1u, sizeof(double));
+  ref_gemm3(ref, &A, &B, alpha, &C, 0.0f, batch, M, N, K);
+
+  gemmMat3(&C, &A, &B, alpha, &C, 0.0f);
+
+  float tol = 1e-4f * (1.0f + sqrtf((float)K) * (fabsf(alpha) + 1.0f));
+  int errs = 0;
+  for (uint32_t b = 0; b < batch && errs < 3; ++b) {
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float got = get3(&C, b, i, j);
+        float exp = (float)ref[((size_t)b * M + i) * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol) {
+          check_fail(name, got, exp, b, i, j);
+          ++errs;
+        }
+      }
+    }
+  }
+  verify_pad_sentinels3(name, c_buf, batch, M, N, c_rs, c_bs, SENTINEL);
+
+  free(a_buf);
+  free(b_buf);
+  free(c_buf);
+  free(ref);
+}
+
+static void verify_gemm3_permuted_shape(const char *name, uint32_t B,
+                                        uint32_t M, uint32_t N, uint32_t K,
+                                        Rng *rng) {
+  const float SENTINEL = 54321.125f;
+  const uint32_t rpad = 3u, bpad = 5u;
+
+  uint32_t a_rs = B + rpad, a_bs = K * a_rs + bpad;
+  uint32_t b_rs = B + rpad, b_bs = N * b_rs + bpad;
+  uint32_t c_rs = B + rpad, c_bs = N * c_rs + bpad;
+  size_t a_tot = (size_t)(M + 1u) * a_bs + 1u;
+  size_t b_tot = (size_t)(K + 1u) * b_bs + 1u;
+  size_t c_tot = (size_t)(M + 1u) * c_bs + 1u;
+
+  float *ab = (float *)calloc(a_tot, sizeof(float));
+  float *bb = (float *)calloc(b_tot, sizeof(float));
+  float *cb = (float *)malloc(c_tot * sizeof(float));
+  float *db = (float *)calloc(c_tot, sizeof(float));
+  double *ref = (double *)calloc((size_t)B * M * N + 1u, sizeof(double));
+  fill_sentinel_buf(cb, c_tot, SENTINEL);
+
+  Mat3 A_raw = {M, K, B, a_bs, a_rs, 1u, ab};
+  Mat3 B_raw = {K, N, B, b_bs, b_rs, 1u, bb};
+  Mat3 C_raw = {M, N, B, c_bs, c_rs, 1u, cb};
+  Mat3 D_raw = {M, N, B, c_bs, c_rs, 1u, db};
+  fill_rand3(&A_raw, rng);
+  fill_rand3(&B_raw, rng);
+  fill_rand3(&D_raw, rng);
+
+  Mat3 A = permuteMat3(&A_raw, 2u, 0u, 1u);
+  Mat3 Bv = permuteMat3(&B_raw, 2u, 0u, 1u);
+  Mat3 C = permuteMat3(&C_raw, 2u, 0u, 1u);
+  Mat3 D = permuteMat3(&D_raw, 2u, 0u, 1u);
+
+  // D == C with NaN-filled C & beta == 0
+  fillMat3(&C, NAN);
+  ref_gemm3(ref, &A, &Bv, -1.25f, &C, 0.0f, B, M, N, K);
+  gemmMat3(&C, &A, &Bv, -1.25f, &C, 0.0f);
+  float tol = 1e-4f * (1.0f + sqrtf((float)K) * 2.5f);
+  for (uint32_t b = 0; b < B; ++b)
+    for (uint32_t i = 0; i < M; ++i)
+      for (uint32_t j = 0; j < N; ++j) {
+        float got = get3(&C, b, i, j);
+        float exp = (float)ref[((size_t)b * M + i) * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol) {
+          check_fail(name, got, exp, b, i, j);
+          b = B;
+          i = M;
+          break;
+        }
+      }
+  verify_pad_sentinels3(name, cb, M, N, B, c_rs, c_bs, SENTINEL);
+
+  // D != C with alpha=-1.25, beta=0.75
+  ref_gemm3(ref, &A, &Bv, -1.25f, &D, 0.75f, B, M, N, K);
+  gemmMat3(&C, &A, &Bv, -1.25f, &D, 0.75f);
+  for (uint32_t b = 0; b < B; ++b)
+    for (uint32_t i = 0; i < M; ++i)
+      for (uint32_t j = 0; j < N; ++j) {
+        float got = get3(&C, b, i, j);
+        float exp = (float)ref[((size_t)b * M + i) * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol) {
+          check_fail(name, got, exp, b, i, j);
+          b = B;
+          i = M;
+          break;
+        }
+      }
+  verify_pad_sentinels3(name, cb, M, N, B, c_rs, c_bs, SENTINEL);
+
+  free(ab);
+  free(bb);
+  free(cb);
+  free(db);
+  free(ref);
+}
+
+static void test_tiny_and_gemv3(Rng *rng) {
+  // 1) Batched Tiny GEMM: [16, 4, 2, 3], [16, 4, 3, 2], [16, 7, 9, 13],
+  //    and MT batch-parallel [256, 16, 16, 16] (1M >= 512K, slice = 4096).
+  verify_gemm3_case("tiny3_16_4x2x3_NN", 16, 4, 2, 3, 16, 16, 16, 0, 0, 0, 0, 0,
+                    1.0f, 0.0f, rng);
+  verify_gemm3_case("tiny3_16_4x2x3_bcastB", 16, 4, 2, 3, 16, 1, 1, 0, 1, 0, 0,
+                    1, -1.5f, 0.75f, rng);
+  verify_gemm3_case("tiny3_16_4x2x3_bcastA_DC", 16, 4, 2, 3, 1, 16, 16, 1, 0, 0,
+                    0, 2, 1.25f, -0.5f, rng);
+  verify_gemm3_case("tiny3_16_4x2x3_TT_tC", 16, 4, 2, 3, 16, 16, 16, 1, 1, 1, 1,
+                    1, 1.0f, 1.0f, rng);
+  verify_gemm3_nan_dc_beta0("tiny3_16_4x2x3_nanDC", 16, 4, 2, 3, 16, 16, 0, 0,
+                            -1.25f, rng);
+  verify_gemm3_case("tiny3_16_4x3x2_NT", 16, 4, 3, 2, 16, 16, 1, 0, 1, 0, 0, 1,
+                    -1.25f, 0.5f, rng);
+  verify_gemm3_case("tiny3_16_7x9x13_DC", 16, 7, 9, 13, 16, 16, 16, 0, 1, 0, 0,
+                    2, 1.5f, -0.75f, rng);
+  verify_gemm3_case("tiny3_256_16x16x16_mt", 256, 16, 16, 16, 256, 256, 256, 0,
+                    1, 0, 0, 2, -1.25f, 0.5f, rng);
+
+  // 2) Batched Row-GEMV (M == 1): [16, 1, 65, 33] (B[1] broadcast & regular,
+  //    B row-major & B^T col-major, strided A, D==C, beta==0 NaN protection),
+  //    plus MT batch-parallel [64, 1, 129, 65] (536,640 >= 524,288).
+  verify_gemm3_case("rgemv3_16_rm", 16, 1, 65, 33, 16, 16, 16, 0, 0, 0, 0, 0,
+                    1.0f, 0.0f, rng);
+  verify_gemm3_case("rgemv3_16_cm_DC", 16, 1, 65, 33, 16, 16, 16, 0, 1, 0, 0, 2,
+                    -1.5f, 0.75f, rng);
+  verify_gemm3_case("rgemv3_16_bcastB_rm", 16, 1, 65, 33, 16, 1, 1, 0, 0, 0, 0,
+                    1, 1.25f, -0.75f, rng);
+  verify_gemm3_case("rgemv3_16_bcastB_cm_DC", 16, 1, 65, 33, 16, 1, 16, 0, 1, 0,
+                    0, 2, -1.25f, 1.0f, rng);
+  verify_gemm3_case("rgemv3_16_stridedA_cm", 16, 1, 65, 33, 16, 16, 1, 1, 1, 0,
+                    0, 1, -1.5f, 0.5f, rng);
+  verify_gemm3_nan_dc_beta0("rgemv3_16_rm_nanDC", 16, 1, 65, 33, 16, 16, 0, 0,
+                            1.0f, rng);
+  verify_gemm3_nan_dc_beta0("rgemv3_16_cm_nanDC", 16, 1, 65, 33, 16, 16, 0, 1,
+                            -1.5f, rng);
+  verify_gemm3_nan_dc_beta0("rgemv3_16_bcastB_nanDC", 16, 1, 65, 33, 16, 1, 0,
+                            1, -1.5f, rng);
+  verify_gemm3_case("rgemv3_64_mt_rm", 64, 1, 129, 65, 64, 64, 64, 0, 0, 0, 0,
+                    2, -1.25f, 0.5f, rng);
+  verify_gemm3_case("rgemv3_64_mt_cm", 64, 1, 129, 65, 64, 64, 64, 0, 1, 0, 0,
+                    2, -1.25f, 0.5f, rng);
+
+  // 3) Batched Col-GEMV (N == 1): [16, 33, 1, 65] (A row-major & A^T col-major,
+  //    A[1]/B[1] broadcast, D==C, beta==0 NaN protection) + MT [64, 129, 1, 65]
+  verify_gemm3_case("cgemv3_16_Arm", 16, 33, 1, 65, 16, 16, 16, 0, 0, 0, 0, 0,
+                    1.0f, 0.0f, rng);
+  verify_gemm3_case("cgemv3_16_Acm_DC", 16, 33, 1, 65, 16, 16, 16, 1, 0, 0, 0,
+                    2, -1.5f, 0.75f, rng);
+  verify_gemm3_case("cgemv3_16_bcastB", 16, 33, 1, 65, 16, 1, 1, 0, 1, 0, 0, 1,
+                    1.25f, -0.5f, rng);
+  verify_gemm3_case("cgemv3_16_bcastA_DC", 16, 33, 1, 65, 1, 16, 16, 1, 1, 0, 0,
+                    2, -1.25f, 1.0f, rng);
+  verify_gemm3_nan_dc_beta0("cgemv3_16_Arm_nanDC", 16, 33, 1, 65, 16, 16, 0, 0,
+                            1.0f, rng);
+  verify_gemm3_nan_dc_beta0("cgemv3_16_Acm_nanDC", 16, 33, 1, 65, 16, 16, 1, 0,
+                            -1.5f, rng);
+  verify_gemm3_case("cgemv3_64_mt_Arm", 64, 129, 1, 65, 64, 64, 64, 0, 0, 0, 0,
+                    2, -1.25f, 0.5f, rng);
+  verify_gemm3_case("cgemv3_64_mt_Acm", 64, 129, 1, 65, 64, 64, 64, 1, 0, 0, 0,
+                    2, -1.25f, 0.5f, rng);
+
+  // 4) Permuted arbitrary double-non-1 stride Tiny / Row-GEMV / Col-GEMV
+  verify_gemm3_permuted_shape("tiny3_perm_8_4x5x7", 8, 4, 5, 7, rng);
+  verify_gemm3_permuted_shape("rgemv3_perm_8_1x17x19", 8, 1, 17, 19, rng);
+  verify_gemm3_permuted_shape("cgemv3_perm_8_17x1x19", 8, 17, 1, 19, rng);
+}
+
+// ============================================================================
+// P0-3: subtractMat3[InPlace] & mulElemMat3[InPlace] comprehensive coverage
+// ============================================================================
+
+static void test_sub_mul_elem3(Rng *rng) {
+  const float SENTINEL = 54321.125f;
+
+  // 1) Zero dimensions: safely no-op without modifying guard buffer.
+  {
+    const uint32_t zdims[3][3] = {{0u, 5u, 5u}, {3u, 0u, 5u}, {3u, 5u, 0u}};
+    float guard[16];
+    fill_sentinel_buf(guard, 16u, SENTINEL);
+    for (size_t t = 0; t < 3u; ++t) {
+      uint32_t B = zdims[t][0], M = zdims[t][1], N = zdims[t][2];
+      Mat3 A = {B, M, N, 25u, 5u, 1u, guard};
+      Mat3 Bm = {B, M, N, 25u, 5u, 1u, guard + 8u};
+      Mat3 C = {B, M, N, 25u, 5u, 1u, guard};
+      subtractMat3(&C, &A, &Bm);
+      subtractMat3InPlace(&A, &Bm);
+      mulElemMat3(&C, &A, &Bm);
+      mulElemMat3InPlace(&A, &Bm);
+      for (size_t k = 0; k < 16u; ++k) {
+        if (!float_bit_eq(guard[k], SENTINEL)) {
+          check_fail("sub_mul3_zero_guard", guard[k], SENTINEL, (uint32_t)t,
+                     (uint32_t)k, 0u);
+          break;
+        }
+      }
+    }
+  }
+
+  // 2) Compact, padded, A[1]/B[1] broadcast, and permuted arbitrary strides.
+  const uint32_t dims[][3] = {
+      {1u, 1u, 1u},
+      {5u, 7u, 19u},
+      {17u, 13u, 35u},
+      {32u, 65u, 67u},
+  };
+  for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); ++d) {
+    const uint32_t B = dims[d][0], M = dims[d][1], N = dims[d][2];
+    for (int padded = 0; padded <= 1; ++padded) {
+      const uint32_t rpad = padded ? 5u : 0u;
+      const uint32_t bpad = padded ? 11u : 0u;
+      const uint32_t rs = N + rpad;
+      const uint32_t bs = M * rs + bpad;
+      const size_t total = (size_t)(B + 1u) * bs + 1u;
+      const size_t s1_tot = (size_t)2u * bs + 1u;
+
+      float *ab = (float *)malloc(total * sizeof(float));
+      float *a0 = (float *)malloc(total * sizeof(float));
+      float *a1b = (float *)malloc(s1_tot * sizeof(float));
+      float *bb = (float *)malloc(total * sizeof(float));
+      float *b1b = (float *)malloc(s1_tot * sizeof(float));
+      float *cb = (float *)malloc(total * sizeof(float));
+      fill_sentinel_buf(ab, total, SENTINEL);
+      fill_sentinel_buf(a1b, s1_tot, SENTINEL);
+      fill_sentinel_buf(bb, total, SENTINEL);
+      fill_sentinel_buf(b1b, s1_tot, SENTINEL);
+      fill_sentinel_buf(cb, total, SENTINEL);
+
+      Mat3 A = {B, M, N, bs, rs, 1u, ab};
+      Mat3 A0 = {B, M, N, bs, rs, 1u, a0};
+      Mat3 A1 = {1u, M, N, bs, rs, 1u, a1b};
+      Mat3 Bm = {B, M, N, bs, rs, 1u, bb};
+      Mat3 B1 = {1u, M, N, bs, rs, 1u, b1b};
+      Mat3 C = {B, M, N, bs, rs, 1u, cb};
+      fill_rand3(&A, rng);
+      fill_rand3(&A1, rng);
+      fill_rand3(&Bm, rng);
+      fill_rand3(&B1, rng);
+      memcpy(a0, ab, total * sizeof(float));
+
+      // All 4 broadcast modes for subtractMat3 & mulElemMat3
+      for (int bm = 0; bm < 4; ++bm) {
+        const Mat3 *Ap = (bm & 1) ? &A1 : &A;
+        const Mat3 *Bp = (bm & 2) ? &B1 : &Bm;
+
+        subtractMat3(&C, Ap, Bp);
+        if (padded)
+          verify_pad_sentinels3("sub3_pad", cb, B, M, N, rs, bs, SENTINEL);
+        for (uint32_t k = 0; k < B; ++k)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float va = get3(Ap, Ap->batch == 1u ? 0u : k, i, j);
+              float vb = get3(Bp, Bp->batch == 1u ? 0u : k, i, j);
+              if (fabsf(get3(&C, k, i, j) - (va - vb)) > 1e-6f) {
+                check_fail("subtractMat3", get3(&C, k, i, j), va - vb, k, i, j);
+                k = B;
+                i = M;
+                break;
+              }
+            }
+
+        mulElemMat3(&C, Ap, Bp);
+        if (padded)
+          verify_pad_sentinels3("mul3_pad", cb, B, M, N, rs, bs, SENTINEL);
+        for (uint32_t k = 0; k < B; ++k)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float va = get3(Ap, Ap->batch == 1u ? 0u : k, i, j);
+              float vb = get3(Bp, Bp->batch == 1u ? 0u : k, i, j);
+              if (fabsf(get3(&C, k, i, j) - (va * vb)) > 1e-6f) {
+                check_fail("mulElemMat3", get3(&C, k, i, j), va * vb, k, i, j);
+                k = B;
+                i = M;
+                break;
+              }
+            }
+      }
+
+      // In-place subtractMat3InPlace & mulElemMat3InPlace (regular + B[1])
+      for (int bcast = 0; bcast <= 1; ++bcast) {
+        const Mat3 *Bp = bcast ? &B1 : &Bm;
+
+        memcpy(ab, a0, total * sizeof(float));
+        subtractMat3InPlace(&A, Bp);
+        if (padded)
+          verify_pad_sentinels3("sub3_ip_pad", ab, B, M, N, rs, bs, SENTINEL);
+        for (uint32_t k = 0; k < B; ++k)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float va = get3(&A0, k, i, j);
+              float vb = get3(Bp, bcast ? 0u : k, i, j);
+              if (fabsf(get3(&A, k, i, j) - (va - vb)) > 1e-6f) {
+                check_fail("subtractMat3InPlace", get3(&A, k, i, j), va - vb, k,
+                           i, j);
+                k = B;
+                i = M;
+                break;
+              }
+            }
+
+        memcpy(ab, a0, total * sizeof(float));
+        mulElemMat3InPlace(&A, Bp);
+        if (padded)
+          verify_pad_sentinels3("mul3_ip_pad", ab, B, M, N, rs, bs, SENTINEL);
+        for (uint32_t k = 0; k < B; ++k)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float va = get3(&A0, k, i, j);
+              float vb = get3(Bp, bcast ? 0u : k, i, j);
+              if (fabsf(get3(&A, k, i, j) - (va * vb)) > 1e-6f) {
+                check_fail("mulElemMat3InPlace", get3(&A, k, i, j), va * vb, k,
+                           i, j);
+                k = B;
+                i = M;
+                break;
+              }
+            }
+      }
+
+      free(ab);
+      free(a0);
+      free(a1b);
+      free(bb);
+      free(b1b);
+      free(cb);
+    }
+
+    // Permuted arbitrary strides (permuteMat3(2, 0, 1)) + broadcast + sentinels
+    if (B <= 17u) {
+      const uint32_t rpad = 3u, bpad = 7u;
+      const uint32_t rs = B + rpad;
+      const uint32_t bs = N * rs + bpad;
+      const size_t total = (size_t)(M + 1u) * bs + 1u;
+      const uint32_t rs1 = 1u + rpad;
+      const uint32_t bs1 = N * rs1 + bpad;
+      const size_t tot1 = (size_t)(M + 1u) * bs1 + 1u;
+
+      float *ab = (float *)malloc(total * sizeof(float));
+      float *a0 = (float *)malloc(total * sizeof(float));
+      float *a1b = (float *)malloc(tot1 * sizeof(float));
+      float *bb = (float *)malloc(total * sizeof(float));
+      float *b1b = (float *)malloc(tot1 * sizeof(float));
+      float *cb = (float *)malloc(total * sizeof(float));
+      fill_sentinel_buf(ab, total, SENTINEL);
+      fill_sentinel_buf(a1b, tot1, SENTINEL);
+      fill_sentinel_buf(bb, total, SENTINEL);
+      fill_sentinel_buf(b1b, tot1, SENTINEL);
+      fill_sentinel_buf(cb, total, SENTINEL);
+
+      Mat3 A_raw = {M, N, B, bs, rs, 1u, ab};
+      Mat3 A0_raw = {M, N, B, bs, rs, 1u, a0};
+      Mat3 A1_raw = {M, N, 1u, bs1, rs1, 1u, a1b};
+      Mat3 B_raw = {M, N, B, bs, rs, 1u, bb};
+      Mat3 B1_raw = {M, N, 1u, bs1, rs1, 1u, b1b};
+      Mat3 C_raw = {M, N, B, bs, rs, 1u, cb};
+      fill_rand3(&A_raw, rng);
+      fill_rand3(&A1_raw, rng);
+      fill_rand3(&B_raw, rng);
+      fill_rand3(&B1_raw, rng);
+      memcpy(a0, ab, total * sizeof(float));
+
+      Mat3 AP = permuteMat3(&A_raw, 2u, 0u, 1u);
+      Mat3 A0P = permuteMat3(&A0_raw, 2u, 0u, 1u);
+      Mat3 A1P = permuteMat3(&A1_raw, 2u, 0u, 1u);
+      Mat3 BP = permuteMat3(&B_raw, 2u, 0u, 1u);
+      Mat3 B1P = permuteMat3(&B1_raw, 2u, 0u, 1u);
+      Mat3 CP = permuteMat3(&C_raw, 2u, 0u, 1u);
+
+      subtractMat3(&CP, &A1P, &BP);
+      verify_pad_sentinels3("sub3_perm_a1_pad", cb, M, N, B, rs, bs, SENTINEL);
+      for (uint32_t k = 0; k < B; ++k)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j)
+            if (fabsf(get3(&CP, k, i, j) -
+                      (get3(&A1P, 0u, i, j) - get3(&BP, k, i, j))) > 1e-6f) {
+              check_fail("sub3_perm_a1", get3(&CP, k, i, j),
+                         get3(&A1P, 0u, i, j) - get3(&BP, k, i, j), k, i, j);
+              k = B;
+              i = M;
+              break;
+            }
+
+      mulElemMat3(&CP, &AP, &B1P);
+      verify_pad_sentinels3("mul3_perm_b1_pad", cb, M, N, B, rs, bs, SENTINEL);
+      for (uint32_t k = 0; k < B; ++k)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j)
+            if (fabsf(get3(&CP, k, i, j) -
+                      (get3(&AP, k, i, j) * get3(&B1P, 0u, i, j))) > 1e-6f) {
+              check_fail("mul3_perm_b1", get3(&CP, k, i, j),
+                         get3(&AP, k, i, j) * get3(&B1P, 0u, i, j), k, i, j);
+              k = B;
+              i = M;
+              break;
+            }
+
+      subtractMat3InPlace(&AP, &B1P);
+      verify_pad_sentinels3("sub3_ip_perm_pad", ab, M, N, B, rs, bs, SENTINEL);
+      for (uint32_t k = 0; k < B; ++k)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j)
+            if (fabsf(get3(&AP, k, i, j) -
+                      (get3(&A0P, k, i, j) - get3(&B1P, 0u, i, j))) > 1e-6f) {
+              check_fail("sub3_ip_perm", get3(&AP, k, i, j),
+                         get3(&A0P, k, i, j) - get3(&B1P, 0u, i, j), k, i, j);
+              k = B;
+              i = M;
+              break;
+            }
+
+      memcpy(ab, a0, total * sizeof(float));
+      mulElemMat3InPlace(&AP, &BP);
+      verify_pad_sentinels3("mul3_ip_perm_pad", ab, M, N, B, rs, bs, SENTINEL);
+      for (uint32_t k = 0; k < B; ++k)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j)
+            if (fabsf(get3(&AP, k, i, j) -
+                      (get3(&A0P, k, i, j) * get3(&BP, k, i, j))) > 1e-6f) {
+              check_fail("mul3_ip_perm", get3(&AP, k, i, j),
+                         get3(&A0P, k, i, j) * get3(&BP, k, i, j), k, i, j);
+              k = B;
+              i = M;
+              break;
+            }
+
+      free(ab);
+      free(a0);
+      free(a1b);
+      free(bb);
+      free(b1b);
+      free(cb);
+    }
+  }
+}
+
+// ============================================================================
+// P0-4: Mat3 Reductions (sum, mean, max, reduceSum/Mean/Max, argmax)
+// ============================================================================
+
+static int float_reduce3_eq(float got, double ref, double rel_tol,
+                            double abs_tol) {
+  if (isnan(ref))
+    return isnan(got) != 0;
+  if (isnan(got))
+    return 0;
+  if (isinf(ref))
+    return isinf(got) && ((got > 0.0f) == (ref > 0.0));
+  if (isinf(got))
+    return 0;
+  return fabs((double)got - ref) <= rel_tol * fabs(ref) + abs_tol;
+}
+
+static void ref_reduce3_full(const Mat3 *m, double *out_sum, double *out_mean,
+                             float *out_max) {
+  double s = 0.0;
+  float best = 0.0f;
+  int have_best = 0;
+  for (uint32_t b = 0; b < m->batch; ++b) {
+    for (uint32_t i = 0; i < m->rows; ++i) {
+      for (uint32_t j = 0; j < m->cols; ++j) {
+        float v = get3(m, b, i, j);
+        s += (double)v;
+        if (!have_best) {
+          best = v;
+          have_best = 1;
+        } else if (!isnan(best) && (v > best || isnan(v))) {
+          best = v;
+        }
+      }
+    }
+  }
+  *out_sum = s;
+  *out_mean = (m->batch > 0u && m->rows > 0u && m->cols > 0u)
+                  ? (s / ((double)m->batch * (double)m->rows * (double)m->cols))
+                  : 0.0;
+  if (out_max)
+    *out_max = best;
+}
+
+static void ref_reduce3_axis(const Mat3 *m, uint32_t axis, double *out_sum,
+                             double *out_mean, float *out_max,
+                             uint32_t *out_argmax) {
+  const uint32_t B = m->batch, M = m->rows, N = m->cols;
+  if (axis == 0u) {
+    for (uint32_t i = 0; i < M; ++i) {
+      for (uint32_t j = 0; j < N; ++j) {
+        size_t idx = (size_t)i * N + j;
+        double s = 0.0;
+        float best = 0.0f;
+        uint32_t best_k = 0u;
+        for (uint32_t b = 0; b < B; ++b) {
+          float v = get3(m, b, i, j);
+          s += (double)v;
+          if (b == 0u) {
+            best = v;
+            best_k = 0u;
+          } else if (!isnan(best) && (v > best || isnan(v))) {
+            best = v;
+            best_k = b;
+          }
+        }
+        out_sum[idx] = s;
+        out_mean[idx] = (B > 0u) ? (s / (double)B) : 0.0;
+        if (out_max)
+          out_max[idx] = best;
+        if (out_argmax)
+          out_argmax[idx] = best_k;
+      }
+    }
+  } else if (axis == 1u) {
+    for (uint32_t b = 0; b < B; ++b) {
+      for (uint32_t j = 0; j < N; ++j) {
+        size_t idx = (size_t)b * N + j;
+        double s = 0.0;
+        float best = 0.0f;
+        uint32_t best_k = 0u;
+        for (uint32_t i = 0; i < M; ++i) {
+          float v = get3(m, b, i, j);
+          s += (double)v;
+          if (i == 0u) {
+            best = v;
+            best_k = 0u;
+          } else if (!isnan(best) && (v > best || isnan(v))) {
+            best = v;
+            best_k = i;
+          }
+        }
+        out_sum[idx] = s;
+        out_mean[idx] = (M > 0u) ? (s / (double)M) : 0.0;
+        if (out_max)
+          out_max[idx] = best;
+        if (out_argmax)
+          out_argmax[idx] = best_k;
+      }
+    }
+  } else {
+    for (uint32_t b = 0; b < B; ++b) {
+      for (uint32_t i = 0; i < M; ++i) {
+        size_t idx = (size_t)b * M + i;
+        double s = 0.0;
+        float best = 0.0f;
+        uint32_t best_k = 0u;
+        for (uint32_t j = 0; j < N; ++j) {
+          float v = get3(m, b, i, j);
+          s += (double)v;
+          if (j == 0u) {
+            best = v;
+            best_k = 0u;
+          } else if (!isnan(best) && (v > best || isnan(v))) {
+            best = v;
+            best_k = j;
+          }
+        }
+        out_sum[idx] = s;
+        out_mean[idx] = (N > 0u) ? (s / (double)N) : 0.0;
+        if (out_max)
+          out_max[idx] = best;
+        if (out_argmax)
+          out_argmax[idx] = best_k;
+      }
+    }
+  }
+}
+
+static void check_u32_guards3(const char *tag, const uint32_t *raw,
+                              size_t guard, size_t len, uint32_t sentinel) {
+  for (size_t g = 0; g < guard; ++g) {
+    if (raw[g] != sentinel || raw[guard + len + g] != sentinel) {
+      fprintf(stderr, "FAIL [%s]: u32 guard corrupt at %u\n", tag, (uint32_t)g);
+      ++g_failures;
+      return;
+    }
+  }
+}
+
+// dst_mode: 0=compact, 1=padded, 2=transposed(padded), 3=permuted(2,0,1 padded)
+static void verify_reduce3_axes_case(const char *tag, const Mat3 *S,
+                                     int dst_mode) {
+  const float SENTINEL = 54321.125f;
+  const uint32_t IDX_SENT = 0xDEADBEEFu;
+  const size_t GUARD = 16u;
+  const uint32_t B = S->batch, M = S->rows, N = S->cols;
+
+  // Full reductions
+  double r_sum = 0.0, r_mean = 0.0;
+  float r_max = 0.0f;
+  ref_reduce3_full(S, &r_sum, &r_mean, &r_max);
+  if (!float_reduce3_eq(sumMat3(S), r_sum, 1e-5, 1e-5))
+    check_fail(tag, sumMat3(S), (float)r_sum, 0u, 0u, 0u);
+  if (!float_reduce3_eq(meanMat3(S), r_mean, 1e-5, 1e-5))
+    check_fail(tag, meanMat3(S), (float)r_mean, 0u, 0u, 1u);
+  if (!float_reduce3_eq(maxMat3(S), (double)r_max, 0.0, 0.0))
+    check_fail(tag, maxMat3(S), r_max, 0u, 0u, 2u);
+
+  for (uint32_t axis = 0u; axis < 3u; ++axis) {
+    const uint32_t dB = (axis == 0u) ? 1u : B;
+    const uint32_t dM = (axis == 1u) ? 1u : M;
+    const uint32_t dN = (axis == 2u) ? 1u : N;
+    const size_t out_n = (size_t)dB * dM * dN;
+
+    uint32_t bB = dB, bM = dM, bN = dN;
+    if (dst_mode == 2) {
+      bM = dN;
+      bN = dM;
+    } else if (dst_mode == 3) {
+      bB = dM;
+      bM = dN;
+      bN = dB;
+    }
+    const uint32_t rpad = (dst_mode == 0) ? 0u : 5u;
+    const uint32_t bpad = (dst_mode == 0) ? 0u : 7u;
+    const uint32_t rs = bN + rpad;
+    const uint32_t bs = bM * rs + bpad;
+    const size_t d_tot = (size_t)(bB + 1u) * bs + 1u;
+
+    float *d_buf = (float *)malloc(d_tot * sizeof(float));
+    uint32_t *i_raw =
+        (uint32_t *)malloc((GUARD + out_n + GUARD) * sizeof(uint32_t));
+    double *rs_ref = (double *)malloc(out_n * sizeof(double));
+    double *rm_ref = (double *)malloc(out_n * sizeof(double));
+    float *rx_ref = (float *)malloc(out_n * sizeof(float));
+    uint32_t *ra_ref = (uint32_t *)malloc(out_n * sizeof(uint32_t));
+
+    ref_reduce3_axis(S, axis, rs_ref, rm_ref, rx_ref, ra_ref);
+
+    Mat3 D_base = {bB, bM, bN, bs, rs, 1u, d_buf};
+    Mat3 D = D_base;
+    if (dst_mode == 2)
+      D = transposeMat3(&D_base);
+    else if (dst_mode == 3)
+      D = permuteMat3(&D_base, 2u, 0u, 1u);
+
+    // reduceSumMat3
+    fill_sentinel_buf(d_buf, d_tot, SENTINEL);
+    reduceSumMat3(&D, S, axis);
+    if (dst_mode != 0)
+      verify_pad_sentinels3(tag, d_buf, bB, bM, bN, rs, bs, SENTINEL);
+    for (uint32_t b = 0; b < dB; ++b)
+      for (uint32_t i = 0; i < dM; ++i)
+        for (uint32_t j = 0; j < dN; ++j) {
+          size_t idx = ((size_t)b * dM + i) * dN + j;
+          float got = get3(&D, b, i, j);
+          if (!float_reduce3_eq(got, rs_ref[idx], 1e-5, 1e-5)) {
+            check_fail(tag, got, (float)rs_ref[idx], b, i, j);
+            b = dB;
+            i = dM;
+            break;
+          }
+        }
+
+    // reduceMeanMat3
+    fill_sentinel_buf(d_buf, d_tot, SENTINEL);
+    reduceMeanMat3(&D, S, axis);
+    if (dst_mode != 0)
+      verify_pad_sentinels3(tag, d_buf, bB, bM, bN, rs, bs, SENTINEL);
+    for (uint32_t b = 0; b < dB; ++b)
+      for (uint32_t i = 0; i < dM; ++i)
+        for (uint32_t j = 0; j < dN; ++j) {
+          size_t idx = ((size_t)b * dM + i) * dN + j;
+          float got = get3(&D, b, i, j);
+          if (!float_reduce3_eq(got, rm_ref[idx], 1e-5, 1e-5)) {
+            check_fail(tag, got, (float)rm_ref[idx], b, i, j);
+            b = dB;
+            i = dM;
+            break;
+          }
+        }
+
+    // reduceMaxMat3
+    fill_sentinel_buf(d_buf, d_tot, SENTINEL);
+    reduceMaxMat3(&D, S, axis);
+    if (dst_mode != 0)
+      verify_pad_sentinels3(tag, d_buf, bB, bM, bN, rs, bs, SENTINEL);
+    for (uint32_t b = 0; b < dB; ++b)
+      for (uint32_t i = 0; i < dM; ++i)
+        for (uint32_t j = 0; j < dN; ++j) {
+          size_t idx = ((size_t)b * dM + i) * dN + j;
+          float got = get3(&D, b, i, j);
+          if (!float_reduce3_eq(got, (double)rx_ref[idx], 0.0, 0.0)) {
+            check_fail(tag, got, rx_ref[idx], b, i, j);
+            b = dB;
+            i = dM;
+            break;
+          }
+        }
+
+    // argmaxMat3
+    for (size_t k = 0; k < GUARD + out_n + GUARD; ++k)
+      i_raw[k] = IDX_SENT;
+    argmaxMat3(i_raw + GUARD, S, axis);
+    check_u32_guards3(tag, i_raw, GUARD, out_n, IDX_SENT);
+    for (size_t k = 0; k < out_n; ++k) {
+      if (i_raw[GUARD + k] != ra_ref[k]) {
+        fprintf(stderr, "FAIL [%s argmax3 ax=%u] at %u: got=%u exp=%u\n", tag,
+                axis, (uint32_t)k, i_raw[GUARD + k], ra_ref[k]);
+        ++g_failures;
+        break;
+      }
+    }
+
+    free(d_buf);
+    free(i_raw);
+    free(rs_ref);
+    free(rm_ref);
+    free(rx_ref);
+    free(ra_ref);
+  }
+}
+
+static void test_reduce3(Rng *rng) {
+  const float SENTINEL = 54321.125f;
+
+  // 1) Empty tensors: {0,0,0}, {0,4,5}, {3,0,5}, {3,4,0}.
+  {
+    const uint32_t zdims[4][3] = {
+        {0u, 0u, 0u}, {0u, 4u, 5u}, {3u, 0u, 5u}, {3u, 4u, 0u}};
+    float guard[16];
+    fill_sentinel_buf(guard, 16u, SENTINEL);
+    for (size_t t = 0; t < 4u; ++t) {
+      uint32_t B = zdims[t][0], M = zdims[t][1], N = zdims[t][2];
+      Mat3 z = {B, M, N, 20u, 5u, 1u, guard};
+      Mat3 zn = {B, M, N, 1u, 1u, 1u, NULL};
+      if (sumMat3(&z) != 0.0f || meanMat3(&z) != 0.0f || sumMat3(&zn) != 0.0f ||
+          meanMat3(&zn) != 0.0f) {
+        fprintf(stderr, "FAIL [reduce3_empty (%u,%u,%u)]\n", B, M, N);
+        ++g_failures;
+      }
+    }
+
+    // Reduced dim == 0 & non-reduced dims > 0 -> fills dst with 0.0f (padded
+    // sentinels preserved) across all 3 axes.
+    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      uint32_t sB = (axis == 0u) ? 0u : 3u;
+      uint32_t sM = (axis == 1u) ? 0u : 4u;
+      uint32_t sN = (axis == 2u) ? 0u : 5u;
+      uint32_t dB = (axis == 0u) ? 1u : 3u;
+      uint32_t dM = (axis == 1u) ? 1u : 4u;
+      uint32_t dN = (axis == 2u) ? 1u : 5u;
+      uint32_t rs = dN + 3u;
+      uint32_t bs = dM * rs + 5u;
+      size_t tot = (size_t)(dB + 1u) * bs + 1u;
+      float *d_buf = (float *)malloc(tot * sizeof(float));
+      Mat3 src = {sB, sM, sN, 20u, 5u, 1u, NULL};
+      Mat3 dst = {dB, dM, dN, bs, rs, 1u, d_buf};
+
+      fill_sentinel_buf(d_buf, tot, SENTINEL);
+      fillMat3(&dst, NAN);
+      reduceSumMat3(&dst, &src, axis);
+      verify_pad_sentinels3("rsum3_empty_pad", d_buf, dB, dM, dN, rs, bs,
+                            SENTINEL);
+      for (uint32_t b = 0; b < dB; ++b)
+        for (uint32_t i = 0; i < dM; ++i)
+          for (uint32_t j = 0; j < dN; ++j)
+            if (!float_bit_eq(get3(&dst, b, i, j), 0.0f))
+              check_fail("rsum3_empty", get3(&dst, b, i, j), 0.0f, b, i, j);
+
+      fillMat3(&dst, 77.5f);
+      reduceMeanMat3(&dst, &src, axis);
+      verify_pad_sentinels3("rmean3_empty_pad", d_buf, dB, dM, dN, rs, bs,
+                            SENTINEL);
+      for (uint32_t b = 0; b < dB; ++b)
+        for (uint32_t i = 0; i < dM; ++i)
+          for (uint32_t j = 0; j < dN; ++j)
+            if (!float_bit_eq(get3(&dst, b, i, j), 0.0f))
+              check_fail("rmean3_empty", get3(&dst, b, i, j), 0.0f, b, i, j);
+      free(d_buf);
+    }
+
+    // Zero output dim no-ops for sum/mean/max/argmax.
+    {
+      Mat3 s305 = {3u, 0u, 5u, 20u, 5u, 1u, guard};
+      Mat3 d105 = {1u, 0u, 5u, 20u, 5u, 1u, guard};
+      Mat3 d301 = {3u, 0u, 1u, 4u, 1u, 1u, guard};
+      Mat3 s045 = {0u, 4u, 5u, 20u, 5u, 1u, guard};
+      Mat3 d015 = {0u, 1u, 5u, 5u, 5u, 1u, guard};
+      reduceSumMat3(&d105, &s305, 0u);
+      reduceMeanMat3(&d105, &s305, 0u);
+      reduceMaxMat3(&d105, &s305, 0u);
+      argmaxMat3(NULL, &s305, 0u);
+      reduceSumMat3(&d015, &s045, 1u);
+      reduceMeanMat3(&d015, &s045, 1u);
+      reduceMaxMat3(&d015, &s045, 1u);
+      argmaxMat3(NULL, &s045, 1u);
+      reduceSumMat3(&d301, &s305, 2u);
+      reduceMeanMat3(&d301, &s305, 2u);
+      reduceMaxMat3(&d301, &s305, 2u);
+      argmaxMat3(NULL, &s305, 2u);
+      for (size_t k = 0; k < 16u; ++k) {
+        if (!float_bit_eq(guard[k], SENTINEL)) {
+          check_fail("reduce3_zero_out_guard", guard[k], SENTINEL, 0u,
+                     (uint32_t)k, 0u);
+          break;
+        }
+      }
+    }
+  }
+
+  // 2) Full reductions across ALL 6 axis permutations + all-non-1 strides +
+  //    NaN propagation + all-negative / -INFINITY.
+  {
+    const uint32_t B = 7u, M = 17u, N = 35u;
+    const uint32_t rs = N + 5u, bs = M * rs + 9u;
+    const size_t tot = (size_t)B * bs + 8u;
+    float *buf = (float *)calloc(tot, sizeof(float));
+    Mat3 Base = {B, M, N, bs, rs, 1u, buf};
+    fill_rand3(&Base, rng);
+
+    const uint32_t perms[6][3] = {
+        {0u, 1u, 2u}, {0u, 2u, 1u}, {1u, 0u, 2u},
+        {1u, 2u, 0u}, {2u, 0u, 1u}, {2u, 1u, 0u},
+    };
+    double ref_s = 0.0, ref_m = 0.0;
+    float ref_x = 0.0f;
+    ref_reduce3_full(&Base, &ref_s, &ref_m, &ref_x);
+
+    for (int p = 0; p < 6; ++p) {
+      Mat3 P = permuteMat3(&Base, perms[p][0], perms[p][1], perms[p][2]);
+      if (!float_reduce3_eq(sumMat3(&P), ref_s, 1e-5, 1e-5) ||
+          !float_reduce3_eq(meanMat3(&P), ref_m, 1e-5, 1e-5) ||
+          !float_bit_eq(maxMat3(&P), ref_x)) {
+        fprintf(stderr, "FAIL [reduce3_full_perm p=%d]\n", p);
+        ++g_failures;
+      }
+    }
+
+    // Plant NaN at first/mid/last and check maxMat3 across all 6 permutations.
+    const uint32_t npts[3][3] = {
+        {0u, 0u, 0u}, {B / 2u, M / 2u, N / 2u}, {B - 1u, M - 1u, N - 1u}};
+    for (int pt = 0; pt < 3; ++pt) {
+      fill_rand3(&Base, rng);
+      Base.data[(size_t)npts[pt][0] * bs + (size_t)npts[pt][1] * rs +
+                npts[pt][2]] = NAN;
+      for (int p = 0; p < 6; ++p) {
+        Mat3 P = permuteMat3(&Base, perms[p][0], perms[p][1], perms[p][2]);
+        if (!isnan(maxMat3(&P))) {
+          fprintf(stderr, "FAIL [max3_perm_nan pt=%d p=%d]\n", pt, p);
+          ++g_failures;
+        }
+      }
+    }
+
+    // All-non-1 strides (cs=2, rs=N*2+3, bs=M*rs+5)
+    {
+      const uint32_t aB = 5u, aM = 7u, aN = 9u;
+      const uint32_t acs = 2u, ars = aN * acs + 3u, abs = aM * ars + 5u;
+      float *abuf = (float *)calloc((size_t)aB * abs + 8u, sizeof(float));
+      Mat3 Arb = {aB, aM, aN, abs, ars, acs, abuf};
+      fill_rand3(&Arb, rng);
+      verify_reduce3_axes_case("red3_all_non1_stride", &Arb, 1);
+      free(abuf);
+    }
+
+    free(buf);
+  }
+
+  // 3) 3-axis reductions across shapes & layouts (compact, padded, transposed,
+  //    permuted(2,0,1)) with sentinel preservation.
+  {
+    const uint32_t shapes[][3] = {
+        {1u, 1u, 1u},
+        {5u, 7u, 19u},
+        {9u, 17u, 37u},
+    };
+    for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); ++s) {
+      const uint32_t B = shapes[s][0], M = shapes[s][1], N = shapes[s][2];
+      for (int lay = 0; lay < 4; ++lay) {
+        uint32_t bB = B, bM = M, bN = N;
+        if (lay == 2) {
+          bM = N;
+          bN = M;
+        } else if (lay == 3) {
+          bB = M;
+          bM = N;
+          bN = B;
+        }
+        uint32_t rpad = (lay == 0) ? 0u : 5u;
+        uint32_t bpad = (lay == 0) ? 0u : 9u;
+        uint32_t rs = bN + rpad;
+        uint32_t bs = bM * rs + bpad;
+        float *buf =
+            (float *)calloc((size_t)(bB + 1u) * bs + 1u, sizeof(float));
+        Mat3 Base = {bB, bM, bN, bs, rs, 1u, buf};
+        Mat3 V = Base;
+        if (lay == 2)
+          V = transposeMat3(&Base);
+        else if (lay == 3)
+          V = permuteMat3(&Base, 2u, 0u, 1u);
+        fill_rand3(&V, rng);
+
+        char tag[64];
+        snprintf(tag, sizeof(tag), "red3_%ux%ux%u_L%d", B, M, N, lay);
+        verify_reduce3_axes_case(tag, &V, lay);
+        free(buf);
+      }
+    }
+  }
+
+  // 4) Edge cases across all 3 axes: all-negative, -INFINITY, ties, first NaN
+  //    (with earlier +INFINITY & clean neighbors), and 1e38f overflow.
+  {
+    const uint32_t B = 9u, M = 13u, N = 19u;
+    for (int perm = 0; perm <= 1; ++perm) {
+      uint32_t bB = perm ? M : B;
+      uint32_t bM = perm ? N : M;
+      uint32_t bN = perm ? B : N;
+      uint32_t rs = bN + 5u;
+      uint32_t bs = bM * rs + 7u;
+      float *buf = (float *)calloc((size_t)(bB + 1u) * bs + 1u, sizeof(float));
+      Mat3 Base = {bB, bM, bN, bs, rs, 1u, buf};
+      Mat3 V = perm ? permuteMat3(&Base, 2u, 0u, 1u) : Base;
+      char tag[64];
+
+      // All negative
+      for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j)
+            V.data[(size_t)b * V.batch_stride + (size_t)i * V.row_stride +
+                   (size_t)j * V.col_stride] = -0.25f - rng_f(rng) * 100.0f;
+      snprintf(tag, sizeof(tag), "red3_allneg_P%d", perm);
+      verify_reduce3_axes_case(tag, &V, perm ? 3 : 1);
+
+      // All -INFINITY + planted -FLT_MAX
+      fillMat3(&V, -INFINITY);
+      snprintf(tag, sizeof(tag), "red3_neginf_P%d", perm);
+      verify_reduce3_axes_case(tag, &V, perm ? 3 : 1);
+      V.data[(size_t)4u * V.batch_stride + (size_t)6u * V.row_stride +
+             (size_t)11u * V.col_stride] = -FLT_MAX;
+      V.data[(size_t)(B - 1u) * V.batch_stride +
+             (size_t)(M - 1u) * V.row_stride +
+             (size_t)(N - 1u) * V.col_stride] = -FLT_MAX;
+      snprintf(tag, sizeof(tag), "red3_neginf_fltmax_P%d", perm);
+      verify_reduce3_axes_case(tag, &V, perm ? 3 : 1);
+
+      // Ties: all equal (-2.5f) -> smallest index 0; planted ties -> smallest
+      fillMat3(&V, -2.5f);
+      snprintf(tag, sizeof(tag), "red3_alleq_P%d", perm);
+      verify_reduce3_axes_case(tag, &V, perm ? 3 : 1);
+
+      fillMat3(&V, -5.0f);
+      for (uint32_t b = 2u; b < B; b += 3u)
+        for (uint32_t i = 3u; i < M; i += 4u)
+          for (uint32_t j = 4u; j < N; j += 5u)
+            V.data[(size_t)b * V.batch_stride + (size_t)i * V.row_stride +
+                   (size_t)j * V.col_stride] = 17.5f;
+      snprintf(tag, sizeof(tag), "red3_ties_P%d", perm);
+      verify_reduce3_axes_case(tag, &V, perm ? 3 : 1);
+
+      // First NaN index across all 3 axes (earlier +INF, multiple NaNs, tails,
+      // clean neighbor slices).
+      fill_rand3(&V, rng);
+      V.data[0] = NAN; // (0, 0, 0)
+      V.data[(size_t)1u * V.batch_stride + (size_t)2u * V.row_stride +
+             (size_t)3u * V.col_stride] = INFINITY;
+      V.data[(size_t)3u * V.batch_stride + (size_t)2u * V.row_stride +
+             (size_t)3u * V.col_stride] = NAN;
+      V.data[(size_t)7u * V.batch_stride + (size_t)2u * V.row_stride +
+             (size_t)3u * V.col_stride] = NAN;
+      V.data[(size_t)5u * V.batch_stride + (size_t)1u * V.row_stride +
+             (size_t)8u * V.col_stride] = INFINITY;
+      V.data[(size_t)5u * V.batch_stride + (size_t)6u * V.row_stride +
+             (size_t)8u * V.col_stride] = NAN;
+      V.data[(size_t)5u * V.batch_stride + (size_t)11u * V.row_stride +
+             (size_t)8u * V.col_stride] = NAN;
+      V.data[(size_t)2u * V.batch_stride + (size_t)9u * V.row_stride +
+             (size_t)1u * V.col_stride] = INFINITY;
+      V.data[(size_t)2u * V.batch_stride + (size_t)9u * V.row_stride +
+             (size_t)10u * V.col_stride] = NAN;
+      V.data[(size_t)2u * V.batch_stride + (size_t)9u * V.row_stride +
+             (size_t)18u * V.col_stride] = NAN;
+      V.data[(size_t)(B - 1u) * V.batch_stride +
+             (size_t)(M - 1u) * V.row_stride +
+             (size_t)(N - 1u) * V.col_stride] = NAN;
+      snprintf(tag, sizeof(tag), "red3_nan_P%d", perm);
+      verify_reduce3_axes_case(tag, &V, perm ? 3 : 1);
+
+      free(buf);
+    }
+
+    // 1e38f overflow prevention across full mean & all 3 axes
+    {
+      const uint32_t OB = 20u, OM = 20u, ON = 24u;
+      float *buf = (float *)malloc((size_t)OB * OM * ON * sizeof(float));
+      Mat3 V = {OB, OM, ON, OM * ON, ON, 1u, buf};
+      for (uint32_t b = 0; b < OB; ++b)
+        for (uint32_t i = 0; i < OM; ++i)
+          for (uint32_t j = 0; j < ON; ++j)
+            buf[((size_t)b * OM + i) * ON + j] =
+                (((b + i + j) & 1u) == 0u) ? 1e38f : 2e38f;
+      const float exp_m = 1.5e38f;
+      float gm = meanMat3(&V);
+      if (!isfinite(gm) || fabsf(gm - exp_m) > 1e-5f * exp_m)
+        check_fail("mean3_1e38", gm, exp_m, 0u, 0u, 0u);
+
+      float *out = (float *)malloc((size_t)OB * OM * ON * sizeof(float));
+      for (uint32_t axis = 0u; axis < 3u; ++axis) {
+        uint32_t dB = (axis == 0u) ? 1u : OB;
+        uint32_t dM = (axis == 1u) ? 1u : OM;
+        uint32_t dN = (axis == 2u) ? 1u : ON;
+        Mat3 D = {dB, dM, dN, dM * dN, dN, 1u, out};
+        reduceMeanMat3(&D, &V, axis);
+        size_t cnt = (size_t)dB * dM * dN;
+        for (size_t k = 0; k < cnt; ++k) {
+          if (!isfinite(out[k]) || fabsf(out[k] - exp_m) > 1e-5f * exp_m) {
+            check_fail("rmean3_1e38", out[k], exp_m, axis, (uint32_t)k, 0u);
+            break;
+          }
+        }
+      }
+      free(out);
+      free(buf);
+    }
+  }
+
+  // 5) Large Multi-Threaded (>= 512K) determinism & fallback paths.
+  {
+    const uint32_t B = 16u, M = 128u, N = 259u; // 530,432 >= 524,288
+    const size_t max_out = (size_t)M * N;       // 33,152 >= B*N, B*M
+    double *r_sum = (double *)malloc(max_out * sizeof(double));
+    double *r_mean = (double *)malloc(max_out * sizeof(double));
+    float *r_max = (float *)malloc(max_out * sizeof(float));
+    uint32_t *r_arg = (uint32_t *)malloc(max_out * sizeof(uint32_t));
+    float *d_t1 = (float *)malloc(max_out * sizeof(float));
+    float *d_mt0 = (float *)malloc(max_out * sizeof(float));
+    float *d_mt1 = (float *)malloc(max_out * sizeof(float));
+    uint32_t *a_t1 = (uint32_t *)malloc(max_out * sizeof(uint32_t));
+    uint32_t *a_mt = (uint32_t *)malloc(max_out * sizeof(uint32_t));
+
+    for (int lay = 0; lay < 4; ++lay) {
+      // 0: compact, 1: padded, 2: transposed, 3: permuted(2, 0, 1)
+      uint32_t bB = B, bM = M, bN = N;
+      if (lay == 2) {
+        bM = N;
+        bN = M;
+      } else if (lay == 3) {
+        bB = M;
+        bM = N;
+        bN = B;
+      }
+      uint32_t rpad = (lay == 0) ? 0u : 5u;
+      uint32_t bpad = (lay == 0) ? 0u : 7u;
+      uint32_t rs = bN + rpad;
+      uint32_t bs = bM * rs + bpad;
+      float *buf = (float *)malloc((size_t)(bB + 1u) * bs * sizeof(float));
+      Mat3 Base = {bB, bM, bN, bs, rs, 1u, buf};
+      Mat3 V = Base;
+      if (lay == 2)
+        V = transposeMat3(&Base);
+      else if (lay == 3)
+        V = permuteMat3(&Base, 2u, 0u, 1u);
+      HashInitCtx hc = {0xABCD1234ULL + (uint64_t)lay * 997ULL};
+      initMat3Parallel(&V, init_hash3_cb, &hc);
+
+      double full_s = 0.0, full_m = 0.0;
+      float full_x = 0.0f;
+      ref_reduce3_full(&V, &full_s, &full_m, &full_x);
+
+      mat2SetNumThreads(1u);
+      float s_t1 = sumMat3(&V);
+      float m_t1 = meanMat3(&V);
+      float x_t1 = maxMat3(&V);
+      if (!float_reduce3_eq(s_t1, full_s, 1e-5, 1e-5) ||
+          !float_reduce3_eq(m_t1, full_m, 1e-5, 1e-5) ||
+          !float_bit_eq(x_t1, full_x)) {
+        fprintf(stderr, "FAIL [red3_mt_full_t1 L%d]\n", lay);
+        ++g_failures;
+      }
+
+      const uint32_t t_seq[4] = {4u, 4u, 4u, 2u};
+      float s_first = 0.0f, m_first = 0.0f;
+      for (int run = 0; run < 4; ++run) {
+        mat2SetNumThreads(t_seq[run]);
+        float sg = sumMat3(&V);
+        float mg = meanMat3(&V);
+        float xg = maxMat3(&V);
+        if (!float_reduce3_eq(sg, full_s, 1e-5, 1e-5) ||
+            !float_reduce3_eq(mg, full_m, 1e-5, 1e-5) ||
+            !float_bit_eq(xg, full_x)) {
+          fprintf(stderr, "FAIL [red3_mt_full L%d run=%d]\n", lay, run);
+          ++g_failures;
+        }
+        if (run == 0) {
+          s_first = sg;
+          m_first = mg;
+        } else if (!float_bit_eq(sg, s_first) || !float_bit_eq(mg, m_first)) {
+          fprintf(stderr, "FAIL [red3_mt_full_det L%d run=%d]\n", lay, run);
+          ++g_failures;
+        }
+      }
+
+      // Check all 3 axes at T=1 vs T=4 (x2) & T=2
+      for (uint32_t axis = 0u; axis < 3u; ++axis) {
+        uint32_t dB = (axis == 0u) ? 1u : B;
+        uint32_t dM = (axis == 1u) ? 1u : M;
+        uint32_t dN = (axis == 2u) ? 1u : N;
+        size_t cnt = (size_t)dB * dM * dN;
+        ref_reduce3_axis(&V, axis, r_sum, r_mean, r_max, r_arg);
+
+        Mat3 D_t1 = {dB, dM, dN, dM * dN, dN, 1u, d_t1};
+        Mat3 D_mt0 = {dB, dM, dN, dM * dN, dN, 1u, d_mt0};
+        Mat3 D_mt1 = {dB, dM, dN, dM * dN, dN, 1u, d_mt1};
+
+        mat2SetNumThreads(1u);
+        reduceSumMat3(&D_t1, &V, axis);
+        argmaxMat3(a_t1, &V, axis);
+
+        for (int run = 0; run < 3; ++run) {
+          mat2SetNumThreads(run < 2 ? 4u : 2u);
+          Mat3 *Dc = (run == 0) ? &D_mt0 : &D_mt1;
+          reduceSumMat3(Dc, &V, axis);
+          for (size_t k = 0; k < cnt; ++k) {
+            if (!float_reduce3_eq(Dc->data[k], r_sum[k], 1e-5, 1e-5) ||
+                (run > 0 && !float_bit_eq(Dc->data[k], d_mt0[k]))) {
+              check_fail("red3_mt_rsum", Dc->data[k], (float)r_sum[k], axis,
+                         (uint32_t)lay, (uint32_t)k);
+              break;
+            }
+          }
+          if (run == 0 || run == 2) {
+            reduceMeanMat3(&D_mt1, &V, axis);
+            for (size_t k = 0; k < cnt; ++k) {
+              if (!float_reduce3_eq(D_mt1.data[k], r_mean[k], 1e-5, 1e-5)) {
+                check_fail("red3_mt_rmean", D_mt1.data[k], (float)r_mean[k],
+                           axis, (uint32_t)lay, (uint32_t)k);
+                break;
+              }
+            }
+            reduceMaxMat3(&D_mt1, &V, axis);
+            argmaxMat3(a_mt, &V, axis);
+            for (size_t k = 0; k < cnt; ++k) {
+              if (!float_bit_eq(D_mt1.data[k], r_max[k]) ||
+                  a_mt[k] != r_arg[k] || a_mt[k] != a_t1[k]) {
+                fprintf(stderr, "FAIL [red3_mt_max L%d ax=%u k=%u]\n", lay,
+                        axis, (uint32_t)k);
+                ++g_failures;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      // Plant tail NaN at (B-1, M-1, N-1) on compact layout and verify MT NaN.
+      if (lay == 0) {
+        mat2SetNumThreads(4u);
+        V.data[(size_t)(B - 1u) * V.batch_stride +
+               (size_t)(M - 1u) * V.row_stride + (N - 1u)] = NAN;
+        if (!isnan(maxMat3(&V))) {
+          fprintf(stderr, "FAIL [red3_mt_nan max]\n");
+          ++g_failures;
+        }
+        Mat3 D0 = {1u, M, N, M * N, N, 1u, d_mt0};
+        Mat3 D1 = {B, 1u, N, N, N, 1u, d_mt0};
+        Mat3 D2 = {B, M, 1u, M, 1u, 1u, d_mt0};
+        reduceMaxMat3(&D0, &V, 0u);
+        argmaxMat3(a_mt, &V, 0u);
+        if (!isnan(d_mt0[(size_t)(M - 1u) * N + (N - 1u)]) ||
+            a_mt[(size_t)(M - 1u) * N + (N - 1u)] != B - 1u ||
+            isnan(d_mt0[0])) {
+          fprintf(stderr, "FAIL [red3_mt_nan ax0]\n");
+          ++g_failures;
+        }
+        reduceMaxMat3(&D1, &V, 1u);
+        argmaxMat3(a_mt, &V, 1u);
+        if (!isnan(d_mt0[(size_t)(B - 1u) * N + (N - 1u)]) ||
+            a_mt[(size_t)(B - 1u) * N + (N - 1u)] != M - 1u ||
+            isnan(d_mt0[0])) {
+          fprintf(stderr, "FAIL [red3_mt_nan ax1]\n");
+          ++g_failures;
+        }
+        reduceMaxMat3(&D2, &V, 2u);
+        argmaxMat3(a_mt, &V, 2u);
+        if (!isnan(d_mt0[(size_t)(B - 1u) * M + (M - 1u)]) ||
+            a_mt[(size_t)(B - 1u) * M + (M - 1u)] != N - 1u ||
+            isnan(d_mt0[0])) {
+          fprintf(stderr, "FAIL [red3_mt_nan ax2]\n");
+          ++g_failures;
+        }
+      }
+
+      free(buf);
+    }
+
+    // Small-outer-dim MT fallback paths:
+    //   [128, 2, 2051] padded axis=0 (M=2 < threads, row_stride != N)
+    //   [2, 128, 2051] axis=1 (B=2 < threads)
+    {
+      mat2SetNumThreads(4u);
+      const uint32_t FB = 128u, FM = 2u, FN = 2051u;
+      const uint32_t rs = FN + 5u, bs = FM * rs + 7u;
+      float *fbuf = (float *)malloc((size_t)FB * bs * sizeof(float));
+      Mat3 F0 = {FB, FM, FN, bs, rs, 1u, fbuf};
+      HashInitCtx h0 = {0x55667788ULL};
+      initMat3Parallel(&F0, init_hash3_cb, &h0);
+      verify_reduce3_axes_case("red3_mt_fallback_ax0", &F0, 1);
+
+      Mat3 F1 = {2u, 128u, 2051u, 128u * rs + 7u, rs, 1u, fbuf};
+      // Re-init as [2, 128, 2051] with same buffer (2*(128*2056+7) <=
+      // 128*(2*2056+7))
+      initMat3Parallel(&F1, init_hash3_cb, &h0);
+      verify_reduce3_axes_case("red3_mt_fallback_ax1", &F1, 1);
+      free(fbuf);
+    }
+
+    free(r_sum);
+    free(r_mean);
+    free(r_max);
+    free(r_arg);
+    free(d_t1);
+    free(d_mt0);
+    free(d_mt1);
+    free(a_t1);
+    free(a_mt);
+    mat2SetNumThreads(0u);
+  }
 }
 
 typedef struct {
@@ -4472,6 +6018,7 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   const uint32_t OB = 6, OM = 20, ON = 24;
   const uint32_t O_RS = ON + 3, O_BS = OM * O_RS + 5;
   const size_t O_TOTAL = (size_t)OB * O_BS;
+  const uint32_t GB = 16u, GM = 33u, GK = 17u;
   float *a = (float *)malloc((size_t)B * M * K * sizeof(float));
   float *b = (float *)malloc((size_t)B * K * N * sizeof(float));
   float *b1 = (float *)malloc((size_t)K * N * sizeof(float));
@@ -4485,6 +6032,13 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   float *sq3_buf = (float *)malloc((size_t)SQB * SQS * SQS * sizeof(float));
   float *ov_buf = (float *)malloc(O_TOTAL * sizeof(float));
   float *ov_ref = (float *)malloc(O_TOTAL * sizeof(float));
+  float *ew_b = (float *)malloc((size_t)CB * CM * CN * sizeof(float));
+  float *ew_c = (float *)malloc((size_t)CB * CM * CN * sizeof(float));
+  float *red_max0 = (float *)malloc((size_t)CM * CN * sizeof(float));
+  uint32_t *red_arg2 = (uint32_t *)malloc((size_t)CB * CM * sizeof(uint32_t));
+  float *gv_a = (float *)malloc((size_t)GB * GK * sizeof(float));
+  float *gv_b = (float *)malloc((size_t)GB * GK * GM * sizeof(float));
+  float *gv_c = (float *)malloc((size_t)GB * GM * sizeof(float));
 
   Mat3 A = {B, M, K, M * K, K, 1, a};
   Mat3 Bm = {B, K, N, K * N, N, 1, b};
@@ -4501,22 +6055,50 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   Mat3 Sq3T = transposeMat3(&Sq3);
   Mat3 Ov = {OB, OM, ON, O_BS, O_RS, 1, ov_buf};
   Mat3 OvRef = {OB, OM, ON, O_BS, O_RS, 1, ov_ref};
+  Mat3 EwB = {CB, CM, CN, CM * CN, CN, 1, ew_b};
+  Mat3 EwC = {CB, CM, CN, CM * CN, CN, 1, ew_c};
+  Mat3 RedMax0 = {1u, CM, CN, CM * CN, CN, 1u, red_max0};
+  Mat3 GvA = {GB, 1u, GK, GK, GK, 1u, gv_a};
+  Mat3 GvB = {GB, GK, GM, GK * GM, GM, 1u, gv_b};
+  Mat3 GvC = {GB, 1u, GM, GM, GM, 1u, gv_c};
+  Mat3 CgvA = {GB, GM, GK, GM * GK, GK, 1u, gv_b};
+  Mat3 CgvB = {GB, GK, 1u, GK, 1u, 1u, gv_a};
+  Mat3 CgvC = {GB, GM, 1u, GM, 1u, 1u, gv_c};
 
   HashInitCtx ha = {0xA5A50000ULL + (uint64_t)ca->tid * 97ULL};
   HashInitCtx hcp = {0xC0910000ULL + (uint64_t)ca->tid * 131ULL};
   HashInitCtx hsq = {0x5A5A0000ULL + (uint64_t)ca->tid * 151ULL};
   HashInitCtx hov = {0x0F0F0000ULL + (uint64_t)ca->tid * 173ULL};
+  HashInitCtx hew = {0x33440000ULL + (uint64_t)ca->tid * 191ULL};
   initMat3Parallel(&A, init_hash3_cb, &ha);
   initMat3Parallel(&CpSrc, init_hash3_cb, &hcp);
   initMat3Parallel(&Sq3, init_hash3_cb, &hsq);
   initMat3(&OvRef, init_hash3_cb, &hov);
+  initMat3Parallel(&EwB, init_hash3_cb, &hew);
   fill_rand3(&Bm, &rng);
   fill_rand3(&B1, &rng);
   fill_rand3(&D1, &rng);
+  fill_rand3(&GvA, &rng);
+  fill_rand3(&GvB, &rng);
 
   const Mat3 *B_use = (ca->tid % 2 == 0) ? &B1 : &Bm;
   double *ref = (double *)malloc((size_t)B * M * N * sizeof(double));
+  double *ref_rg = (double *)malloc((size_t)GB * GM * sizeof(double));
+  double *ref_cg = (double *)malloc((size_t)GB * GM * sizeof(double));
+  double *ref_s0 = (double *)malloc((size_t)CM * CN * sizeof(double));
+  double *ref_m0 = (double *)malloc((size_t)CM * CN * sizeof(double));
+  float *ref_x0 = (float *)malloc((size_t)CM * CN * sizeof(float));
+  double *ref_s2 = (double *)malloc((size_t)CB * CM * sizeof(double));
+  double *ref_m2 = (double *)malloc((size_t)CB * CM * sizeof(double));
+  uint32_t *ref_a2 = (uint32_t *)malloc((size_t)CB * CM * sizeof(uint32_t));
   ref_gemm3(ref, &A, B_use, 1.5f, &D1, -0.25f, B, M, N, K);
+  ref_gemm3(ref_rg, &GvA, &GvB, 1.0f, NULL, 0.0f, GB, 1u, GM, GK);
+  ref_gemm3(ref_cg, &CgvA, &CgvB, 1.0f, NULL, 0.0f, GB, GM, 1u, GK);
+  double ref_cp_sum = 0.0, ref_cp_mean = 0.0;
+  float ref_cp_max = 0.0f;
+  ref_reduce3_full(&CpSrc, &ref_cp_sum, &ref_cp_mean, &ref_cp_max);
+  ref_reduce3_axis(&CpSrc, 0u, ref_s0, ref_m0, ref_x0, NULL);
+  ref_reduce3_axis(&CpSrc, 2u, ref_s2, ref_m2, NULL, ref_a2);
 
   for (int iter = 0; iter < 12; ++iter) {
     HashInitCtx hw = {0xBEEF0000ULL + (uint64_t)ca->tid * 1009ULL +
@@ -4592,6 +6174,58 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
           if (fabsf(got - exp) > 1e-3f)
             ++ca->errors;
         }
+
+    // Concurrent P0-2: Batched Row-GEMV & Col-GEMV.
+    mulMat3(&GvC, &GvA, &GvB);
+    for (uint32_t b_i = 0; b_i < GB; b_i += 3u)
+      for (uint32_t j = 0; j < GM; j += 7u)
+        if (fabsf(get3(&GvC, b_i, 0u, j) -
+                  (float)ref_rg[(size_t)b_i * GM + j]) > 1e-3f)
+          ++ca->errors;
+    mulMat3(&CgvC, &CgvA, &CgvB);
+    for (uint32_t b_i = 0; b_i < GB; b_i += 3u)
+      for (uint32_t i = 0; i < GM; i += 7u)
+        if (fabsf(get3(&CgvC, b_i, i, 0u) -
+                  (float)ref_cg[(size_t)b_i * GM + i]) > 1e-3f)
+          ++ca->errors;
+
+    // Concurrent P0-3: subtractMat3[InPlace] & mulElemMat3[InPlace] (>512K).
+    subtractMat3(&EwC, &CpSrc, &EwB);
+    subtractMat3InPlace(&EwC, &EwB);
+    for (uint32_t k = 0; k < CB; k += 3u)
+      for (uint32_t i = 0; i < CM; i += 51u)
+        for (uint32_t j = 0; j < CN; j += 53u) {
+          float exp = (get3(&CpSrc, k, i, j) - get3(&EwB, k, i, j)) -
+                      get3(&EwB, k, i, j);
+          if (fabsf(get3(&EwC, k, i, j) - exp) > 1e-5f)
+            ++ca->errors;
+        }
+    mulElemMat3(&EwC, &CpSrc, &EwB);
+    mulElemMat3InPlace(&EwC, &EwB);
+    for (uint32_t k = 0; k < CB; k += 3u)
+      for (uint32_t i = 0; i < CM; i += 51u)
+        for (uint32_t j = 0; j < CN; j += 53u) {
+          float exp = (get3(&CpSrc, k, i, j) * get3(&EwB, k, i, j)) *
+                      get3(&EwB, k, i, j);
+          if (fabsf(get3(&EwC, k, i, j) - exp) > 1e-4f)
+            ++ca->errors;
+        }
+
+    // Concurrent P0-4: sumMat3 / maxMat3 / reduceMaxMat3 / argmaxMat3 (>512K).
+    if (!float_reduce3_eq(sumMat3(&CpSrc), ref_cp_sum, 1e-5, 1e-4) ||
+        !float_bit_eq(maxMat3(&CpSrc), ref_cp_max))
+      ++ca->errors;
+    reduceMaxMat3(&RedMax0, &CpSrc, 0u);
+    argmaxMat3(red_arg2, &CpSrc, 2u);
+    for (uint32_t i = 0; i < CM; i += 23u)
+      for (uint32_t j = 0; j < CN; j += 29u)
+        if (!float_bit_eq(red_max0[(size_t)i * CN + j],
+                          ref_x0[(size_t)i * CN + j]))
+          ++ca->errors;
+    for (uint32_t k = 0; k < CB; k += 3u)
+      for (uint32_t i = 0; i < CM; i += 19u)
+        if (red_arg2[(size_t)k * CM + i] != ref_a2[(size_t)k * CM + i])
+          ++ca->errors;
   }
 
   free(a);
@@ -4607,7 +6241,22 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   free(sq3_buf);
   free(ov_buf);
   free(ov_ref);
+  free(ew_b);
+  free(ew_c);
+  free(red_max0);
+  free(red_arg2);
+  free(gv_a);
+  free(gv_b);
+  free(gv_c);
   free(ref);
+  free(ref_rg);
+  free(ref_cg);
+  free(ref_s0);
+  free(ref_m0);
+  free(ref_x0);
+  free(ref_s2);
+  free(ref_m2);
+  free(ref_a2);
   TEST_THREAD_RETURN;
 }
 
@@ -4675,6 +6324,13 @@ int main(void) {
 
   // 11. 3D elementwise
   test_elementwise3(&rng);
+  test_sub_mul_elem3(&rng);
+
+  // 11b. P0-2 Batched Tiny GEMM & Row/Col-GEMV
+  test_tiny_and_gemv3(&rng);
+
+  // 11c. P0-4 Mat3 reductions (sum/mean/max/reduce*/argmax)
+  test_reduce3(&rng);
 
   // 12. Large-magnitude & multi-block Mat3 GEMM precision
   test_gemm3_precision(&rng);

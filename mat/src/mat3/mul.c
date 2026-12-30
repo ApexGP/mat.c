@@ -353,8 +353,50 @@ typedef struct {
   Mat2GemmArch arch;
 } BatchGemmCtx;
 
-static void batch_gemm_range(void *context, uint32_t b0, uint32_t b1) {
-  const BatchGemmCtx *ctx = (const BatchGemmCtx *)context;
+static MAT2_NOINLINE void batch_gemm_direct_range(const BatchGemmCtx *ctx,
+                                                  uint32_t b0, uint32_t b1) {
+  const Mat3 *A = ctx->A;
+  const Mat3 *B = ctx->B;
+  Mat3 *C = ctx->C;
+  const Mat3 *D = ctx->D;
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const uint32_t K = A->cols;
+
+  for (uint32_t b = b0; b < b1; ++b) {
+    const float *a_base =
+        A->data + (A->batch == 1 ? 0 : (size_t)b * A->batch_stride);
+    const float *b_base =
+        B->data + (B->batch == 1 ? 0 : (size_t)b * B->batch_stride);
+    float *c_base = C->data + (size_t)b * C->batch_stride;
+    const float *d_base =
+        ctx->has_d
+            ? (D->data + (D->batch == 1 ? 0 : (size_t)b * D->batch_stride))
+            : NULL;
+
+    if (M == 1u) {
+      mat2GemmRowGemvInline(&ctx->arch, a_base, A->col_stride, b_base,
+                            B->row_stride, B->col_stride, c_base, C->col_stride,
+                            d_base, ctx->has_d ? D->col_stride : 0u, N, K,
+                            ctx->alpha, ctx->beta, ctx->has_d);
+    } else if (N == 1u) {
+      mat2GemmRowGemvInline(&ctx->arch, b_base, B->row_stride, a_base,
+                            A->col_stride, A->row_stride, c_base, C->row_stride,
+                            d_base, ctx->has_d ? D->row_stride : 0u, M, K,
+                            ctx->alpha, ctx->beta, ctx->has_d);
+    } else {
+      mat2GemmTinyInline(&ctx->arch, a_base, A->row_stride, A->col_stride,
+                         b_base, B->row_stride, B->col_stride, c_base,
+                         C->row_stride, C->col_stride, d_base,
+                         ctx->has_d ? D->row_stride : 0u,
+                         ctx->has_d ? D->col_stride : 0u, M, N, K, ctx->alpha,
+                         ctx->beta, ctx->has_d);
+    }
+  }
+}
+
+static MAT2_NOINLINE void batch_gemm_packed_range(const BatchGemmCtx *ctx,
+                                                  uint32_t b0, uint32_t b1) {
   const Mat3 *A = ctx->A;
   const Mat3 *B = ctx->B;
   Mat3 *C = ctx->C;
@@ -435,6 +477,19 @@ static void batch_gemm_range(void *context, uint32_t b0, uint32_t b1) {
   mat2GemmReleasePackB(&pb_scratch);
 }
 
+static void batch_gemm_range(void *context, uint32_t b0, uint32_t b1) {
+  const BatchGemmCtx *ctx = (const BatchGemmCtx *)context;
+  const uint32_t M = ctx->C->rows;
+  const uint32_t N = ctx->C->cols;
+  const uint32_t K = ctx->A->cols;
+
+  if (M == 1u || N == 1u || mat2GemmIsTiny(M, N, K)) {
+    batch_gemm_direct_range(ctx, b0, b1);
+    return;
+  }
+  batch_gemm_packed_range(ctx, b0, b1);
+}
+
 // ============================== public API ==================================
 
 void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha, const Mat3 *D,
@@ -509,7 +564,10 @@ void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha, const Mat3 *D,
   // Mode 2: Smaller slices with multiple batches -> parallelize across batches
   // with zero intra-slice synchronization.
   BatchGemmCtx ctx = {C, A, B, D, alpha, beta, has_d, arch};
-  mat2ParallelRowsChunked(batch, 1, total_work, MATMUL_THREAD_MIN_WORK,
+  const uint64_t batch_min_work = (M == 1u || N == 1u)
+                                      ? (uint64_t)MATMUL_GEMV_THREAD_MIN_WORK
+                                      : (uint64_t)MATMUL_THREAD_MIN_WORK;
+  mat2ParallelRowsChunked(batch, 1, total_work, batch_min_work,
                           batch_gemm_range, &ctx);
 }
 
