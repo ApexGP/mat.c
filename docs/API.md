@@ -9,8 +9,9 @@ Authoritative reference for all public types, functions, runtime controls, optio
 3. [Header: `mat/include/utils.h`](#3-header-matincludeutilsh)
 4. [Header: `mat/include/mul.h`](#4-header-matincludemulh)
 5. [Header: `mat/include/elementwise.h`](#5-header-matincludeelementwiseh)
-6. [Optional Vendor Utilities (`vendor/`)](#6-optional-vendor-utilities-vendor)
-7. [Compile-Time Configuration Macros](#7-compile-time-configuration-macros)
+6. [Header: `mat/include/reduce.h`](#6-header-matincludereduceh)
+7. [Optional Vendor Utilities (`vendor/`)](#7-optional-vendor-utilities-vendor)
+8. [Compile-Time Configuration Macros](#8-compile-time-configuration-macros)
 
 ---
 
@@ -19,8 +20,8 @@ Authoritative reference for all public types, functions, runtime controls, optio
 ### 1.1 Non-Owning Views, Memory Management, and Language Compatibility
 
 - **Non-owning views**: `Mat2` and `Mat3` are lightweight descriptors containing dimensions, element strides, and a raw `float *data` pointer. The library never allocates or frees backing matrix buffers; callers own all memory lifetime, alignment, and initialization.
-- **Standard & C++ compatibility**: The library is written in ISO **C11** (`-std=c11`). All three public headers (`mat/include/utils.h`, `mat/include/mul.h`, `mat/include/elementwise.h`) and `vendor/rng/rng.h` wrap declarations in `#ifdef __cplusplus extern "C" { ... } #endif`, so they can be included directly from C++ translation units. `vendor/timer/timer.h` provides a header-only `static inline` function compatible with both C11 and C++.
-- **Header dependencies**: `mul.h` and `elementwise.h` both `#include "utils.h"`. Public headers never include private headers under `mat/src/`.
+- **Standard & C++ compatibility**: The library is written in ISO **C11** (`-std=c11`). All four public headers (`mat/include/utils.h`, `mat/include/mul.h`, `mat/include/elementwise.h`, `mat/include/reduce.h`) — exposing **56** public functions in `libmat.a` (`20` in `utils.h`, `4` in `mul.h`, `18` in `elementwise.h`, `14` in `reduce.h`) — and `vendor/rng/rng.h` wrap declarations in `#ifdef __cplusplus extern "C" { ... } #endif`, so they can be included directly from C++ translation units. `vendor/timer/timer.h` provides a header-only `static inline` function compatible with both C11 and C++.
+- **Header dependencies**: `mul.h`, `elementwise.h`, and `reduce.h` all `#include "utils.h"`. Public headers never include private headers under `mat/src/`, and `libmat.a` has zero `<math.h>` (`-lm`) dependency.
 - **View interoperability**: Zero-copy view constructors (`transposeMat2`, `subMat2`, `sliceMat3`, `transposeMat3`, `permuteMat3`, `subMat3`) return plain `Mat2` or `Mat3` structs that are first-class inputs and outputs for **every** library function.
 
 ### 1.2 Stride Addressing Formulas & Fast Paths
@@ -44,8 +45,8 @@ All indices and strides are unsigned 32-bit element counts (`uint32_t`). Interna
   - Contiguous row-major: `col_stride = 1`, `row_stride = cols`, `batch_stride = rows * cols`.
 
 - **Arbitrary strides & fast paths**: Every operation supports arbitrary positive strides (including padded matrices, sub-matrix views, transposed views, and arbitrarily permuted `Mat3` views and their `sliceMat3` 2-D slices).
-  - Unit `col_stride == 1` activates hand-written SIMD fast paths (ARM64 NEON / x86-64 AVX2+FMA / auto-vectorized scalar) in elementwise ops, `fillMat*`, GEMM epilogues, and bulk `memcpy` in `copyMat*`.
-  - Unit `row_stride == 1` (transposed / column-major) takes vectorized packing paths in GEMM and cache-blocked 32×32 tiled transpose or column-`memcpy` paths in `copyMat*`.
+  - Unit `col_stride == 1` activates hand-written SIMD fast paths (ARM64 NEON / x86-64 AVX2+FMA / auto-vectorized scalar) in elementwise ops, reductions, `fillMat*`, GEMM epilogues, and bulk `memcpy` / non-temporal copies in `copyMat*`.
+  - Unit `row_stride == 1` (transposed / column-major) takes vectorized packing and pack-free GEMV paths in GEMM, 1-D SIMD reduction paths along rows/columns, and cache-blocked 32×32 tiled transpose or column-`memcpy` paths in `copyMat*`.
 
 ### 1.3 Output Non-Self-Overlapping Rule
 
@@ -55,15 +56,19 @@ Every writable output view (`dst`, `m`, `C`, in-place `A`, in-place `Y`) **must 
 
 Any view with at least one zero extent (`rows == 0 || cols == 0` for `Mat2`; `batch == 0 || rows == 0 || cols == 0` for `Mat3`) represents an empty matrix/tensor:
 
-- Data operations (`copyMat*`, `copySubMat*`, `fillMat*`, `initMat*`, `addMat*`, `axpyMat*`, `mapMat*`, and `mulMat*`/`gemmMat*` when output `C` has a zero extent) return immediately as a **safe no-op** without dereferencing `data` (`data == NULL` is safe).
+- Data operations (`copyMat*`, `copySubMat*`, `fillMat*`, `initMat*`, `addMat*`, `subtractMat*`, `mulElemMat*`, `axpyMat*`, `mapMat*`, and `mulMat*`/`gemmMat*` when output `C` has a zero extent) return immediately as a **safe no-op** without dereferencing `data` (`data == NULL` is safe).
 - Callbacks (`Mat2InitFn`, `Mat3InitFn`, `MatMapFn`) are invoked **0 times**.
 - `subMat2` / `subMat3` skip pointer arithmetic whenever any requested output extent is `0`, preserving `m->data` verbatim (safe even when `m->data == NULL` or offsets equal parent bounds).
 - In `mulMat*` / `gemmMat*`, if output `C` is non-empty (`M > 0 && N > 0`, and `batch > 0` for `Mat3`) while the inner dimension `K == 0`, the call follows the `alpha == 0.0f` path: `A` and `B` are not read, and `C` is set to `beta * D` (or `+0.0f` if `beta == 0.0f || D == NULL`).
+- In `reduce.h`:
+  - Full reductions `sumMat*` and `meanMat*` return `0.0f` on any empty view without dereferencing `data`.
+  - Axis reductions `reduceSumMat*` and `reduceMeanMat*`: when any non-reduced extent is `0` (`dst` is empty), they return as a safe no-op; when the reduced extent is `0` and all non-reduced extents are `> 0`, they zero-fill `dst` with `0.0f`.
+  - `maxMat*` requires every extent to be `> 0`. `reduceMaxMat*` and `argmaxMat*` require the reduced extent to be `> 0` (when the reduced extent is `> 0` and a non-reduced extent is `0`, they return as a safe no-op without writing `dst` or `dst_indices`).
 - `printMat2` prints nothing if `rows == 0` (and prints `rows` empty lines if `rows > 0 && cols == 0`); `printMat3` prints nothing if `batch == 0`.
 
 ### 1.5 Debug `assert` vs Release (`-DNDEBUG`) Behavior
 
-All preconditions (non-`NULL` struct/callback pointers, matching shapes, valid `batch == 1` broadcast dimensions, in-bounds sub-view coordinates, valid axis permutations) are enforced via standard `<assert.h>` in debug builds (when `NDEBUG` is not defined).
+All preconditions (non-`NULL` struct/callback pointers, matching shapes, valid `batch == 1` broadcast dimensions, in-bounds sub-view coordinates, valid axis permutations, valid reduction `axis` and non-empty reduced extents for `max`/`argmax`) are enforced via standard `<assert.h>` in debug builds (when `NDEBUG` is not defined).
 
 When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two categories:
 
@@ -72,7 +77,7 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
 | **Defensively guarded** | `subMat2`, `subMat3` | Returns an empty zero-dimension view with `data == NULL` (`0` strides if `m == NULL`; preserves `m`'s strides if out-of-bounds). |
 | **Defensively guarded** | `copyMat2`, `copyMat3`, `copySubMat2`, `copySubMat3` | Returns immediately without writing if pointers are `NULL`, ranges/shapes are out-of-bounds, non-empty `data == NULL`, or snapshot temporary allocation fails / overflows `size_t`. |
 | **Defensively guarded** | `permuteMat3` | Returns `*m` unchanged if `(d0, d1, d2)` is not a valid permutation of `{0, 1, 2}` (`m` must still be non-`NULL`). |
-| **Precondition-unchecked** | `printMat*`, `transposeMat*`, `sliceMat3`, `fillMat*`, `initMat*`, `mulMat*`, `gemmMat*`, `addMat*`, `axpyMat*`, `mapMat*` | Relies on caller-upheld preconditions; violating them under `-DNDEBUG` is undefined behavior. |
+| **Precondition-unchecked** | `printMat*`, `transposeMat*`, `sliceMat3`, `fillMat*`, `initMat*`, `mulMat*`, `gemmMat*`, `addMat*`, `subtractMat*`, `mulElemMat*`, `axpyMat*`, `mapMat*`, `sumMat*`, `meanMat*`, `maxMat*`, `reduceSumMat*`, `reduceMeanMat*`, `reduceMaxMat*`, `argmaxMat*` | Relies on caller-upheld preconditions; violating them under `-DNDEBUG` is undefined behavior. |
 
 ### 1.6 IEEE-754 Floating-Point Notes
 
@@ -86,6 +91,10 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
   - When `beta == 0.0f` or `D == NULL`, neither `D` nor pre-existing contents of `C` are read; pre-existing `NaN`/`Inf` values in `C` cannot poison the output.
   - When `alpha == 0.0f` or `K == 0`, neither `A` nor `B` is read; `NaN`/`Inf` in `A` or `B` cannot poison `C`.
   - When `alpha == 0.0f` (or `K == 0`), `D` is the exact same view as `C`, and `beta == 1.0f`, `gemmMat*` returns immediately without modifying `C`.
+- **Reductions (`sumMat*`, `meanMat*`, `maxMat*`, `reduce*`, `argmax*`)**:
+  - `sumMat*`, `meanMat*`, `reduceSumMat*`, and `reduceMeanMat*` accumulate in IEEE-754 `double` precision (contiguous 1-D SIMD paths reduce blocks of up to 256 elements into `double`, falling back to per-element `double` summation if a block sum is non-finite) and divide/narrow once to `float`. Multi-threaded reductions accumulate into fixed ordered slots and merge sequentially for deterministic, scheduling-independent results.
+  - `maxMat*`, `reduceMaxMat*`, and `argmaxMat*` seed running maxima from the slice's first element rather than a finite sentinel (`-FLT_MAX`), so IEEE-754 `-INFINITY` values are handled accurately.
+  - `maxMat*` and `reduceMaxMat*` propagate `NaN` (returning `NaN` if any element in the reduced slice is `NaN`). `argmaxMat*` breaks equal-value ties in favor of the smallest index and, if any element in the reduced slice is `NaN`, returns the index of the **first** `NaN`. All `NaN` handling uses pure IEEE-754 comparisons (`x != x` / SIMD unordered predicates) with zero `<math.h>` dependency.
 
 ---
 
@@ -115,20 +124,42 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
 | `initMat3Parallel` | `utils.h` | 3 | N/A | Single output view | Pool (`>= 64K` elems) |
 | `mat2SetNumThreads` | `utils.h` | Runtime | N/A | Not concurrent with matrix ops | Reconfigures shared pool |
 | `mat2GetNumThreads` | `utils.h` | Runtime | N/A | Thread-safe query | Queries pool / target count |
-| `mulMat2` | `mul.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` MACs; `packB >= 64K`) + SIMD |
-| `gemmMat2` | `mul.h` | 2 | N/A | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK | Pool (`>= 512K` MACs; `packB >= 64K`; epilogue `>= 512K`) + SIMD |
-| `mulMat3` | `mul.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD |
-| `gemmMat3` | `mul.h` | 3 | `A`, `B`, `D` | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK (`D->batch == C->batch`); broadcast `D` aliasing `C` UB | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD |
+| `mulMat2` | `mul.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` MACs; `packB >= 64K`) + SIMD; pack-free GEMV/Tiny fast paths |
+| `gemmMat2` | `mul.h` | 2 | N/A | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK | Pool (`>= 512K` MACs; `packB >= 64K`; epilogue `>= 512K`) + SIMD; pack-free GEMV/Tiny fast paths |
+| `mulMat3` | `mul.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD; pack-free GEMV/Tiny fast paths |
+| `gemmMat3` | `mul.h` | 3 | `A`, `B`, `D` | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK (`D->batch == C->batch`); broadcast `D` aliasing `C` UB | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD; pack-free GEMV/Tiny fast paths |
 | `addMat2` | `elementwise.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
 | `addMat2InPlace` | `elementwise.h` | 2 | N/A | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `subtractMat2` | `elementwise.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `subtractMat2InPlace` | `elementwise.h` | 2 | N/A | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `mulElemMat2` | `elementwise.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `mulElemMat2InPlace` | `elementwise.h` | 2 | N/A | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
 | `axpyMat2` | `elementwise.h` | 2 | N/A | `Y` disjoint from `X` | Pool (`>= 512K` elems) + SIMD FMA (`col_stride == 1`) |
 | `mapMat2` | `elementwise.h` | 2 | N/A | Disjoint or exact `dst == src` same-view | Sequential (row-major) |
 | `mapMat2Parallel` | `elementwise.h` | 2 | N/A | Disjoint or exact `dst == src` same-view | Pool (`>= 64K` elems) |
 | `addMat3` | `elementwise.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
 | `addMat3InPlace` | `elementwise.h` | 3 | `B` | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `subtractMat3` | `elementwise.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `subtractMat3InPlace` | `elementwise.h` | 3 | `B` | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `mulElemMat3` | `elementwise.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `mulElemMat3InPlace` | `elementwise.h` | 3 | `B` | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
 | `axpyMat3` | `elementwise.h` | 3 | `X` | `Y` disjoint from `X` | Pool (`>= 512K` elems) + SIMD FMA (`col_stride == 1`) |
 | `mapMat3` | `elementwise.h` | 3 | `src` | Disjoint or exact `dst == src` (`src->batch == dst->batch`); broadcast `src` aliasing `dst` UB | Sequential (`batch→row→col`) |
 | `mapMat3Parallel` | `elementwise.h` | 3 | `src` | Disjoint or exact `dst == src` (`src->batch == dst->batch`); broadcast `src` aliasing `dst` UB | Pool (`>= 64K` elems) |
+| `sumMat2` | `reduce.h` | 2→scalar | N/A | Read-only | Pool (`>= 512K` elems, fixed slots) + SIMD (`double` acc) |
+| `meanMat2` | `reduce.h` | 2→scalar | N/A | Read-only | Pool (`>= 512K` elems, fixed slots) + SIMD (`double` acc) |
+| `maxMat2` | `reduce.h` | 2→scalar | N/A | Read-only | Pool (`>= 512K` elems, fixed slots) + SIMD (NaN-propagating) |
+| `reduceSumMat2` | `reduce.h` | 2 (`keepdim`) | N/A | `dst` disjoint from `src` | Pool (`>= 512K` elems) + SIMD (`double` acc) |
+| `reduceMeanMat2` | `reduce.h` | 2 (`keepdim`) | N/A | `dst` disjoint from `src` | Pool (`>= 512K` elems) + SIMD (`double` acc) |
+| `reduceMaxMat2` | `reduce.h` | 2 (`keepdim`) | N/A | `dst` disjoint from `src` | Pool (`>= 512K` elems) + SIMD (NaN-propagating) |
+| `argmaxMat2` | `reduce.h` | 2→`uint32_t[]` | N/A | `dst_indices` disjoint from `src` | Pool (`>= 512K` elems) + SIMD (smallest-idx / first-NaN) |
+| `sumMat3` | `reduce.h` | 3→scalar | N/A | Read-only | Pool (`>= 512K` elems, fixed slots) + SIMD (`double` acc) |
+| `meanMat3` | `reduce.h` | 3→scalar | N/A | Read-only | Pool (`>= 512K` elems, fixed slots) + SIMD (`double` acc) |
+| `maxMat3` | `reduce.h` | 3→scalar | N/A | Read-only | Pool (`>= 512K` elems, fixed slots) + SIMD (NaN-propagating) |
+| `reduceSumMat3` | `reduce.h` | 3 (`keepdim`) | N/A | `dst` disjoint from `src` | Pool (`>= 512K` elems) + SIMD (`double` acc) |
+| `reduceMeanMat3` | `reduce.h` | 3 (`keepdim`) | N/A | `dst` disjoint from `src` | Pool (`>= 512K` elems) + SIMD (`double` acc) |
+| `reduceMaxMat3` | `reduce.h` | 3 (`keepdim`) | N/A | `dst` disjoint from `src` | Pool (`>= 512K` elems) + SIMD (NaN-propagating) |
+| `argmaxMat3` | `reduce.h` | 3→`uint32_t[]` | N/A | `dst_indices` disjoint from `src` | Pool (`>= 512K` elems) + SIMD (smallest-idx / first-NaN) |
 
 ---
 
@@ -494,6 +525,8 @@ uint32_t mat2GetNumThreads(void);
 
 Provides BLIS-style blocked, SIMD-accelerated 2-D and batched 3-D matrix multiplication and general matrix multiply-accumulate (GEMM). Includes `utils.h`.
 
+> **Pack-free GEMV & Tiny GEMM fast paths**: `mulMat2`, `gemmMat2`, `mulMat3`, and `gemmMat3` automatically bypass BLIS panel packing (with zero heap allocation) for `M == 1` (row-GEMV), `N == 1` (column-GEMV, mapped onto row-GEMV via transposed views), and Tiny shapes (`M > 1 && N > 1 && (uint64_t)M * N * K <= MATMUL_TINY_MAX_WORK`, default `4,096` MACs; applies in `Mat2`, single-batch `Mat3`, and `Mat3` batch-parallel mode). Public signatures, aliasing rules (including `D == C`), NaN/Inf protection, and numerical/rounding contracts are unchanged.
+
 ### `mulMat2`
 
 ```c
@@ -512,6 +545,8 @@ void mulMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
   - Pre-existing `NaN`/`Inf` values in `C` are never read and cannot contaminate results.
 - **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias or overlap each other (e.g., `mulMat2(&C, &A, &A)` or `mulMat2(&C, &A, &At)`).
 - **Parallelism**:
+  - Pack-free GEMV (`M == 1` or `N == 1`): parallelized across the output length (`N` or `M`) when `(uint64_t)K * out_len >= MATMUL_GEMV_THREAD_MIN_WORK` (default `524,288` MACs) and `out_len >= 2`.
+  - Pack-free Tiny GEMM (`M > 1 && N > 1 && M * N * K <= MATMUL_TINY_MAX_WORK`): runs inline with SIMD kernels and zero packing/heap overhead.
   - Panel packing (`packB`): parallelized when `(uint64_t)kc * nc >= MATMUL_PACKB_THREAD_MIN_WORK` (default `65,536`).
   - Macro-panel compute (`M` aligned to `2 * MR`): parallelized when `(uint64_t)M * nc * kc >= MATMUL_THREAD_MIN_WORK` (default `524,288` MACs).
   - Clear fallback (`K == 0`): parallelized when `(uint64_t)M * N >= MATMUL_EPILOGUE_THREAD_MIN_WORK` (default `524,288`).
@@ -546,7 +581,7 @@ void gemmMat2(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
   - `C` and (when active) `D` must not overlap `A` or `B`. `A` and `B` may alias or overlap each other.
   - **In-place accumulate (`D == C`)**: Permitted when `D` is the **exact same view** as `C` (`data`, `rows`, `cols`, `row_stride`, `col_stride` all equal), computing `C = alpha * A * B + beta * C`.
   - **Partial overlap between `C` and `D`** (e.g., shifted sub-views or `D = transposeMat2(&C)`): **Undefined behavior**.
-- **Parallelism**: Same thresholds as `mulMat2` (`MATMUL_PACKB_THREAD_MIN_WORK`, `MATMUL_THREAD_MIN_WORK`, `MATMUL_EPILOGUE_THREAD_MIN_WORK`).
+- **Parallelism**: Same thresholds and pack-free GEMV/Tiny fast paths as `mulMat2` (`MATMUL_TINY_MAX_WORK`, `MATMUL_GEMV_THREAD_MIN_WORK`, `MATMUL_PACKB_THREAD_MIN_WORK`, `MATMUL_THREAD_MIN_WORK`, `MATMUL_EPILOGUE_THREAD_MIN_WORK`).
 - **Rounding caveat**: Same last-bit FMA/blocking/threading caveat as `mulMat2`.
 
 ### `mulMat3`
@@ -588,7 +623,7 @@ void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha,
   1. **Single batch (`B == 1`)**: delegates directly to `gemmMat2`.
   2. **Broadcast `B` (`B->batch == 1, C->batch > 1`)**: packs shared `B` once per `(jc, pc)` block (parallel `packB` at `MATMUL_PACKB_THREAD_MIN_WORK`) and dynamically parallelizes across all `(batch, MR-strip)` pairs when `(uint64_t)B * M * nc * kc >= MATMUL_THREAD_MIN_WORK`.
   3. **Intra-slice parallel**: selected when `slice_work = (uint64_t)M * N * K >= MAT3_INTRA_SLICE_MIN_WORK` (default `2^27` = `134,217,728` MACs) with `M >= 4 * MR`, or when `B < active_threads && slice_work >= 4 * MATMUL_THREAD_MIN_WORK && M >= 2 * MR`; loops over `b`, delegating each slice to `gemmMat2`.
-  4. **Batch-parallel**: otherwise distributes `[0, B)` across the shared thread pool when `(uint64_t)B * M * N * K >= MATMUL_THREAD_MIN_WORK` (per-chunk reusable `packB`, zero intra-slice barriers).
+  4. **Batch-parallel**: otherwise distributes `[0, B)` across the shared thread pool when `(uint64_t)B * M * N * K >= MATMUL_THREAD_MIN_WORK` (or `>= MATMUL_GEMV_THREAD_MIN_WORK` when `M == 1 || N == 1`). Slices with `M == 1`, `N == 1`, or `M * N * K <= MATMUL_TINY_MAX_WORK` run the pack-free direct GEMV/Tiny path with zero `packB` allocation; larger slices reuse a per-chunk `packB` buffer with zero intra-slice barriers.
   - Epilogue-only paths (`alpha == 0.0f || K == 0`) parallelize flattened `B * M` rows at `MATMUL_EPILOGUE_THREAD_MIN_WORK`.
 - **Rounding caveat**: Same last-bit FMA/blocking/threading caveat as `mulMat2`.
 - **Usage note**: Supports arbitrary `transposeMat3`, `permuteMat3`, and `subMat3` views for all operands.
@@ -597,7 +632,9 @@ void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha,
 
 ## 5. Header: `mat/include/elementwise.h`
 
-Provides 2-D and batched 3-D elementwise arithmetic (`add`, `addInPlace`, `axpy`) and callback-driven unary transforms (`map`, `mapParallel`). Includes `utils.h`.
+Provides 2-D and batched 3-D elementwise arithmetic (`add`, `subtract`, `mulElem` — each out-of-place and in-place — plus `axpy`) and callback-driven unary transforms (`map`, `mapParallel`). Includes `utils.h`.
+
+> **Naming note**: Elementwise subtraction uses `subtractMat2`/`subtractMat3` (`subtractMat*InPlace`) to distinguish it from the zero-copy sub-matrix/sub-tensor view constructors `subMat2`/`subMat3` in `mat/include/utils.h`. Elementwise (Hadamard) multiplication uses `mulElemMat2`/`mulElemMat3` (`mulElemMat*InPlace`), distinct from matrix multiplication `mulMat2`/`mulMat3` in `mat/include/mul.h`.
 
 ### 5.1 Transform Callback
 
@@ -611,7 +648,7 @@ typedef float (*MatMapFn)(float x, void *ctx);
 
 ### 5.2 `Mat2` Elementwise Functions
 
-All `Mat2` elementwise functions require identical `(rows, cols)` across operands, support arbitrary positive strides (`col_stride == 1` takes SIMD fast paths for `add`/`axpy`), are safe no-ops when `rows == 0 || cols == 0`, and require non-self-overlapping output views.
+All `Mat2` elementwise functions require identical `(rows, cols)` across operands, support arbitrary positive strides (`col_stride == 1` takes SIMD fast paths for `add`/`subtract`/`mulElem`/`axpy`), are safe no-ops when `rows == 0 || cols == 0`, and require non-self-overlapping output views.
 
 #### `addMat2`
 
@@ -622,7 +659,7 @@ void addMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
 - **Operation**: `C = A + B`.
 - **Preconditions**: `C`, `A`, `B` non-`NULL` with equal `rows` and `cols`.
 - **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
-- **Parallelism**: SIMD when `C`, `A`, and `B` all have `col_stride == 1`; scalar strided otherwise. Shared thread pool (`min_chunk = 16`) when `(uint64_t)rows * cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements).
+- **Parallelism**: SIMD when `C`, `A`, and `B` all have `col_stride == 1` (enabling non-temporal stores above `MAT2_EW_NT_MIN_WORK`); scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) when `(uint64_t)rows * cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements).
 
 #### `addMat2InPlace`
 
@@ -633,7 +670,51 @@ void addMat2InPlace(Mat2 *A, const Mat2 *B);
 - **Operation**: `A += B`.
 - **Preconditions**: `A`, `B` non-`NULL` with equal `rows` and `cols`.
 - **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
-- **Parallelism**: SIMD when both have `col_stride == 1`. Shared thread pool (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Parallelism**: SIMD when both have `col_stride == 1`. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+
+#### `subtractMat2`
+
+```c
+void subtractMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
+```
+
+- **Operation**: `C = A - B` (elementwise subtraction; distinct from `subMat2` in `utils.h`, which constructs a zero-copy sub-matrix view).
+- **Preconditions**: `C`, `A`, `B` non-`NULL` with equal `rows` and `cols`.
+- **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
+- **Parallelism**: SIMD when `C`, `A`, and `B` all have `col_stride == 1` (enabling non-temporal stores above `MAT2_EW_NT_MIN_WORK`); scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+
+#### `subtractMat2InPlace`
+
+```c
+void subtractMat2InPlace(Mat2 *A, const Mat2 *B);
+```
+
+- **Operation**: `A -= B` (in-place elementwise subtraction).
+- **Preconditions**: `A`, `B` non-`NULL` with equal `rows` and `cols`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when both have `col_stride == 1`; scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+
+#### `mulElemMat2`
+
+```c
+void mulElemMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
+```
+
+- **Operation**: `C = A * B` (Hadamard / elementwise product; distinct from matrix multiplication `mulMat2` in `mul.h`).
+- **Preconditions**: `C`, `A`, `B` non-`NULL` with equal `rows` and `cols`.
+- **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other (e.g., elementwise squaring `mulElemMat2(&C, &A, &A)`).
+- **Parallelism**: SIMD when `C`, `A`, and `B` all have `col_stride == 1` (enabling non-temporal stores above `MAT2_EW_NT_MIN_WORK`); scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+
+#### `mulElemMat2InPlace`
+
+```c
+void mulElemMat2InPlace(Mat2 *A, const Mat2 *B);
+```
+
+- **Operation**: `A *= B` (in-place Hadamard / elementwise product).
+- **Preconditions**: `A`, `B` non-`NULL` with equal `rows` and `cols`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when both have `col_stride == 1`; scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
 
 #### `axpyMat2`
 
@@ -644,7 +725,7 @@ void axpyMat2(Mat2 *Y, float alpha, const Mat2 *X);
 - **Operation**: `Y += alpha * X`.
 - **Preconditions**: `Y`, `X` non-`NULL` with equal `rows` and `cols`.
 - **Aliasing**: `Y` must not overlap `X` (internal contiguous kernels use `restrict`).
-- **Parallelism**: SIMD FMA when both have `col_stride == 1`; scalar `y += alpha * x` otherwise. Shared thread pool (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Parallelism**: SIMD FMA when both have `col_stride == 1`; scalar `y += alpha * x` otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
 - **Usage note**: Unlike `gemmMat2`, `alpha == 0.0f` still evaluates `Y + 0.0f * X` on every element (standard IEEE-754 semantics).
 
 #### `mapMat2`
@@ -688,7 +769,7 @@ void addMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
 - **Operation**: `C[b] = A[b] + B[b]` (`A->batch == 1` and/or `B->batch == 1` broadcast across `C->batch`).
 - **Preconditions**: `C`, `A`, `B` non-`NULL`; equal `rows` and `cols`; `A->batch ∈ {C->batch, 1}`, `B->batch ∈ {C->batch, 1}`.
 - **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
-- **Parallelism**: SIMD when all three have `col_stride == 1`. Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `addMat2` if `batch * rows > UINT32_MAX`).
+- **Parallelism**: SIMD when all three have `col_stride == 1` (with packed 1-D flattening and non-temporal stores gated by `MAT2_EW_NT_MIN_WORK` / `MAT2_EW_SLICE_NT_MIN_ELEMS`). Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `addMat2` if `batch * rows > UINT32_MAX`).
 
 #### `addMat3InPlace`
 
@@ -699,7 +780,51 @@ void addMat3InPlace(Mat3 *A, const Mat3 *B);
 - **Operation**: `A[b] += B[b]` (`B->batch == 1` broadcasts across `A->batch`).
 - **Preconditions**: `A`, `B` non-`NULL`; equal `rows` and `cols`; `B->batch ∈ {A->batch, 1}`.
 - **Aliasing**: `A` must not overlap `B`.
-- **Parallelism**: SIMD when both have `col_stride == 1`. Flattened `(batch, row)` dispatch (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Parallelism**: SIMD when both have `col_stride == 1` (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (per-slice fallback if `batch * rows > UINT32_MAX`).
+
+#### `subtractMat3`
+
+```c
+void subtractMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
+```
+
+- **Operation**: `C[b] = A[b] - B[b]` (elementwise subtraction; distinct from `subMat3` in `utils.h`, which constructs a zero-copy 3-D sub-tensor view). `A->batch == 1` and/or `B->batch == 1` broadcast slice `0` across all `C->batch` output slices.
+- **Preconditions**: `C`, `A`, `B` non-`NULL`; equal `rows` and `cols`; `A->batch ∈ {C->batch, 1}`, `B->batch ∈ {C->batch, 1}`.
+- **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
+- **Parallelism**: SIMD when all three have `col_stride == 1` (with packed 1-D flattening and non-temporal stores gated by `MAT2_EW_NT_MIN_WORK` / `MAT2_EW_SLICE_NT_MIN_ELEMS`). Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `subtractMat2` if `batch * rows > UINT32_MAX`).
+
+#### `subtractMat3InPlace`
+
+```c
+void subtractMat3InPlace(Mat3 *A, const Mat3 *B);
+```
+
+- **Operation**: `A[b] -= B[b]` (in-place elementwise subtraction; `B->batch == 1` broadcasts slice `0` across all `A->batch` slices).
+- **Preconditions**: `A`, `B` non-`NULL`; equal `rows` and `cols`; `B->batch ∈ {A->batch, 1}`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when both have `col_stride == 1` (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `subtractMat2InPlace` if `batch * rows > UINT32_MAX`).
+
+#### `mulElemMat3`
+
+```c
+void mulElemMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
+```
+
+- **Operation**: `C[b] = A[b] * B[b]` (Hadamard / elementwise product; distinct from batched matrix multiplication `mulMat3` in `mul.h`). `A->batch == 1` and/or `B->batch == 1` broadcast slice `0` across all `C->batch` output slices.
+- **Preconditions**: `C`, `A`, `B` non-`NULL`; equal `rows` and `cols`; `A->batch ∈ {C->batch, 1}`, `B->batch ∈ {C->batch, 1}`.
+- **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
+- **Parallelism**: SIMD when all three have `col_stride == 1` (with packed 1-D flattening and non-temporal stores gated by `MAT2_EW_NT_MIN_WORK` / `MAT2_EW_SLICE_NT_MIN_ELEMS`). Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `mulElemMat2` if `batch * rows > UINT32_MAX`).
+
+#### `mulElemMat3InPlace`
+
+```c
+void mulElemMat3InPlace(Mat3 *A, const Mat3 *B);
+```
+
+- **Operation**: `A[b] *= B[b]` (in-place Hadamard / elementwise product; `B->batch == 1` broadcasts slice `0` across all `A->batch` slices).
+- **Preconditions**: `A`, `B` non-`NULL`; equal `rows` and `cols`; `B->batch ∈ {A->batch, 1}`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when both have `col_stride == 1` (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `mulElemMat2InPlace` if `batch * rows > UINT32_MAX`).
 
 #### `axpyMat3`
 
@@ -710,7 +835,7 @@ void axpyMat3(Mat3 *Y, float alpha, const Mat3 *X);
 - **Operation**: `Y[b] += alpha * X[b]` (`X->batch == 1` broadcasts across `Y->batch`).
 - **Preconditions**: `Y`, `X` non-`NULL`; equal `rows` and `cols`; `X->batch ∈ {Y->batch, 1}`.
 - **Aliasing**: `Y` must not overlap `X`.
-- **Parallelism**: SIMD FMA when both have `col_stride == 1`. Flattened `(batch, row)` dispatch (`min_chunk = 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Parallelism**: SIMD FMA when both have `col_stride == 1` (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (per-slice fallback if `batch * rows > UINT32_MAX`).
 
 #### `mapMat3`
 
@@ -740,11 +865,227 @@ void mapMat3Parallel(Mat3 *dst, const Mat3 *src, MatMapFn fn, void *ctx);
 
 ---
 
-## 6. Optional Vendor Utilities (`vendor/`)
+## 6. Header: `mat/include/reduce.h`
+
+Provides full-matrix/full-tensor reductions (`sum`, `mean`, `max`) and axis reductions (`reduceSum`, `reduceMean`, `reduceMax`, `argmax`) for `Mat2` and `Mat3`. Includes `utils.h`.
+
+**Shared reduction contracts**:
+- **Zero `<math.h>` dependency**: All reduction implementations use pure IEEE-754 comparisons (`x != x` / SIMD unordered predicates) with zero `<math.h>` (`-lm`) dependency.
+- **Arbitrary positive strides**: All functions support row-major, padded, sub-view, transposed, and arbitrarily permuted views. Full reductions transparently canonicalize unit-stride axes (`row_stride == 1` or `batch_stride == 1`) onto the innermost axis and flatten packed views to maximize contiguous 1-D SIMD throughput.
+- **`double` precision & deterministic threading**: All `sum`/`mean` paths accumulate in `double` precision (contiguous 1-D SIMD kernels accumulate up to 256 elements per block before widening to `double`, with automatic exact per-element `double` fallback on non-finite block sums; row-streaming column reductions accumulate in stack-resident 1024-`double` strips with zero heap allocation). Multi-threaded full reductions (and tall narrow `Mat2` `axis == 0` reductions) write into fixed ordered slots and merge sequentially, guaranteeing zero data races and deterministic results independent of worker scheduling.
+- **Strict `keepdim` output shapes**: `reduceSumMat*`, `reduceMeanMat*`, and `reduceMaxMat*` preserve the input rank with the reduced axis set to extent `1` (checked via `<assert.h>`).
+- **IEEE-754 `-INFINITY`, `NaN`, and tie semantics**:
+  - `maxMat*`, `reduceMaxMat*`, and `argmaxMat*` seed running maxima from the slice's first element (no synthetic `-FLT_MAX` sentinel), handling `-INFINITY` inputs accurately.
+  - `maxMat*` and `reduceMaxMat*` propagate `NaN` (returning `NaN` if any element in the reduced slice is `NaN`).
+  - `argmaxMat*` returns the **smallest** index when multiple elements tie for the maximum (including `-0.0f` vs `+0.0f`), and returns the index of the **first** `NaN` if any element along the reduced slice is `NaN`.
+- **Non-overlapping outputs**: For `reduceSumMat*`, `reduceMeanMat*`, and `reduceMaxMat*`, `dst` must not overlap `src` and must not self-overlap. For `argmaxMat*`, `dst_indices` must not overlap `src->data`.
+
+---
+
+### 6.1 `Mat2` Full Reductions
+
+#### `sumMat2`
+
+```c
+float sumMat2(const Mat2 *m);
+```
+
+- **Operation**: Returns the sum of all elements of `m`, accumulated in `double` precision and cast once to `float`.
+- **Preconditions**: `m != NULL`; valid readable `data` when `m->rows > 0 && m->cols > 0`.
+- **Empty-view behavior**: Returns `0.0f` when `m->rows == 0 || m->cols == 0` without dereferencing `m->data`.
+- **Aliasing**: Read-only.
+- **Parallelism**: Shared thread pool using up to `256` fixed ordered slots (`MAT2_REDUCE_MAX_SLOTS`) when `(uint64_t)rows * cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements) and active threads `>= 2`.
+
+#### `meanMat2`
+
+```c
+float meanMat2(const Mat2 *m);
+```
+
+- **Operation**: Returns the arithmetic mean of all elements of `m` (`(float)(sum_double / ((double)rows * (double)cols))`).
+- **Preconditions**: `m != NULL`; valid readable `data` when `m->rows > 0 && m->cols > 0`.
+- **Empty-view behavior**: Returns `0.0f` when `m->rows == 0 || m->cols == 0` without dereferencing `m->data`.
+- **Aliasing**: Read-only.
+- **Parallelism**: Identical to `sumMat2`.
+
+#### `maxMat2`
+
+```c
+float maxMat2(const Mat2 *m);
+```
+
+- **Operation**: Returns the maximum element of `m`. Handles `-INFINITY` accurately and propagates `NaN` (returns `NaN` if any element is `NaN`).
+- **Preconditions**: `m != NULL`, `m->rows > 0 && m->cols > 0`, valid readable `data`.
+- **Aliasing**: Read-only.
+- **Parallelism**: Shared thread pool using up to `256` fixed ordered slots (`MAT2_REDUCE_MAX_SLOTS`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`, merging slots sequentially.
+
+---
+
+### 6.2 `Mat2` Axis Reductions
+
+All `Mat2` axis reductions accept `axis ∈ {0, 1}` (`0` = reduce along rows, `1` = reduce along columns).
+
+#### `reduceSumMat2`
+
+```c
+void reduceSumMat2(Mat2 *dst, const Mat2 *src, uint32_t axis);
+```
+
+- **Operation**: Sums `src` along `axis` in `double` precision into `dst` with strict `keepdim` shape:
+  - `axis == 0`: `dst` must have shape `1 × src->cols` (`dst[0, j] = sum_i src[i, j]`).
+  - `axis == 1`: `dst` must have shape `src->rows × 1` (`dst[i, 0] = sum_j src[i, j]`).
+- **Preconditions**: `dst != NULL && src != NULL`, `axis <= 1`, matching `keepdim` shape on `dst`; `dst` must not self-overlap.
+- **Empty-view behavior**:
+  - If the non-reduced dimension is `0` (`dst` is empty): safe no-op.
+  - If the reduced dimension is `0` while the non-reduced dimension is `> 0`: fills `dst` with `0.0f`.
+- **Aliasing**: `dst` must not overlap `src`.
+- **Parallelism**: Shared thread pool at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`. For `axis == 0`, uses cache-friendly row-streaming SIMD strips (`1024` `double`s on stack) across column chunks, or up to `32` fixed row slots for tall narrow matrices (`cols < 64`) to keep all cores saturated deterministically; for `axis == 1`, parallelizes across rows (`min_chunk = cols >= 128 ? 1 : 16`).
+
+#### `reduceMeanMat2`
+
+```c
+void reduceMeanMat2(Mat2 *dst, const Mat2 *src, uint32_t axis);
+```
+
+- **Operation**: Computes the arithmetic mean of `src` along `axis` in `double` precision (dividing by `(double)rows` for `axis == 0` or `(double)cols` for `axis == 1` before casting to `float`) into `dst` with strict `keepdim` shape (`1 × src->cols` for `axis == 0`; `src->rows × 1` for `axis == 1`).
+- **Preconditions, Empty-view behavior, Aliasing, and Parallelism**: Identical to `reduceSumMat2` (including zero-filling `dst` with `0.0f` when the reduced dimension is `0` and the non-reduced dimension is `> 0`).
+
+#### `reduceMaxMat2`
+
+```c
+void reduceMaxMat2(Mat2 *dst, const Mat2 *src, uint32_t axis);
+```
+
+- **Operation**: Computes the maximum element of `src` along `axis` into `dst` with strict `keepdim` shape (`1 × src->cols` for `axis == 0`; `src->rows × 1` for `axis == 1`). Handles `-INFINITY` accurately and propagates `NaN` independently along each reduced slice.
+- **Preconditions**: `dst != NULL && src != NULL`, `axis <= 1`, matching `keepdim` shape on `dst`, and **reduced dimension `> 0`** (`src->rows > 0` for `axis == 0`; `src->cols > 0` for `axis == 1`); `dst` must not self-overlap.
+- **Empty-view behavior**: If the reduced dimension is `> 0` and the non-reduced dimension is `0`, returns immediately as a safe no-op.
+- **Aliasing**: `dst` must not overlap `src`.
+- **Parallelism**: Same parallel strategies and `MAT2_ELEMENTWISE_THREAD_MIN_WORK` threshold as `reduceSumMat2`.
+
+#### `argmaxMat2`
+
+```c
+void argmaxMat2(uint32_t *dst_indices, const Mat2 *src, uint32_t axis);
+```
+
+- **Operation**: Writes the 0-based index of the maximum element along `axis` into caller-owned array `dst_indices`:
+  - `axis == 0`: writes `src->cols` indices (`dst_indices[j] ∈ [0, src->rows)` for `0 <= j < src->cols`).
+  - `axis == 1`: writes `src->rows` indices (`dst_indices[i] ∈ [0, src->cols)` for `0 <= i < src->rows`).
+- **Tie & `NaN` semantics**: Ties return the smallest index along the reduced axis. If any element along a reduced slice is `NaN`, returns the index of the **first** `NaN` in that slice. Handles `-INFINITY` accurately.
+- **Preconditions**: `src != NULL`, `axis <= 1`, and **reduced dimension `> 0`** (`src->rows > 0` for `axis == 0`; `src->cols > 0` for `axis == 1`). When the non-reduced dimension is `> 0`, `dst_indices != NULL` and must have capacity for at least `src->cols` (`axis == 0`) or `src->rows` (`axis == 1`) `uint32_t` elements.
+- **Empty-view behavior**: If the reduced dimension is `> 0` and the non-reduced dimension is `0`, returns immediately as a safe no-op without dereferencing `dst_indices`.
+- **Aliasing**: `dst_indices` must not overlap `src->data`.
+- **Parallelism**: Same parallel strategies and `MAT2_ELEMENTWISE_THREAD_MIN_WORK` threshold as `reduceSumMat2` (tall narrow `axis == 0` slot merge preserves smallest-index and first-`NaN` semantics).
+
+---
+
+### 6.3 `Mat3` Full Reductions
+
+#### `sumMat3`
+
+```c
+float sumMat3(const Mat3 *m);
+```
+
+- **Operation**: Returns the sum of all elements of `m`, accumulated in `double` precision and cast once to `float`.
+- **Preconditions**: `m != NULL`; valid readable `data` when `m->batch > 0 && m->rows > 0 && m->cols > 0`.
+- **Empty-view behavior**: Returns `0.0f` when `m->batch == 0 || m->rows == 0 || m->cols == 0` without dereferencing `m->data`.
+- **Aliasing**: Read-only.
+- **Parallelism**: Flattens packed 3-D views or `(batch, row)` ranges across up to `256` fixed ordered slots (`MAT2_REDUCE_MAX_SLOTS`) on the shared thread pool at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`, merging sequentially.
+
+#### `meanMat3`
+
+```c
+float meanMat3(const Mat3 *m);
+```
+
+- **Operation**: Returns the arithmetic mean of all elements of `m` (`(float)(sum_double / ((double)batch * (double)rows * (double)cols))`).
+- **Preconditions**: `m != NULL`; valid readable `data` when `m->batch > 0 && m->rows > 0 && m->cols > 0`.
+- **Empty-view behavior**: Returns `0.0f` when `m->batch == 0 || m->rows == 0 || m->cols == 0` without dereferencing `m->data`.
+- **Aliasing**: Read-only.
+- **Parallelism**: Identical to `sumMat3`.
+
+#### `maxMat3`
+
+```c
+float maxMat3(const Mat3 *m);
+```
+
+- **Operation**: Returns the maximum element of `m`. Handles `-INFINITY` accurately and propagates `NaN` (returns `NaN` if any element is `NaN`).
+- **Preconditions**: `m != NULL`, `m->batch > 0 && m->rows > 0 && m->cols > 0`, valid readable `data`.
+- **Aliasing**: Read-only.
+- **Parallelism**: Same fixed-slot parallel dispatch as `sumMat3` at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`, merging sequentially.
+
+---
+
+### 6.4 `Mat3` Axis Reductions
+
+All `Mat3` axis reductions accept `axis ∈ {0, 1, 2}` (`0` = reduce along `batch`, `1` = reduce along `rows`, `2` = reduce along `cols`). Let `B = src->batch`, `M = src->rows`, `N = src->cols`.
+
+#### `reduceSumMat3`
+
+```c
+void reduceSumMat3(Mat3 *dst, const Mat3 *src, uint32_t axis);
+```
+
+- **Operation**: Sums `src` along `axis` in `double` precision into `dst` with strict `keepdim` shape:
+  - `axis == 0`: `dst` must have shape `1 × M × N`.
+  - `axis == 1`: `dst` must have shape `B × 1 × N`.
+  - `axis == 2`: `dst` must have shape `B × M × 1`.
+- **Preconditions**: `dst != NULL && src != NULL`, `axis <= 2`, matching `keepdim` shape on `dst`; `dst` must not self-overlap.
+- **Empty-view behavior**:
+  - If any non-reduced dimension is `0` (`dst` is empty): safe no-op.
+  - If the reduced dimension is `0` while both non-reduced dimensions are `> 0`: fills `dst` with `0.0f`.
+- **Aliasing**: `dst` must not overlap `src`.
+- **Parallelism**: Shared thread pool at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`:
+  - `axis == 0`: flattens contiguous `M × N` slices into a single `B × (M * N)` `reduceSumMat2(..., 0)` call (when `M * N <= UINT32_MAX`); otherwise parallelizes across `M` rows when `M >= active_threads`, or loops per row delegating to `reduceSumMat2`.
+  - `axis == 1`: parallelizes across `B` batches when `B >= active_threads`; otherwise loops per batch delegating to `reduceSumMat2(..., 0)`.
+  - `axis == 2`: flattens `B * M` rows onto the shared thread pool (`min_chunk = N >= 128 ? 1 : 16`; per-slice fallback if `B * M > UINT32_MAX`).
+
+#### `reduceMeanMat3`
+
+```c
+void reduceMeanMat3(Mat3 *dst, const Mat3 *src, uint32_t axis);
+```
+
+- **Operation**: Computes the arithmetic mean of `src` along `axis` in `double` precision into `dst` with strict `keepdim` shape (`1 × M × N` for `axis == 0`; `B × 1 × N` for `axis == 1`; `B × M × 1` for `axis == 2`).
+- **Preconditions, Empty-view behavior, Aliasing, and Parallelism**: Identical to `reduceSumMat3` (including zero-filling `dst` with `0.0f` when the reduced dimension is `0` and both non-reduced dimensions are `> 0`).
+
+#### `reduceMaxMat3`
+
+```c
+void reduceMaxMat3(Mat3 *dst, const Mat3 *src, uint32_t axis);
+```
+
+- **Operation**: Computes the maximum element of `src` along `axis` into `dst` with strict `keepdim` shape (`1 × M × N` for `axis == 0`; `B × 1 × N` for `axis == 1`; `B × M × 1` for `axis == 2`). Handles `-INFINITY` accurately and propagates `NaN` independently along each reduced slice.
+- **Preconditions**: `dst != NULL && src != NULL`, `axis <= 2`, matching `keepdim` shape on `dst`, and **reduced dimension `> 0`** (`B > 0` for `axis == 0`; `M > 0` for `axis == 1`; `N > 0` for `axis == 2`); `dst` must not self-overlap.
+- **Empty-view behavior**: If the reduced dimension is `> 0` and either non-reduced dimension is `0`, returns immediately as a safe no-op.
+- **Aliasing**: `dst` must not overlap `src`.
+- **Parallelism**: Same axis dispatch and `MAT2_ELEMENTWISE_THREAD_MIN_WORK` threshold as `reduceSumMat3`.
+
+#### `argmaxMat3`
+
+```c
+void argmaxMat3(uint32_t *dst_indices, const Mat3 *src, uint32_t axis);
+```
+
+- **Operation**: Writes the 0-based index of the maximum element along `axis` in contiguous **row-major** order over the two remaining dimensions into caller-owned array `dst_indices`:
+  - `axis == 0`: writes `M * N` indices (`dst_indices[(size_t)i * N + j] ∈ [0, B)`).
+  - `axis == 1`: writes `B * N` indices (`dst_indices[(size_t)b * N + j] ∈ [0, M)`).
+  - `axis == 2`: writes `B * M` indices (`dst_indices[(size_t)b * M + i] ∈ [0, N)`).
+- **Tie & `NaN` semantics**: Ties return the smallest index along the reduced axis. If any element along a reduced slice is `NaN`, returns the index of the **first** `NaN` in that slice. Handles `-INFINITY` accurately.
+- **Preconditions**: `src != NULL`, `axis <= 2`, and **reduced dimension `> 0`** (`B > 0` for `axis == 0`; `M > 0` for `axis == 1`; `N > 0` for `axis == 2`). When both non-reduced dimensions are `> 0`, `dst_indices != NULL` and must have capacity for the corresponding output count (`M * N`, `B * N`, or `B * M` `uint32_t` elements).
+- **Empty-view behavior**: If the reduced dimension is `> 0` and either non-reduced dimension is `0`, returns immediately as a safe no-op without dereferencing `dst_indices`.
+- **Aliasing**: `dst_indices` must not overlap `src->data`.
+- **Parallelism**: Same axis dispatch and `MAT2_ELEMENTWISE_THREAD_MIN_WORK` threshold as `reduceSumMat3`.
+
+---
+
+## 7. Optional Vendor Utilities (`vendor/`)
 
 Utilities under `vendor/` are **not compiled or linked into `libmat.a`**. They are optional standalone helpers used by the repository's example application, test suite, and benchmarks.
 
-### 6.1 `vendor/rng/rng.h` (SplitMix64 PRNG)
+### 7.1 `vendor/rng/rng.h` (SplitMix64 PRNG)
 
 Compile and link `vendor/rng/rng.c` alongside your application (and pass `-Ivendor/rng`). Header is C++ compatible (`extern "C"`).
 
@@ -764,7 +1105,7 @@ float rng_f(Rng *rng);
 - **`rng_f(Rng *rng)`**: Returns a uniform single-precision `float` in `[0.0f, 1.0f)` via `(float)(rng_u(rng) >> 40) * 0x1p-24f`, using the top 24 bits to hit all `2^24` exact IEEE-754 mantissa steps without rounding bias.
 - **Thread safety**: Independent `Rng` structs are thread-safe; sharing one `Rng` instance across threads requires external synchronization (pair with sequential `initMat2`/`initMat3`, not `initMat*Parallel`).
 
-### 6.2 `vendor/timer/timer.h` (Monotonic Wall-Clock Timer)
+### 7.2 `vendor/timer/timer.h` (Monotonic Wall-Clock Timer)
 
 Header-only (`-Ivendor/timer`); no `.c` file to link.
 
@@ -779,7 +1120,7 @@ static inline double timer_now_ms(void);
 
 ---
 
-## 7. Compile-Time Configuration Macros
+## 8. Compile-Time Configuration Macros
 
 All macros below are evaluated **when compiling `libmat.a`** (`mat/src/**/*.c`). Override them via compiler flags (`-DMACRO=value` / `/DMACRO=value`) during library build; defining them only in application `.c` files has no effect.
 
@@ -790,10 +1131,18 @@ All macros below are evaluated **when compiling `libmat.a`** (`mat/src/**/*.c`).
 | `MATMUL_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 19)` (`524,288`) | Minimum multiply-add work (`M * nc * kc` for `Mat2`/broadcast-`B`, `B * M * N * K` for `Mat3` batch-parallel) before dispatching GEMM compute to the thread pool. Also sets the `gemmMat3` few-large-batches threshold (`4 * MATMUL_THREAD_MIN_WORK`). |
 | `MATMUL_PACKB_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 16)` (`65,536`) | Minimum `kc * nc` elements in a `B` block before parallelizing `packB` panel packing across threads. |
 | `MATMUL_EPILOGUE_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 19)` (`524,288`) | Minimum output elements (`M * N` or `B * M * N`) before parallelizing standalone clear/scale epilogues (`alpha == 0.0f` or `K == 0`). |
+| `MATMUL_TINY_MAX_WORK` | `mat/src/kernels/gemm_kernel.h` | `4096u` | Maximum `M * N * K` multiply-add count (overflow-checked) for which `mulMat2`/`gemmMat2` (and `mulMat3`/`gemmMat3` single-batch & batch-parallel modes) with `M > 1 && N > 1` take the pack-free direct Tiny GEMM fast path instead of BLIS panel packing. |
+| `MATMUL_GEMV_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 19)` (`524,288`) | Minimum multiply-add work (`K * N` for `M == 1`, `K * M` for `N == 1`, or `B * M * N * K` in `gemmMat3` batch-parallel GEMV mode) before dispatching pack-free GEMV onto the shared thread pool. |
+| `MATMUL_GEMV_ROWMAJOR_STRIP` | `mat/src/kernels/gemm_kernel.h` | `1024u` | Stack accumulator strip length (in `float`s; `4 KB` at default) used by pack-free row-major GEMV kernels (`b_col_stride == 1`) to keep output tiles L1D-resident with zero heap allocation. |
+| `MATMUL_GEMV_AX_BLOCK` | `mat/src/kernels/gemm_kernel.h` | `4096u` | Stack staging buffer length (in `float`s; `16 KB` at default) used by pack-free column-major GEMV kernels (`b_row_stride == 1`) to prepare scaled/gathered `alpha * A` blocks when `alpha != 1.0f` or the vector stride `!= 1` (zero heap allocation). |
 | `MAT3_INTRA_SLICE_MIN_WORK` | `mat/src/mat3/mul.c` | `(1ULL << 27)` (`134,217,728`, i.e., `512³`) | Per-slice `M * N * K` threshold at which `gemmMat3` (non-broadcast `B`, `M >= 4 * MR`) switches from batch-parallel to intra-slice parallel mode (`gemmMat2` per slice) to bound L2/SLC working set and avoid heterogeneous-core tail stragglers. |
-| `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 19)` (`524,288`) | Minimum element count before parallelizing bandwidth-bound ops: `addMat*`, `addMat*InPlace`, `axpyMat*`, `fillMat*`, and disjoint `copyMat*`/`copySubMat*`. |
+| `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 19)` (`524,288`) | Minimum element count before parallelizing bandwidth-bound ops: `addMat*`, `subtractMat*`, `mulElemMat*` (out-of-place and in-place), `axpyMat*`, `fillMat*`, `copyMat*`/`copySubMat*`, and all `reduce.h` reductions (`sumMat*`, `meanMat*`, `maxMat*`, `reduceSumMat*`, `reduceMeanMat*`, `reduceMaxMat*`, `argmaxMat*`). |
 | `MAT2_INIT_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 16)` (`65,536`) | Minimum element count before parallelizing `initMat2Parallel` and `initMat3Parallel`. |
 | `MAT2_MAP_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 16)` (`65,536`) | Minimum element count before parallelizing `mapMat2Parallel` and `mapMat3Parallel`. |
+| `MAT2_TRANSPOSE_NT_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 22)` (`4,194,304`, i.e., 16 MiB/buf) | Minimum element count above which disjoint 2-D/3-D transpose copies (`copyMat2`/`copyMat3` with transposed unit-stride pairs) enable cache-line-aligned non-temporal stores (`stnp` on ARM64 NEON, `_mm256_stream_ps` + `_mm_sfence` on AVX2) to avoid write-allocate (RFO) DRAM traffic. |
+| `MAT2_EW_NT_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 23)` (`8,388,608`, i.e., 32 MiB/buf) | Minimum element count above which contiguous pure-write 1-D kernels (`addMat*`, `subtractMat*`, `mulElemMat*`, `fillMat*`, and GEMM clear / out-of-place scale epilogues) enable non-temporal stores. Gated by `mat2EwShouldUseNt` (on ARM64 NEON, single-threaded runs keep regular cached stores while multi-threaded runs and x86-64 AVX2 emit NT stores). Set to `UINT64_MAX` to disable. |
+| `MAT2_EW_SLICE_NT_MIN_ELEMS` | `mat/src/kernels/ew_kernel.h` | `4096u` | Minimum per-slice element count (`rows * cols`) required for non-packed `Mat3` pure-write operations (`addMat3`, `subtractMat3`, `mulElemMat3`, `fillMat3`, GEMM clear / out-of-place scale, and non-packed contiguous `copyMat3`) to enable non-temporal stores, preventing repeated alignment peeling and x86 `_mm_sfence` overhead on tiny slices. Fully packed 3-D tensors flatten across batches and bypass this floor. |
+| `MAT2_EW_COPY_NT_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `UINT64_MAX` on Apple (`__APPLE__`); `MAT2_EW_NT_MIN_WORK` (`(1u << 23)`) otherwise | Minimum element count above which disjoint contiguous (non-transpose) `copyMat2`/`copyMat3` uses non-temporal SIMD copy instead of `memcpy` (gated by `mat2EwShouldUseNt`). Disabled by default on Apple platforms to preserve `libsystem`'s tuned `memcpy`. |
 | `MAT2_MAX_THREADS` | `mat/src/runtime/parallel.c` | `16` | Hard compile-time upper bound on total thread count (calling thread + workers) and internal worker-array capacity. Clamps auto-detection, `MAT2_NUM_THREADS`, and `mat2SetNumThreads()`. |
 | `MAT2_POOL_SPIN_ITERS` | `mat/src/runtime/parallel.c` | `4096` | Number of spin-pause (`yield` / `_mm_pause`) iterations performed by workers before sleeping on a condition variable and by the caller before waiting on `job_done`. |
 | `MAT2_CACHELINE` | `mat/src/runtime/parallel.c` | `128` on ARM64 (`__aarch64__` / `_M_ARM64`); `64` otherwise | Byte alignment for shared atomic counters and synchronization fields in `Mat2Pool` to eliminate false sharing. |

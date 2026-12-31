@@ -10,12 +10,13 @@ accuracy model, and documents the testing and quality-assurance workflow.
 ### Build and invoke
 
 ```sh
-make          # builds bin/main (built-in smoke benchmark)
-make bench    # builds all benchmark binaries under bin/benchmark/
+make               # builds bin/main (built-in smoke benchmark)
+make bench         # builds default benchmark binaries under bin/benchmark/
+make bench-compare # optional cross-library GEMM/GEMV suite (not in `make bench`)
 ```
 
-All benchmark executables accept optional positional arguments and print the
-fastest elapsed time across `iters` runs:
+All default benchmark executables accept optional positional arguments and print
+the fastest elapsed time across `iters` runs:
 
 | Binary | Source | CLI Arguments (Defaults) | Workloads Covered |
 |---|---|---|---|
@@ -24,6 +25,14 @@ fastest elapsed time across `iters` runs:
 | `bin/benchmark/mat2/bench_elementwise` | `benchmark/mat2/bench_elementwise.c` | `[n] [iters]` (`2048`, `5`) | `add`, `add inplace`, `axpy`, `fill`, `init`, `init parallel`, `copy`, `copy transpose`, `map sigmoid`, `map sigmoid par` |
 | `bin/benchmark/mat3/bench_mul` | `benchmark/mat3/bench_mul.c` | `[iters]` (`5`) | All 3 adaptive parallel regimes: Attention BMM `[64,128,128]x[64,64]`, BMM `[32,256,256]x[32,64]`, Broadcast Linear `[32,64,1024]xW[1]`, Large `[3,1024,1024]x[3]` |
 | `bin/benchmark/mat3/bench_elementwise` | `benchmark/mat3/bench_elementwise.c` | `[batch] [n] [iters]` (`64`, `512`, `5`) | All 10 `Mat2` ops plus `add bcast B[1]` (`B.batch == 1` broadcast) |
+| `bin/benchmark/compare/bench_compare` | `benchmark/compare/bench_compare.c` | `--threads`, `--rounds`, `--min-ms`, `--only` (`make bench-compare`) | Square, Tiny GEMM, Row/Col-GEMV, Skinny GEMM (median/best vs BLAS) |
+
+**Optional cross-library comparison (`make bench-compare`)**:
+`benchmark/compare/bench_compare.c` is excluded from default `make bench` so
+`libmat.a` remains zero-dependency. On macOS, `make bench-compare` links Apple
+Accelerate (`-DMAT_COMPARE_ACCELERATE -framework Accelerate`) by default;
+OpenBLAS is reserved via `-DMAT_COMPARE_OPENBLAS` (`COMPARE_CFLAGS` /
+`COMPARE_LDLIBS`), and building without either macro runs standalone.
 
 Typical baseline commands (using `4096 x 4096` for `Mat2` elementwise so each
 64 MB operand exceeds last-level cache and matches `Mat3 [64, 512, 512]`):
@@ -50,22 +59,26 @@ Windows) and report the minimum (`best`) millisecond duration across `iters`.
 - **Elementwise & memory throughput (`GB/s`, decimal $10^9$ B/s)**:
   $$\mathrm{GB/s} = \frac{\text{bytes\_per\_elem} \times \text{total\_elems}}{\text{best\_ms} \times 10^6}$$
   with algorithmic traffic per `float` element defined as:
-  - **12 bytes/elem** (`add`, `add inplace`, `axpy`): 2 reads + 1 write
+  - **12 bytes/elem** (`add`, `add inplace`, `axpy`, `subtract`,
+    `subtract inplace`, `mulElem`, `mulElem inplace`): 2 reads + 1 write
     ($4 + 4 + 4$ B; in-place ops read and rewrite the destination operand).
   - **8 bytes/elem** (`copy`, `copy transpose`, `map sigmoid`, `map sigmoid par`,
     `add bcast B[1]`): 1 read + 1 write ($4 + 4$ B). For `add bcast B[1]` at
     `[64, 512, 512]`, the single `[1, 512, 512]` (1 MB) broadcast slice stays
     cache-resident across batches, so DRAM traffic is dominated by streaming
     `A` and writing `C`.
-  - **4 bytes/elem** (`fill`, `init`, `init parallel`): 1 write ($4$ B). Below
+  - **4 bytes/elem** (`fill`, `init`, `init parallel`, and full reductions
+    `sum`, `max`): 1 write (or 1 read for reductions; $4$ B). Below
     `MAT2_EW_NT_MIN_WORK` ($2^{23}$ floats = 32 MB/buffer) or on scalar /
     single-threaded NEON paths, write-allocate caches may add
     read-for-ownership (RFO) DRAM fetches; at `>= 8M` floats on multi-threaded
     NEON (32-byte `stnp q, q`) and x86-64 AVX2 (`_mm256_stream_ps` +
-    `_mm_sfence()`), pure-write 1-D kernels (`fill`, `clear`, `add`, `scale`,
-    and non-Apple `copy`) bypass RFO via non-temporal streaming stores. In all
-    cases, 4 B/elem (and 12 / 8 B/elem above) reports useful algorithmic
-    bandwidth.
+    `_mm_sfence()`), pure-write 1-D kernels (`fill`, `clear`, `add`,
+    `subtract`, `mulElem`, `scale`, and non-Apple `copy`) bypass RFO via
+    non-temporal streaming stores. Axis reductions on `N x N` matrices
+    (`reduceSum`, `reduceMax`, `argmax`) account for **`4·(N² + N)` bytes**
+    (reading $N^2$ elements and writing $N$ outputs). In all cases, traffic
+    reports useful algorithmic bandwidth.
 
 ---
 
@@ -120,15 +133,19 @@ Windows) and report the minimum (`best`) millisecond duration across `iters`.
 ## 3. Performance Baselines (Apple M5, 10T, `-O3`)
 
 All bare-metal baselines below were measured on the same reference platform
-across 3 consecutive rounds (`iters = 5` per round, reporting **Median / Best**
-across rounds; P0+P1+P1.5+P2+P2.5 complete):
+(`Mat2`/`Mat3` GEMM and baseline elementwise tables report **Median / Best**
+across 3 consecutive rounds, `iters = 5` per round, verified regression-free at
+`0a2e2b3`; the Tiny GEMM/GEMV comparison and `subtract` / `mulElem` / reduction
+tables were measured directly at `0a2e2b3`):
 
 - **Hardware**: Apple M5 (`Mac17,3`), 10 cores (4 Performance + 6 Efficiency)
 - **OS / Toolchain**: macOS arm64, Apple Clang 21, `-O3` (`-std=c11 -pthread`)
 - **Active Kernels**: Hand-written ARM64 NEON `8x12` GEMM microkernel with SIMD
-  `packA`/`packB`, 4x unrolled NEON elementwise kernels with 32-byte `stnp q, q`
-  non-temporal streaming (`>= 8M` for 1-D pure-write ops, `>= 4M` for 2-D
-  disjoint transpose), default 10 threads (`MAT2_NUM_THREADS` unset)
+  `packA`/`packB`, pack-free Tiny GEMM (`M*N*K <= 4096`) and Row/Col-GEMV fast
+  paths (`>= 2^19` MT), 4x unrolled NEON elementwise (`add`, `subtract`,
+  `mulElem`) & reduction kernels with 32-byte `stnp q, q` non-temporal
+  streaming (`>= 8M` for 1-D pure-write ops, `>= 4M` for 2-D disjoint
+  transpose), default 10 threads (`MAT2_NUM_THREADS` unset)
 
 ### `Mat2` GEMM baselines (`1024 x 1024 x 1024`, 10T)
 
@@ -148,6 +165,45 @@ across rounds; P0+P1+P1.5+P2+P2.5 complete):
 | BMM | `[32, 256, 256, 64]` | Mode 2: batch-parallel | 0.401 / 0.399 | 669.42 / **672.77** | NEON FMA + short-`K` packing |
 | Broadcast Linear | `[32, 64, 1024, 1024]` (`Bb=1`) | Mode 1: shared `packB` | 5.819 / 5.766 | 738.09 / **744.88** | NEON FMA (shared `B` pack) |
 | Large | `[3, 1024, 1024, 1024]` | Mode 3: intra-slice | 9.084 / 8.999 | 709.21 / **715.91** | NEON FMA (bounded L2/SLC) |
+
+### Tiny GEMM & GEMV vs Apple Accelerate (Apple M5, 10T)
+
+Measured via `make bench-compare` (median latency, 10T), comparing pre-P0
+`HEAD` (`6b6a821`) against `0a2e2b3` (`P0`) and Apple Accelerate (speedup
+ratios `> 1.0x` mean `0a2e2b3` is faster):
+
+| Case | HEAD (med) | P0 (med) | vs HEAD | vs Accelerate |
+|---|---:|---:|---:|---:|
+| `xor_l1_4x2x3` (`A*B`) | 46.9 ns | **11.9 ns** | **3.94x** | **1.68x** |
+| `xor_l2_4x1x3` (`A*B`) | 48.2 ns | **8.9 ns** | **5.42x** | **2.56x** |
+| `sq_4` (`A*B` / `A*B^T`) | 50.5 / 47.4 ns | **9.6 / 12.8 ns** | **5.26x / 3.70x** | **1.93x / 1.73x** |
+| `sq_8` (`A*B` / `A*B^T`) | 72.2 / 69.1 ns | **18.9 / 37.1 ns** | **3.82x / 1.86x** | **2.20x / 1.39x** |
+| `sq_16` (`A*B` / `A*B^T`) | 187.3 / 195.1 ns | **100.7** / 216.4 ns | **1.86x** / 0.90x | **1.96x** / 0.88x |
+| `sq_24` (`A*B` / `A*B^T`) | 265.4 / 261.1 ns | 266.0 / 268.5 ns | 1.00x / 0.97x | — (packed) |
+| `row_gemv_32` (`x*W` / `x*W^T`) | 426.5 / 444.9 ns | **55.8 / 40.8 ns** | **7.64x / 10.9x** | 0.58x / **1.24x** |
+| `row_gemv_256` (`x*W` / `x*W^T`) | 39.23 / 40.90 us | **2.35 / 2.26 us** | **16.7x / 18.1x** | — |
+| `row_gemv_1024` (`x*W` / `x*W^T`) | 253.6 / 233.3 us | **44.24 / 44.23 us** | **5.73x / 5.27x** | — |
+| `row_gemv_4096` (`x*W` / `x*W^T`) | 3.932 / 4.568 ms | **706.8 / 547.0 us** | **5.56x / 8.35x** | **1.16x / 1.60x** |
+| `col_gemv_32` (`A*x`) | 357.9 ns | **39.4 ns** | **9.08x** | **1.24x** |
+| `col_gemv_1024` (`A*x`) | 250.00 us | **37.55 us** | **6.66x** | — |
+| `col_gemv_4096` (`A*x`) | 2.332 ms | **517.60 us** | **4.51x** | **1.69x** |
+
+- **Additional intermediate GEMV points & DRAM saturation**: `row_gemv_512`
+  dropped `96.16 / 96.56 us` → **`9.98 / 9.77 us`** (**9.64x / 9.88x**) and
+  `col_gemv_256` dropped `15.91 us` → **`2.26 us`** (**7.04x**). At `4096`,
+  `row_gemv_4096` reaches **95–123 GB/s** and `col_gemv_4096` reaches
+  **130 GB/s**, outperforming Apple Accelerate by **1.16–1.69x**.
+- **Large-matrix parity & Apple AMX context**: Large GEMM shows zero
+  regression—`sq_1024` reaches `662–668 GFLOP/s` median (`723.6–733.7 GFLOP/s`
+  best in `mat2/bench_mul`) and `sq_2048` reaches `682–742 GFLOP/s` median
+  (`748 GFLOP/s` best). On `1024^2`–`2048^2`, Apple Accelerate dispatches to
+  the dedicated Apple AMX hardware matrix coprocessor (`~1950–2140 GFLOP/s`,
+  `~2 TFLOP/s`), where portable ARM64 NEON achieves `~0.33–0.39x` of AMX
+  throughput.
+- **Calibrated dispatch thresholds**: Four-tier empirical sweeps confirmed
+  `MATMUL_TINY_MAX_WORK = 4096u` (`sq_16` boundary, handing off cleanly to the
+  packed path at `sq_24`) and `MATMUL_GEMV_THREAD_MIN_WORK = 2^19` (2 MB) as
+  global optima.
 
 ### `Mat2` elementwise, fill, init, copy & map baselines (`4096 x 4096`, 10T)
 
@@ -216,31 +272,52 @@ tensor, exceeding `MAT2_EW_NT_MIN_WORK = 2^23` = 32 MB/buffer).
 | `Mat3 [65536, 16, 8]` | `addMat3` | 142.6 / **145.1** | Cross-batch 1-D flattening + NT (32 MB/buf) |
 | `Mat3 [65536, 16, 8]` | `fillMat3` | 124.3 / **151.2** | Cross-batch 1-D flattening + NT (32 MB/buf) |
 
-### Multi-platform CI observational snapshots (`eb6f5e3`)
+### Subtract, Hadamard & Reduction baselines (`4096 x 4096`, 10T)
 
-Snapshots from GitHub Actions `Benchmarks` (Commit `eb6f5e3`, Run
-`#52584086477`, `mat2_gemm_n=1024`, `mat2_ew_n=2048`, `mat3_ew=[64, 512, 512]`,
-`iters=5`). Cloud VM figures are observational due to shared-host jitter; on
-identical EPYC 9V45 silicon, 2-thread Windows MSVC and 4-thread Linux GCC now
-reach parity across both GEMM and NT streaming.
+Measured at `0a2e2b3` on Apple M5 (10T, `-O3`, 64 MB/buf, **Best**):
+
+| Operation | Traffic | Latency (ms, Best) | Bandwidth (GB/s, Best) | Primary Path |
+|---|---|---:|---:|---|
+| `subtractMat2` | 12 B/e | 1.457 | **138.18** | DRAM NT stream (`stnp q, q`) |
+| `subtractMat2InPlace` | 12 B/e | 1.462 | **137.71** | DRAM RMW (write-allocate) |
+| `mulElemMat2` | 12 B/e | 1.438 | **140.00** | DRAM NT stream (`stnp q, q`) |
+| `mulElemMat2InPlace` | 12 B/e | 1.488 | **135.30** | DRAM RMW (write-allocate) |
+| `sumMat2` | 4 B/e | 0.499 | **134.49** | Multi-slot NEON (`float64` acc) |
+| `maxMat2` | 4 B/e | 0.492 | **136.40** | Multi-slot NEON (NaN-safe) |
+| `reduceSumMat2 (axis=0)` | `4·(N²+N)` B | 0.775 | **86.61** | Column-tiled NEON (`float64` acc) |
+| `reduceSumMat2 (axis=1)` | `4·(N²+N)` B | 0.445 | **150.84** | Row-contiguous NEON (`float64` acc) |
+| `reduceMaxMat2 (axis=0)` | `4·(N²+N)` B | 0.655 | **102.48** | Column-tiled NEON max |
+| `reduceMaxMat2 (axis=1)` | `4·(N²+N)` B | 0.444 | **151.18** | Row-contiguous NEON max |
+| `argmaxMat2 (axis=0)` | `4·(N²+N)` B | 0.770 | **87.18** | Column-tiled NEON argmax |
+| `argmaxMat2 (axis=1)` | `4·(N²+N)` B | 0.447 | **150.17** | Row-contiguous NEON argmax |
+
+### Multi-platform CI observational snapshots (`0a2e2b3`)
+
+Snapshots from GitHub Actions `Benchmarks` (Commit `0a2e2b3`, Run
+`#52817541334`, `mat2_gemm_n=1024`, `mat2_ew_n=2048`, `mat3_ew=[64, 512, 512]`,
+`iters=5`). Cloud VM figures are observational due to shared-host jitter and
+varying host silicon across runners (Intel Xeon 8573C on Linux x86-64 vs AMD
+EPYC 9V74 on Windows MSVC, and ARM Neoverse-N2 on Linux ARM64); 2-thread MSVC
+sustains up to 205.97 GFLOP/s, macOS M1 VM peaks at 251.77 GFLOP/s, and
+Neoverse-N2 leads memory bandwidth at 164.39 GB/s on `Mat3 fill`.
 
 #### Runner environment
 
 | Platform | CPU | Threads | Compiler |
 |---|---|---:|---|
-| **Linux x86-64** (`ubuntu-latest`) | AMD EPYC 9V45 | 4 | GCC 15.2.0 |
-| **Windows MSVC** (`windows-latest`) | AMD EPYC 9V45 | 2 (2P / 4L) | MSVC 19.52 |
-| **Linux ARM64** (`ubuntu-24.04-arm`) | ARM Neoverse-V3 | 4 | GCC 13.3.0 |
+| **Linux x86-64** (`ubuntu-latest`) | Intel Xeon Platinum 8573C | 4 | GCC 15.2.0 |
+| **Windows MSVC** (`windows-latest`) | AMD EPYC 9V74 | 2 (2P / 4L) | MSVC 19.52 |
+| **Linux ARM64** (`ubuntu-24.04-arm`) | ARM Neoverse-N2 | 4 | GCC 13.3.0 |
 | **macOS ARM64 VM** (`macos-latest`) | Apple M1 (Virtual) | 3 | Apple Clang 21.0 |
 
 #### GEMM throughput (GFLOP/s)
 
 | Platform | `Mat2 1024^2` | `BMM 128` | `BMM 256` | `Linear` | `Large` |
 |---|---:|---:|---:|---:|---:|
-| **Linux x86-64** | 230.14–236.37 | 191.37 | **251.45** | **236.40** | **235.24** |
-| **Windows MSVC** | 189.45–236.80 | **194.57** | 219.58 | 225.22 | 224.75 |
-| **Linux ARM64** | 165.37–167.48 | 153.62 | 158.29 | 167.31 | 166.23 |
-| **macOS ARM64 VM** | 176.83–216.85 | 147.49 | 207.61 | 155.93 | 189.93 |
+| **Linux x86-64** | 151.03–159.26 | 150.76 | 163.64 | 159.72 | 155.84 |
+| **Windows MSVC** | 179.35–205.97 | 102.32 | 150.38 | 177.45 | **187.07** |
+| **Linux ARM64** | 173.46–176.67 | 108.94 | 154.94 | 174.85 | 175.83 |
+| **macOS ARM64 VM** | **233.73–241.97** | **202.75** | **217.89** | **251.77** | 181.32 |
 
 #### Elementwise & transpose bandwidth (GB/s)
 
@@ -249,10 +326,10 @@ reach parity across both GEMM and NT streaming.
 
 | Platform | `Mat3 add` | `Mat3 add_ip` | `Mat3 fill` | `Mat3 copy` | `Mat3 copy^T` | `Mat2 copy` | `Mat2 copy^T` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Linux x86-64** | 68.03 | 85.25 | 43.74 | 64.96 | 36.85 | **179.25** | **70.55** |
-| **Windows MSVC** | 62.81 | 71.73 | 42.77 | 67.15 | 39.06 | 86.95 | **66.95** |
-| **Linux ARM64** | 157.97 | 197.19 | **181.42** | 153.10 | 86.77 | 174.60 | **107.05** |
-| **macOS ARM64 VM** | 36.37 | 42.65 | **51.42** | 53.07 | 36.86 | 42.31 | 23.93 |
+| **Linux x86-64** | 46.67 | 52.53 | 50.68 | **66.94** | 36.45 | 55.65 | 40.68 |
+| **Windows MSVC** | 50.18 | **65.97** | 27.45 | 50.75 | 21.56 | 56.91 | **48.92** |
+| **Linux ARM64** | 109.23 | 128.45 | **164.39** | 118.07 | 57.13 | **159.22** | **72.92** |
+| **macOS ARM64 VM** | 45.98 | 46.49 | **57.60** | 48.06 | 30.81 | 54.65 | 38.61 |
 
 ### Optimization milestones
 
@@ -263,20 +340,27 @@ reach parity across both GEMM and NT streaming.
 | `7d3e4c8` (P1.5) | Single-step MSVC AVX2 `6x16` loop eliminating 40 YMM spills | Windows MSVC (EPYC 9V74) rose `103–109` → **182.0–207.3 GFLOP/s** (`A*B` +87.8%), matching 4T GCC |
 | `efe60bb` (P2) | Architecture-aware 1-D NT streaming (`>= 8M` floats) for pure-write ops | M5 `fill` rose `~90` → **146.2** (`Mat2`) / **155.7 GB/s** (`Mat3`); `add` matched `add inplace` (~138 GB/s) |
 | `0a2ca2d` (P2.5) | Uniform `2^22` transpose NT, `min_chunk=1` wide rows, 1-D flattening | x86-64 `Mat2 copy^T` hit **70.55** / **66.95 GB/s**; M5 special shapes hit **349.5–379.7** (`Mat2`) & **151.2** (`Mat3`) |
+| `0a2e2b3` (P0) | Compare bench, pack-free Tiny GEMM & Row/Col-GEMV, `subtract`/`mulElem`, reductions | M5: Tiny **1.9–5.4x**, GEMV **4.5–18.1x** (up to **2.56x** / **1.69x** vs Accelerate), `sub`/`mulElem` **135–140**, `reduce` **87–151 GB/s** |
 
 ### Roofline takeaways
 
-1. **Compute-bound (NEON & AVX2 FMA)**: `packA` (`<= 12 KB`) stays L1D-resident
-   and `packB` (`<= 4 MB`) fits shared L2/SLC. Dedicated SIMD `packA`/`packB`
-   eliminate transpose stalls, and zero-spill microkernels (NEON `8x12`, AVX2
-   `6x16` with single-step MSVC unroll) keep `NN/NT/TN/TT` and fused `beta=1`
-   throughput tightly clustered.
-2. **Memory-bandwidth-bound (NT streaming & layout flattening)**: Above
-   threshold, pure-write ops bypass DRAM write-allocate RFO via 32B NEON
-   `stnp q, q` or AVX2 `_mm256_stream_ps` + `_mm_sfence()`, bringing
-   out-of-place `add` to parity with in-place RMW and saturating write bandwidth
-   on `fill`; below threshold, normal stores preserve L2/SLC residency. Compact
-   1-D flattening and `min_chunk = (cols >= 128 ? 1 : 16)` prevent thread
+1. **Compute-bound (NEON & AVX2 FMA) & low-latency small/GEMV fast paths**:
+   `packA` (`<= 12 KB`) stays L1D-resident and `packB` (`<= 4 MB`) fits shared
+   L2/SLC. Dedicated SIMD `packA`/`packB` eliminate transpose stalls, and
+   zero-spill microkernels (NEON `8x12`, AVX2 `6x16` with single-step MSVC
+   unroll) keep `NN/NT/TN/TT` and fused `beta=1` throughput tightly clustered.
+   For tiny shapes (`M*N*K <= 4096`) and Row/Col-GEMV, pack-free fast paths
+   bypass BLIS packing and pool overhead (delivering 1.9–18.1x speedups and
+   95–130 GB/s at `4096`).
+2. **Memory-bandwidth-bound (NT streaming, reductions & layout flattening)**:
+   Above threshold, pure-write ops (`add`, `subtract`, `mulElem`, `scale`,
+   `fill`, `clear`) bypass DRAM write-allocate RFO via 32B NEON `stnp q, q` or
+   AVX2 `_mm256_stream_ps` + `_mm_sfence()`, bringing out-of-place binary ops
+   to parity with in-place RMW (~135–140 GB/s) and saturating write bandwidth
+   on `fill`; below threshold, normal stores preserve L2/SLC residency. Row-
+   contiguous `axis=1` reductions saturate DRAM read bandwidth (~150–151 GB/s),
+   while column-tiled `axis=0` reductions sustain 87–102 GB/s. Compact 1-D
+   flattening and `min_chunk = (cols >= 128 ? 1 : 16)` prevent thread
    underutilization on extreme aspect ratios and packed small-slice batches.
 3. **Callback & transcendental compute-bound**: Sequential `init` (indirect
    call per element) and `map sigmoid` (`expf(-x)` latency) are instruction-
@@ -288,7 +372,7 @@ reach parity across both GEMM and NT streaming.
 | Kernel Class | Threshold Macro | Default | Platform Gate |
 |---|---|---|---|
 | Disjoint 2-D `copy transpose` | `MAT2_TRANSPOSE_NT_MIN_WORK` | `2^22` (4M floats / 16 MB) | Uniform across SIMD platforms (`total_work >= threshold`) |
-| 1-D pure-write (`add`, `scale`, `fill`, `clear`) | `MAT2_EW_NT_MIN_WORK` | `2^23` (8M floats / 32 MB) | Multi-threaded NEON (`> 1T`); all x86-64 AVX2 |
+| 1-D pure-write (`add`, `subtract`, `mulElem`, `scale`, `fill`, `clear`) | `MAT2_EW_NT_MIN_WORK` | `2^23` (8M floats / 32 MB) | Multi-threaded NEON (`> 1T`); all x86-64 AVX2 |
 | 1-D contiguous `copy` | `MAT2_EW_COPY_NT_MIN_WORK` | `2^23` (non-Apple) / `UINT64_MAX` | Disabled on Apple (`libsystem memcpy`); else matches `MAT2_EW_NT_MIN_WORK` |
 | Non-packed 3-D per-slice floor | `MAT2_EW_SLICE_NT_MIN_ELEMS` | `4096` floats / slice | Guards non-packed/broadcast `Mat3`; packed 3-D flattens to 1-D |
 
@@ -395,21 +479,22 @@ tolerances:
 | Target | Source | Role |
 |---|---|---|
 | `bin/test_internal` | `tests/test_internal.c` | Private arithmetic invariants, SIMD `packA`/`packB`, and `packB` allocation |
-| `bin/test_mat` | `tests/test_mat.c` | `Mat2` GEMM, Higham precision, elementwise/NT, copy/transpose, and concurrency |
-| `bin/test_mat3` | `tests/test_mat3.c` | `Mat3` views, batched GEMM regimes, broadcast/packed NT, and concurrency |
-| `cpp17_check` (manual/CI) | `tests/test_cpp17.cpp` | C++17 `extern "C"` header compilation and `lib/libmat.a` linkage |
+| `bin/test_mat` | `tests/test_mat.c` | `Mat2` GEMM, Tiny/GEMV, Higham precision, elementwise/NT, reductions, copy/transpose, concurrency |
+| `bin/test_mat3` | `tests/test_mat3.c` | `Mat3` views, batched GEMM/Tiny/GEMV, broadcast/packed NT, reductions, concurrency |
+| `cpp17_check` (manual/CI) | `tests/test_cpp17.cpp` | C++17 `extern "C"` header compilation (incl. `reduce.h`) and `lib/libmat.a` linkage |
 
 #### Coverage by category
 
 | Category | Suite | Key Coverage & Representative Tests |
 |---|---|---|
-| **Mat2 GEMM & Epilogue** | `test_mat` | 14 shapes + `pad=0` AVX2 `6x16` edges (`NN/NT/TN/TT`, `C^T`, fused/in-place `D`), `alpha/beta==0` NaN guards, double-non-1 strides, `test_gemm2_same_view_degenerate`. |
-| **Mat3 Views & Batched GEMM** | `test_mat3` | `sliceMat3`/`transposeMat3`/all 6 `permuteMat3`, Mode 1/2/3 dispatch (incl. `K>KC`, `N>NC`, `slice_saturates`), `pad=0` AVX2 edges, `test_gemm3_same_view_degenerate`. |
+| **Mat2 GEMM & Epilogue** | `test_mat` | 14 shapes + `pad=0` AVX2 `6x16` edges (`NN/NT/TN/TT`, `C^T`, fused `D`), NaN guards, non-1 strides, `test_tiny_and_gemv2`, `test_gemm2_same_view_degenerate`. |
+| **Mat3 Views & Batched GEMM** | `test_mat3` | `sliceMat3`/`transposeMat3`/all 6 `permuteMat3`, Mode 1/2/3 dispatch (`K>KC`, `N>NC`, `slice_saturates`), `pad=0` AVX2 edges, `test_tiny_and_gemv3`, `test_gemm3_same_view_degenerate`. |
 | **Numerical Precision (Higham)** | `test_mat`, `test_mat3` | Multi-`pc`/`jc` (`K=405, 805`, `N=2800`), `±1e5` scale, `O(K)` positive growth, cancellation, underflow, bit-exact ints (`<= 2^24`), `1024^3` sampled checks. |
-| **Elementwise & NT Streaming** | `test_mat`, `test_mat3` | `>= 8M` misaligned/padded NT (`test_large_nt_streaming{2,3}`), wide/tall flattening (`test_ew2_wide_and_tall_flat`, `test_wide_short_inplace3`), packed batch NT (`test_large_batch_packed_nt3`), non-packed floor (`test_small_slice_nonpacked_bcast3`). |
+| **Elementwise & NT Streaming** | `test_mat`, `test_mat3` | `subtract`/`mulElem` (`test_sub_mul_elem{2,3}`), `>= 8M` NT (`test_large_nt_streaming{2,3}`), wide/tall flattening (`test_ew2_wide_and_tall_flat`, `test_wide_short_inplace3`), packed batch NT (`test_large_batch_packed_nt3`), non-packed floor (`test_small_slice_nonpacked_bcast3`). |
+| **Reductions (Full & Axis)** | `test_mat`, `test_mat3` | Full `sum`/`mean`/`max` and axis `reduceSum`/`reduceMean`/`reduceMax`/`argmax` (keepdim, NaN propagation, first-NaN tie-break, strided/tall MT) via `test_reduce{2,3}`. |
 | **Copy, Transpose & IEEE-754 Bits** | `test_mat`, `test_mat3` | `pad=0` SIMD transpose edges, `2048^2` misaligned NT transpose (`>= 4M`), `-0.0f`/qNaN/subnormal bit preservation, 8-dir & 3-D overlaps, MT in-place square transpose. |
 | **Runtime & Concurrency** | `test_mat`, `test_mat3` | Strict `MAT2_NUM_THREADS` parsing (`test_env_num_threads_parsing`), pool teardown/rebuild (`2->4->1->3->auto`), 6-thread concurrent reentrancy stress across GEMM and transpose. |
-| **Internal Invariants & C++17** | `test_internal`, `test_cpp17` | Overflow-safe `ceil_div`/`round_up`, `pad=0`/NaN-gap SIMD `pack_a`/`pack_b`, `mat2GemmAcquirePackB` stack/heap/OOM fallbacks, and C++17 `extern "C"` linkage. |
+| **Internal Invariants & C++17** | `test_internal`, `test_cpp17` | Overflow-safe `ceil_div`/`round_up`, `pad=0`/NaN-gap SIMD `pack_a`/`pack_b`, `mat2GemmAcquirePackB` fallbacks, and C++17 `extern "C"` linkage (incl. `reduce.h`). |
 
 ### Verification commands
 

@@ -25,6 +25,7 @@ A practical guide to building, linking, composing zero-copy views, and using
   - [Recipe 3 — GEMM & Fused Epilogue](#recipe-3--gemm--fused-epilogue)
   - [Recipe 4 — Elementwise Arithmetic & Custom Function Mapping](#recipe-4--elementwise-arithmetic--custom-function-mapping)
   - [Recipe 5 — Neural Network Linear + Sigmoid Layer & Multi-Head Attention](#recipe-5--neural-network-linear--sigmoid-layer--multi-head-attention)
+  - [Recipe 6 — Reductions (`reduce.h`) & Mini Backprop Pattern](#recipe-6--reductions-reduceh--mini-backprop-pattern)
 - [Runtime Thread Control & Compile-Time Tuning](#runtime-thread-control--compile-time-tuning)
   - [Thread Configuration & Precedence](#thread-configuration--precedence)
   - [Reentrancy & Concurrent Callers](#reentrancy--concurrent-callers)
@@ -72,7 +73,8 @@ cc -std=c11 -O3 -Imat/include app.c -Llib -lmat -pthread -o app
 | --- | --- |
 | `make` / `make all` | Build `bin/main` (built-in smoke benchmark from `main.c`). |
 | `make lib` | Build the static library `lib/libmat.a` from `mat/src/`. |
-| `make bench` | Build all benchmarks in `bin/benchmark/{mat2,mat3}/`. |
+| `make bench` | Build all standard benchmarks in `bin/benchmark/{mat2,mat3}/` (excludes `benchmark/compare/`). |
+| `make bench-compare` | Build and run the optional cross-library comparison benchmark `bin/benchmark/compare/bench_compare` (isolated from `make bench` and `libmat.a`). Auto-enables Apple Accelerate on macOS; standalone by default on Linux. |
 | `make test` | Build and run every test binary (`bin/test_internal`, `bin/test_mat`, `bin/test_mat3`). |
 | `make sanitize` | Build and run tests under ASan + UBSan (`-O2 -g -fsanitize=address,undefined`). |
 | `make tsan` | Build and run tests under ThreadSanitizer (`-O2 -g -fsanitize=thread`). |
@@ -82,6 +84,8 @@ cc -std=c11 -O3 -Imat/include app.c -Llib -lmat -pthread -o app
 | `make clean` | Remove `bin/`, `obj/`, and `lib/`. |
 | `JOBS=N` | Set parallel build jobs (defaults to `nproc` / `sysctl -n hw.ncpu`; skipped when `clean` is in the same invocation; `-jN` also works). |
 | `EXTRA_CFLAGS="..."` | Append extra compiler flags without overriding default `CFLAGS` (for example, `make test EXTRA_CFLAGS="-mavx2 -mfma"` or `-D` tuning macros). |
+| `COMPARE_CFLAGS` / `COMPARE_LDLIBS` | Override reference BLAS compile/link flags for `make bench-compare` without touching `libmat.a` (defaults to `-DMAT_COMPARE_ACCELERATE -DACCELERATE_NEW_LAPACK` / `-framework Accelerate` on macOS; empty on Linux). |
+| `COMPARE_ARGS="..."` | Pass CLI options to `bench_compare` (e.g. `COMPARE_ARGS="--threads 1 --only row_gemv --rounds 5"`). |
 
 ```sh
 make test JOBS=4
@@ -98,11 +102,13 @@ contention on FMA units), and can always be overridden with
 `mat2SetNumThreads()` or `MAT2_NUM_THREADS`.
 
 > **Object-directory layout:** `mat\src\mat2\` and `mat\src\mat3\` both contain
-> `utils.c`, `mul.c`, and `elementwise.c`. Compile each source directory into
-> its own `/Fo:` subdirectory (`obj\runtime\`, `obj\kernels\`, `obj\mat2\`,
-> `obj\mat3\`) before archiving `lib\mat.lib` so `mat3` objects do not
-> overwrite `mat2` objects; `/D_CRT_SECURE_NO_WARNINGS` silences MSVC `C4996`
-> warnings from `getenv`.
+> `utils.c`, `mul.c`, `elementwise.c`, and `reduce.c`. Compile each source
+> directory into its own `/Fo:` subdirectory (`obj\runtime\`, `obj\kernels\`,
+> `obj\mat2\`, `obj\mat3\`) before archiving `lib\mat.lib` so `mat3` objects do
+> not overwrite `mat2` objects; the `mat\src\mat2\*.c` and `mat\src\mat3\*.c`
+> wildcards below pick up `reduce.c` automatically (list both `reduce.c` files
+> explicitly if your build system enumerates sources by name).
+> `/D_CRT_SECURE_NO_WARNINGS` silences MSVC `C4996` warnings from `getenv`.
 
 #### 1. MSVC x64 — Default (runtime AVX2/FMA dispatch)
 
@@ -213,10 +219,10 @@ make cdb CC=gcc AR=ar     # generates compile_commands.json via Bear
 
 ### C++17 Integration
 
-All public headers (`utils.h`, `mul.h`, `elementwise.h`) and `vendor/rng/rng.h`
-already include `#ifdef __cplusplus extern "C" { #endif` guards. Include them
-directly from C++17 and back views with `std::vector<float>` or any contiguous
-storage:
+All public headers (`utils.h`, `mul.h`, `elementwise.h`, `reduce.h`) and
+`vendor/rng/rng.h` already include `#ifdef __cplusplus extern "C" { #endif`
+guards. Include them directly from C++17 and back views with
+`std::vector<float>` or any contiguous storage:
 
 ```cpp
 #include <cmath>
@@ -314,13 +320,14 @@ without allocating memory or copying elements:
 | `permuteMat3(&m, d0, d1, d2)` | `Mat3` | Arbitrary axis permutation of `{0, 1, 2}` |
 
 Because view helpers return regular `Mat2` / `Mat3` values — **not separate
-wrapper types** — every compute, fill, initialization, copy, and map function
-accepts composed views directly.
+wrapper types** — every compute, reduction, fill, initialization, copy, and map
+function accepts composed views directly.
 
 **There is no need for `mulSubMat2`, `addSubMat2`, `mapSubMat2`, or
 `fillSubMat2`.** Compose the view you want (`subMat2`, `transposeMat2`,
 `sliceMat3`, `subMat3`, `transposeMat3`, `permuteMat3`) and pass it straight
-into `mulMat2`, `gemmMat2`, `addMat2`, `addMat2InPlace`, `axpyMat2`, `mapMat2`,
+into `mulMat2`, `gemmMat2`, `addMat2`, `addMat2InPlace`, `subtractMat2`,
+`mulElemMat2`, `axpyMat2`, `sumMat2`, `reduceSumMat2`, `mapMat2`,
 `mapMat2Parallel`, `fillMat2`, `initMat2`, `initMat2Parallel`, `copyMat2`, or
 their `Mat3` counterparts. Memory outside the view is never touched.
 
@@ -636,9 +643,17 @@ int main(void) {
 
 ### Recipe 4 — Elementwise Arithmetic & Custom Function Mapping
 
-Built-in elementwise arithmetic (`addMat{2,3}`, `addMat{2,3}InPlace`,
-`axpyMat{2,3}`) uses hand-written NEON/AVX2 kernels on `col_stride == 1` views
-and supports `batch == 1` broadcast on `Mat3` inputs.
+Built-in elementwise arithmetic (`addMat{2,3}[InPlace]`,
+`subtractMat{2,3}[InPlace]`, `mulElemMat{2,3}[InPlace]`, and `axpyMat{2,3}`)
+uses hand-written NEON/AVX2 kernels on `col_stride == 1` views and supports
+`batch == 1` broadcast on `Mat3` inputs.
+
+- **Naming distinction:** `subtractMat{2,3}[InPlace]` computes elementwise
+  subtraction (`C = A - B` / `A -= B`), whereas `subMat{2,3}` in `utils.h`
+  creates a zero-copy sub-matrix or sub-tensor view.
+- **Hadamard product:** `mulElemMat{2,3}[InPlace]` computes elementwise
+  multiplication (`C = A * B` / `A *= B`), distinct from matrix multiplication
+  (`mulMat{2,3}`).
 
 Custom unary transforms use `mapMat{2,3}` (sequential, safe for stateful `ctx`)
 and `mapMat{2,3}Parallel` (parallel above `MAT2_MAP_THREAD_MIN_WORK` = 64K
@@ -686,17 +701,21 @@ static float clamp_fn(float x, void *ctx) {
 
 int main(void) {
   float a0_buf[4] = {-2.0f, 0.0f, 1.0f, 3.0f};
-  float b0_buf[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float b0_buf[4] = {1.0f, 2.0f, 3.0f, 4.0f};
   float z0_buf[4];
 
   Mat2 a0 = {2, 2, 2, 1, a0_buf};
   Mat2 b0 = {2, 2, 2, 1, b0_buf};
   Mat2 z0 = {2, 2, 2, 1, z0_buf};
 
-  // 1) Elementwise arithmetic
-  addMat2(&z0, &a0, &b0);      // z0 = a0 + b0
-  addMat2InPlace(&z0, &b0);    // z0 += b0
-  axpyMat2(&z0, -0.5f, &a0);   // z0 += -0.5 * a0
+  // 1) Elementwise arithmetic (add, subtract, Hadamard product, axpy)
+  addMat2(&z0, &a0, &b0);        // z0 = a0 + b0
+  addMat2InPlace(&z0, &b0);      // z0 += b0
+  subtractMat2(&z0, &a0, &b0);   // z0 = a0 - b0  (subMat2 is sub-view)
+  subtractMat2InPlace(&z0, &b0); // z0 -= b0
+  mulElemMat2(&z0, &a0, &b0);    // z0 = a0 * b0  (Hadamard product)
+  mulElemMat2InPlace(&z0, &b0);  // z0 *= b0
+  axpyMat2(&z0, -0.5f, &a0);     // z0 += -0.5 * a0
 
   // 2) Out-of-place sigmoid: z0 = sigmoid(a0), preserving a0 unmodified
   mapMat2(&z0, &a0, sigmoid_fn, NULL);
@@ -718,6 +737,8 @@ int main(void) {
   Mat3 D3 = {3, 2, 2, 4, 2, 1, d3_buf};
 
   mapMat3Parallel(&D3, &S1, sigmoid_fn, NULL); // broadcast slice 0 across 3 batches
+  subtractMat3InPlace(&D3, &S1);               // D3[b] -= S1[0]
+  mulElemMat3InPlace(&D3, &S1);                // D3[b] *= S1[0]
   axpyMat3(&D3, 0.1f, &S1);                    // D3[b] += 0.1 * S1[0]
   return 0;
 }
@@ -831,6 +852,125 @@ int main(void) {
 }
 ```
 
+### Recipe 6 — Reductions (`reduce.h`) & Mini Backprop Pattern
+
+`reduce.h` provides full-view scalar reductions (`sumMat{2,3}`, `meanMat{2,3}`,
+`maxMat{2,3}`) and strict-`keepdim` axis reductions (`reduceSumMat{2,3}`,
+`reduceMeanMat{2,3}`, `reduceMaxMat{2,3}`, `argmaxMat{2,3}`):
+
+- **Double-precision accumulation:** `sum*`, `mean*`, `reduceSum*`, and
+  `reduceMean*` accumulate in `double` for numerical stability and return `0.0f`
+  on empty reduced dimensions.
+- **Strict `keepdim` output shapes:** `Mat2` reduces `axis == 0` (rows) to
+  `1 x cols` and `axis == 1` (cols) to `rows x 1`; `Mat3` reduces `axis == 0/1/2`
+  to `1 x M x N`, `B x 1 x N`, and `B x M x 1`. `dst` must not overlap `src`.
+- **Max & argmax semantics:** require a non-empty reduced dimension, propagate
+  `NaN`, and break `argmax` ties toward the smallest index (or the first `NaN`
+  if present).
+
+The example below combines zero-copy views (`subMat2`, `transposeMat2`) with
+`subtractMat2`, `mulElemMat2`, `reduceSumMat2`, `reduceMaxMat2`, `argmaxMat2`,
+and `meanMat2` in a single mini-batch inference + MSE loss + backprop step:
+
+```c
+#include <assert.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "elementwise.h"
+#include "mul.h"
+#include "reduce.h"
+#include "utils.h"
+
+static float sigmoid_fn(float x, void *ctx) {
+  (void)ctx;
+  return 1.0f / (1.0f + expf(-x));
+}
+
+static float sigmoid_grad_fn(float p, void *ctx) {
+  (void)ctx;
+  return p * (1.0f - p);
+}
+
+int main(void) {
+  // Backing dataset (6 samples x 3 features); slice a 4-sample mini-batch
+  // with zero copies via subMat2.
+  float all_x[6 * 3] = {
+      0.0f,  0.0f,  0.0f,  // row 0 (outside mini-batch)
+      1.0f,  0.5f,  -1.0f, // batch sample 0
+      -1.0f, 1.0f,  0.5f,  // batch sample 1
+      0.5f,  -0.5f, 1.0f,  // batch sample 2
+      -0.5f, -1.0f, 0.5f,  // batch sample 3
+      0.0f,  0.0f,  0.0f,  // row 5 (outside mini-batch)
+  };
+  Mat2 AllX = {6, 3, 3, 1, all_x};
+  Mat2 X = subMat2(&AllX, 1, 0, 4, 3); // B = 4, Din = 3 (zero-copy)
+
+  // Layer weights W (3 x 2), bias (1 x 2), and one-hot targets (4 x 2)
+  float w_buf[3 * 2] = {0.8f, -0.5f, -0.4f, 0.7f, 0.3f, 0.6f};
+  float bias_buf[1 * 2] = {0.1f, -0.1f};
+  float target_buf[4 * 2] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f};
+  Mat2 W = {3, 2, 2, 1, w_buf};
+  Mat2 Bias = {1, 2, 2, 1, bias_buf};
+  Mat2 Target = {4, 2, 2, 1, target_buf};
+
+  // Scratch buffers for forward pass, inference, and gradients
+  float z_buf[4 * 2], pred_buf[4 * 2], err_buf[4 * 2], sq_err_buf[4 * 2];
+  float act_grad_buf[4 * 2], dz_buf[4 * 2], row_max_buf[4 * 1];
+  float dw_buf[3 * 2], dbias_buf[1 * 2];
+  uint32_t pred_class[4];
+
+  Mat2 Z = {4, 2, 2, 1, z_buf};
+  Mat2 Pred = {4, 2, 2, 1, pred_buf};
+  Mat2 Err = {4, 2, 2, 1, err_buf};
+  Mat2 SqErr = {4, 2, 2, 1, sq_err_buf};
+  Mat2 ActGrad = {4, 2, 2, 1, act_grad_buf};
+  Mat2 dZ = {4, 2, 2, 1, dz_buf};
+  Mat2 RowMax = {4, 1, 1, 1, row_max_buf}; // keepdim for axis == 1
+  Mat2 dW = {3, 2, 2, 1, dw_buf};
+  Mat2 dBias = {1, 2, 2, 1, dbias_buf};    // keepdim for axis == 0
+
+  // 1) Forward pass: Z = X * W + bias (per-row zero-copy view), Pred = sigmoid(Z)
+  mulMat2(&Z, &X, &W);
+  for (uint32_t i = 0; i < Z.rows; ++i) {
+    Mat2 z_row = subMat2(&Z, i, 0, 1, Z.cols);
+    addMat2InPlace(&z_row, &Bias);
+  }
+  mapMat2(&Pred, &Z, sigmoid_fn, NULL);
+
+  // 2) Classification inference along axis == 1 (top confidence & class per sample)
+  reduceMaxMat2(&RowMax, &Pred, 1);
+  argmaxMat2(pred_class, &Pred, 1);
+
+  // 3) Prediction error & scalar MSE loss
+  subtractMat2(&Err, &Pred, &Target); // Err = Pred - Target
+  mulElemMat2(&SqErr, &Err, &Err);    // SqErr = Err * Err (Hadamard)
+  float mse = meanMat2(&SqErr);       // double-precision mean over all elements
+
+  // 4) Backprop: dZ = Err * sigmoid'(Z), dBias = sum(dZ, axis=0), dW = scale * X^T * dZ
+  mapMat2(&ActGrad, &Pred, sigmoid_grad_fn, NULL);
+  mulElemMat2(&dZ, &Err, &ActGrad);   // Hadamard gradient multiply
+  reduceSumMat2(&dBias, &dZ, 0);      // sum across batch rows -> 1 x 2
+
+  const float scale = 2.0f / (float)(Pred.rows * Pred.cols);
+  Mat2 X_T = transposeMat2(&X);       // 3 x 4 zero-copy transpose of subMat2 view
+  gemmMat2(&dW, &X_T, &dZ, scale, NULL, 0.0f);
+
+  // 5) SGD parameter step
+  const float lr = 0.1f;
+  axpyMat2(&W, -lr, &dW);
+  axpyMat2(&Bias, -lr * scale, &dBias);
+
+  assert(mse >= 0.0f);
+  assert(row_max_buf[0] == pred_buf[pred_class[0]]);
+  printf("MSE = %.4f, sample 0: class=%u (prob=%.3f)\n", (double)mse,
+         pred_class[0], (double)row_max_buf[0]);
+  return 0;
+}
+```
+
 ---
 
 ## Runtime Thread Control & Compile-Time Tuning
@@ -898,8 +1038,10 @@ overridden with `-D` flags when building `libmat.a`:
 | `MATMUL_THREAD_MIN_WORK` | `1u << 19` (524,288 MACs) | `mat/src/kernels/gemm_kernel.h` | Minimum `M * N * K` work to parallelize GEMM compute. |
 | `MATMUL_EPILOGUE_THREAD_MIN_WORK` | `1u << 19` (524,288 elems) | `mat/src/kernels/gemm_kernel.h` | Minimum elements to parallelize standalone clear/scale epilogues. |
 | `MATMUL_PACKB_THREAD_MIN_WORK` | `1u << 16` (65,536 elems) | `mat/src/kernels/gemm_kernel.h` | Minimum `kc * nc` elements to parallelize `packB`. |
+| `MATMUL_TINY_MAX_WORK` | `4096u` | `mat/src/kernels/gemm_kernel.h` | Maximum `M * N * K` work routed to the pack-free Tiny GEMM fast path (`M > 1 && N > 1`). |
+| `MATMUL_GEMV_THREAD_MIN_WORK` | `1u << 19` (524,288 MACs) | `mat/src/kernels/gemm_kernel.h` | Minimum work to parallelize pack-free Row-GEMV (`M == 1`), Col-GEMV (`N == 1`), and batched `Mat3` GEMV paths. |
 | `MAT3_INTRA_SLICE_MIN_WORK` | `1ULL << 27` (~134M MACs) | `mat/src/mat3/mul.c` | Per-slice work threshold to switch `mulMat3`/`gemmMat3` to intra-slice threading. |
-| `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `1u << 19` (524,288 elems) | `mat/src/kernels/ew_kernel.h` | Minimum elements to parallelize `add*`, `axpy*`, `fill*`, and disjoint `copy*`. |
+| `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `1u << 19` (524,288 elems) | `mat/src/kernels/ew_kernel.h` | Minimum elements to parallelize `add*`, `subtract*`, `mulElem*`, `axpy*`, `fill*`, disjoint `copy*`, and reductions. |
 | `MAT2_INIT_THREAD_MIN_WORK` | `1u << 16` (65,536 elems) | `mat/src/kernels/ew_kernel.h` | Minimum elements to parallelize `initMat2Parallel` / `initMat3Parallel`. |
 | `MAT2_MAP_THREAD_MIN_WORK` | `1u << 16` (65,536 elems) | `mat/src/kernels/ew_kernel.h` | Minimum elements to parallelize `mapMat2Parallel` / `mapMat3Parallel`. |
 | `MAT2_MAX_THREADS` | `16` | `mat/src/runtime/parallel.c` | Hard upper bound on thread pool size. |
@@ -907,18 +1049,21 @@ overridden with `-D` flags when building `libmat.a`:
 | `MAT2_CACHELINE` | `128` (ARM64) / `64` (other) | `mat/src/runtime/parallel.c` | Cache-line alignment for pool atomics to avoid false sharing. |
 | `MAT2_FORCE_RUNTIME_AVX2` | *(unset)* | `mat/src/internal.h` | Keeps runtime-dispatch symbol names when building only `gemm_avx2.c`/`ew_avx2.c` with `/arch:AVX2` on MSVC. |
 
-Example custom rebuild (include `-D_POSIX_C_SOURCE=200809L` on Linux):
+Example custom rebuild using `EXTRA_CFLAGS` (appends to default `CFLAGS` and
+preserves platform flags such as Linux's `-D_POSIX_C_SOURCE=200809L`):
 
 ```sh
 make clean
-make lib CFLAGS='-std=c11 -O3 -Wall -Wextra -Wpedantic -pthread \
-  -Imat/include -Imat/src -Ivendor/rng -Ivendor/timer \
-  -DMATMUL_KC=256u -DMAT2_MAX_THREADS=8 -DMAT2_MAP_THREAD_MIN_WORK=32768u'
+make lib EXTRA_CFLAGS="-DMATMUL_KC=256u -DMATMUL_TINY_MAX_WORK=8192u \
+  -DMATMUL_GEMV_THREAD_MIN_WORK=262144u -DMAT2_MAX_THREADS=8 \
+  -DMAT2_MAP_THREAD_MIN_WORK=32768u"
 ```
 
 ---
 
 ## Running Benchmarks
+
+Standard standalone benchmarks (`make bench` excludes `benchmark/compare/`):
 
 ```sh
 make bench
@@ -927,6 +1072,33 @@ bin/benchmark/mat2/bench_elementwise 4096 5    # [n] [iters]
 bin/benchmark/mat3/bench_mul 5                 # [iters]
 bin/benchmark/mat3/bench_elementwise 64 512 5  # [batch] [n] [iters]
 ```
+
+Optional cross-library comparison benchmark (`make bench-compare`) builds
+`bin/benchmark/compare/bench_compare` against `lib/libmat.a` without linking
+any external BLAS library into `libmat.a`. Supported `COMPARE_ARGS` flags:
+`--threads <n|auto|all>`, `--rounds <n>`, `--min-ms <ms>`, and
+`--only <all|square|tiny|row_gemv|col_gemv|skinny>`.
+
+```sh
+# macOS: auto-enables Apple Accelerate (-framework Accelerate)
+make bench-compare
+make bench-compare COMPARE_ARGS="--threads 1 --only row_gemv --rounds 5"
+
+# Linux: compare against OpenBLAS (runs standalone libmat-only if unset)
+make bench-compare \
+  COMPARE_CFLAGS="-DMAT_COMPARE_OPENBLAS" \
+  COMPARE_LDLIBS="-lopenblas" \
+  COMPARE_ARGS="--threads 1 --only square --rounds 5"
+
+# macOS: override with Homebrew OpenBLAS (or pass empty flags for standalone)
+make bench-compare \
+  COMPARE_CFLAGS="-DMAT_COMPARE_OPENBLAS -I/opt/homebrew/opt/openblas/include" \
+  COMPARE_LDLIBS="-L/opt/homebrew/opt/openblas/lib -lopenblas"
+```
+
+> When switching `COMPARE_CFLAGS`/`COMPARE_LDLIBS` on an already-built binary,
+> remove `bin/benchmark/compare/bench_compare` first (or pass `-B` to `make`)
+> so `bench_compare` relinks with the new backend.
 
 See [Benchmarks.md](Benchmarks.md) for detailed methodology and results.
 
