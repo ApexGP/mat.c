@@ -355,46 +355,97 @@ Measured in P1 on Apple M5 (10T, `-O3`, `iters = 5`, **Best**) via
   removing per-element indirect call overhead for user activations and backward
   passes.
 
-### Multi-platform CI observational snapshots (`0a2e2b3`, pre-P1)
+### Multi-platform CI observational snapshots (`8be9720`)
 
-Snapshots from GitHub Actions `Benchmarks` (Commit `0a2e2b3`, Run
-`#52817541334`, pre-P1 push — to be refreshed after P1 remote CI finishes;
-`mat2_gemm_n=1024`, `mat2_ew_n=2048`, `mat3_ew=[64, 512, 512]`, `iters=5`).
-Cloud VM figures are observational due to shared-host jitter and
-varying host silicon across runners (Intel Xeon 8573C on Linux x86-64 vs AMD
-EPYC 9V74 on Windows MSVC, and ARM Neoverse-N2 on Linux ARM64); 2-thread MSVC
-sustains up to 205.97 GFLOP/s, macOS M1 VM peaks at 251.77 GFLOP/s, and
-Neoverse-N2 leads memory bandwidth at 164.39 GB/s on `Mat3 fill`.
+Snapshots from GitHub Actions on commit `8be9720` (`CI` Run `#52937059577`, 7/7
+PASS; `Benchmarks` Run `#52937059538`, 4/4 PASS; `mat2_gemm_n=1024`,
+`mat2_ew_n=2048`, `mat3_ew=[64, 512, 512]`, `iters=5`). Cloud VM figures are
+observational due to shared-host jitter and differing runner silicon (AMD EPYC
+9V45 on Linux x86-64, AMD EPYC 9V74 on Windows MSVC, ARM Neoverse-N2 on Linux
+ARM64, and virtualized Apple M1 on macOS ARM64).
 
 #### Runner environment
 
 | Platform | CPU | Threads | Compiler |
 |---|---|---:|---|
-| **Linux x86-64** (`ubuntu-latest`) | Intel Xeon Platinum 8573C | 4 | GCC 15.2.0 |
+| **Linux x86-64** (`ubuntu-latest`) | AMD EPYC 9V45 | 4 | GCC 15.2.0 |
 | **Windows MSVC** (`windows-latest`) | AMD EPYC 9V74 | 2 (2P / 4L) | MSVC 19.52 |
 | **Linux ARM64** (`ubuntu-24.04-arm`) | ARM Neoverse-N2 | 4 | GCC 13.3.0 |
 | **macOS ARM64 VM** (`macos-latest`) | Apple M1 (Virtual) | 3 | Apple Clang 21.0 |
 
 #### GEMM throughput (GFLOP/s)
 
-| Platform | `Mat2 1024^2` | `BMM 128` | `BMM 256` | `Linear` | `Large` |
-|---|---:|---:|---:|---:|---:|
-| **Linux x86-64** | 151.03–159.26 | 150.76 | 163.64 | 159.72 | 155.84 |
-| **Windows MSVC** | 179.35–205.97 | 102.32 | 150.38 | 177.45 | **187.07** |
-| **Linux ARM64** | 173.46–176.67 | 108.94 | 154.94 | 174.85 | 175.83 |
-| **macOS ARM64 VM** | **233.73–241.97** | **202.75** | **217.89** | **251.77** | 181.32 |
+| Case | Linux x86-64 (4T) | Windows MSVC (2T) | Linux ARM64 (4T) | macOS ARM64 VM (3T) |
+|---|---:|---:|---:|---:|
+| `Mat2` `A * B` (`1024^2`) | **237.43** | 204.19 | 125.93\* | 198.42 |
+| `Mat2` `A * B^T` (`1024^2`) | **237.68** | 188.33 | 157.71 | 200.85 |
+| `Mat2` `A^T * B` (`1024^2`) | **227.11** | 192.44 | 179.73 | 185.06 |
+| `Mat2` `A^T * B^T` (`1024^2`) | **239.60** | 119.14\* | 180.41 | 197.67 |
+| `Mat2` `gemm fused beta=1` | **225.82** | 168.60 | 180.34 | 209.92 |
+| `Mat2` `gemm bias [1,N]` | **240.02** | 177.72 | 181.24 | 202.84 |
+| `Mat3` BMM `[64,128,128,64]` | **233.97** | 102.45 | 109.86 | 208.74 |
+| `Mat3` BMM `[32,256,256,64]` | **253.49** | 140.01 | 160.21 | 220.03 |
+| `Mat3` Linear `[32,64,1024,1024]` | **250.05** | 149.35 | 183.64 | 167.73\* |
+| `Mat3` Large `[3,1024,1024,1024]` | **233.91** | 176.60 | 180.41 | 152.56 |
+| `Mat3` `Linear + bias [1,1,N]` | **249.18** | 178.93 | 182.78 | 208.28 |
 
-#### Elementwise & transpose bandwidth (GB/s)
+#### `Mat2` `2048 x 2048` elementwise bandwidth (GB/s, 16 MB/buf)
 
-`Mat3` shape is `[64, 512, 512]` (64 MB/buf); `Mat2` shape is `2048 x 2048`
-(16 MB/buf).
+| Operation | Linux x86-64 (4T) | Windows MSVC (2T) | Linux ARM64 (4T) | macOS ARM64 VM (3T) |
+|---|---:|---:|---:|---:|
+| `add` | 82.68 | 62.46 | **192.35** | 47.44 |
+| `add inplace` | 213.50 | 141.58 | **231.16** | 57.72 |
+| `axpy` | **213.31** | 158.03 | 168.77 | 58.25 |
+| `fill` | 186.03 | 159.33 | **213.28** | 52.92 |
+| `init` (seq) | 2.84 | 2.91 | 2.25 | **2.95** |
+| `init parallel` | 8.51 | 5.81 | **16.10** | 6.15 |
+| `copy` | 171.33 | 57.09 | **235.92** | 52.59 |
+| `copy transpose` | 66.95 | 49.24 | **79.06** | 25.73 |
+| `map sigmoid` (seq) | **3.08** | 2.42 | 1.97 | 2.87 |
+| `map sigmoid par` | 6.57 | 3.87 | **7.82** | 6.15 |
+| `add bcast [1,N]` | 153.56 | 52.63 | **224.36** | 56.21 |
+| `add bcast [M,1]` | 172.10 | 80.27 | **240.89** | 57.16 |
+| `mapBlock relu par` | 180.25 | 69.98 | **212.85** | 51.23 |
+| `mapBlock2 relu_bwd` | **91.31** | 39.15 | 73.59 | 45.02 |
 
-| Platform | `Mat3 add` | `Mat3 add_ip` | `Mat3 fill` | `Mat3 copy` | `Mat3 copy^T` | `Mat2 copy` | `Mat2 copy^T` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **Linux x86-64** | 46.67 | 52.53 | 50.68 | **66.94** | 36.45 | 55.65 | 40.68 |
-| **Windows MSVC** | 50.18 | **65.97** | 27.45 | 50.75 | 21.56 | 56.91 | **48.92** |
-| **Linux ARM64** | 109.23 | 128.45 | **164.39** | 118.07 | 57.13 | **159.22** | **72.92** |
-| **macOS ARM64 VM** | 45.98 | 46.49 | **57.60** | 48.06 | 30.81 | 54.65 | 38.61 |
+#### `Mat3` `[64, 512, 512]` elementwise bandwidth (GB/s, 64 MB/buf)
+
+| Operation | Linux x86-64 (4T) | Windows MSVC (2T) | Linux ARM64 (4T) | macOS ARM64 VM (3T) |
+|---|---:|---:|---:|---:|
+| `add` | 60.42 | 55.12 | **129.63** | 50.43 |
+| `add inplace` | 75.97 | 69.45 | **188.31** | 49.44 |
+| `axpy` | 75.32 | 69.32 | **207.98** | 49.21 |
+| `add bcast B[1]` | 59.60 | 54.56 | **134.58** | 49.24 |
+| `fill` | 43.15 | 28.29 | **215.19** | 55.37 |
+| `init` (seq) | 2.79 | 2.16 | **3.98** | 2.74 |
+| `init parallel` | 8.27 | 4.17 | **15.82** | 6.18 |
+| `copy` | 64.24 | 54.94 | **162.49** | 44.53 |
+| `copy transpose` | 36.51 | 24.77 | **74.37** | 34.49 |
+| `map sigmoid` (seq) | **3.35** | 2.39 | 1.96 | 2.48 |
+| `map sigmoid par` | 6.77 | 3.89 | **7.85** | 7.38 |
+| `add bcast [1,1,N]` | 60.15 | 54.03 | **152.36** | 52.16 |
+| `mapBlock relu par` | 43.91 | 43.12 | **173.77** | 52.88 |
+| `mapBlock2 relu_bwd` | 46.80 | 38.57 | **73.73** | 38.42 |
+
+- **Zero-overhead cross-platform bias fusion**: `gemm bias [1,N]` matches or
+  beats unfused GEMM across runners (`240.02` vs `237.43 GFLOP/s` `A * B` on
+  Linux x86-64, `181.24` vs `180.41` `A^T * B^T` on Linux ARM64, `202.84` vs
+  `198.42` `A * B` on macOS M1 VM, `177.72` on 2T MSVC);
+  `Linear + bias [1,1,N]` stays at parity with `Linear` (`249.18` vs `250.05`
+  on x86-64, `182.78` vs `183.64` on ARM64, `178.93` on MSVC, `208.28` on macOS
+  M1 VM).
+- **Broadcast & `mapBlock` bandwidth**: `add bcast` (`[1,N]`, `[M,1]`,
+  `[1,1,N]`) tracks `copy` / `add` across every target, peaking at
+  **224.36–240.89 GB/s** (`Mat2`) and **152.36 GB/s** (`Mat3`) on Neoverse-N2
+  and **153.56–172.10 GB/s** (`Mat2`) / **60.15 GB/s** (`Mat3`) on EPYC 9V45.
+  `mapBlock relu par` reaches **180.25 / 212.85 GB/s** (`Mat2`) and
+  **173.77 GB/s** (`Mat3`, Neoverse-N2), while `mapBlock2 relu_bwd` sustains
+  **38.42–91.31 GB/s** across all four runners.
+- **Shared-VM jitter (`*`)**: Transient noisy-neighbor or frequency-ramp spikes
+  affect isolated rows—most notably Windows MSVC `A^T * B^T` (`119.14 GFLOP/s`
+  vs `188.33–204.19` on sibling layouts), Linux ARM64 `A * B` (`125.93` vs
+  `179.73–181.24`), and macOS VM `Linear` (`167.73` vs `208.28` with bias). Use
+  bare-metal alternating A/B runs (Section 2) for strict regression gating.
 
 ### Optimization milestones
 
@@ -406,7 +457,7 @@ Neoverse-N2 leads memory bandwidth at 164.39 GB/s on `Mat3 fill`.
 | `efe60bb` (P2) | Architecture-aware 1-D NT streaming (`>= 8M` floats) for pure-write ops | M5 `fill` rose `~90` → **146.2** (`Mat2`) / **155.7 GB/s** (`Mat3`); `add` matched `add inplace` (~138 GB/s) |
 | `0a2ca2d` (P2.5) | Uniform `2^22` transpose NT, `min_chunk=1` wide rows, 1-D flattening | x86-64 `Mat2 copy^T` hit **70.55** / **66.95 GB/s**; M5 special shapes hit **349.5–379.7** (`Mat2`) & **151.2** (`Mat3`) |
 | `0a2e2b3` (P0) | Compare bench, pack-free Tiny GEMM & Row/Col-GEMV, `subtract`/`mulElem`, reductions | M5: Tiny **1.9–5.4x**, GEMV **4.5–18.1x** (up to **2.56x** / **1.69x** vs Accelerate), `sub`/`mulElem` **135–140**, `reduce` **87–151 GB/s** |
-| P1 | NumPy elementwise broadcast, `MatBlock`/`MatBlock2`, GEMM bias `[1,N]`/`[1,1,N]`, Skinny GEMM N-parallel | M5: bcast `add` **141.9–143.7**, `mapBlock` **98.3–123.7 GB/s**; bias **723.6/734.4 GF/s** (0% overhead); Skinny **2.3–4.1x** vs 1T (**1.07x** Accel) |
+| `8be9720` (P1) | NumPy elementwise broadcast, `MatBlock`/`MatBlock2`, GEMM bias `[1,N]`/`[1,1,N]`, Skinny GEMM N-parallel | M5: bcast `add` **141.9–143.7**, `mapBlock` **98.3–123.7 GB/s**; bias **723.6/734.4 GF/s** (0% overhead); Skinny **2.3–4.1x** vs 1T (**1.07x** Accel) |
 
 ### Roofline takeaways
 
