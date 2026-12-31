@@ -29,6 +29,19 @@ static float sigmoid_fn(float x, void *ctx) {
   return 1.0f / (1.0f + expf(-x));
 }
 
+static void relu_block_fn(float *dst, const float *src, uint32_t n, void *ctx) {
+  (void)ctx;
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = src[i] > 0.0f ? src[i] : 0.0f;
+}
+
+static void relu_bwd_block2_fn(float *dst, const float *a, const float *b,
+                               uint32_t n, void *ctx) {
+  (void)ctx;
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = b[i] > 0.0f ? a[i] : 0.0f;
+}
+
 int main(int argc, char **argv) {
   uint32_t B = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 10) : 64;
   uint32_t n = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 10) : 512;
@@ -38,19 +51,22 @@ int main(int argc, char **argv) {
   float *a = (float *)malloc(elems * sizeof(float));
   float *b = (float *)malloc(elems * sizeof(float));
   float *b1 = (float *)malloc((size_t)n * n * sizeof(float));
+  float *b_row = (float *)malloc((size_t)n * sizeof(float));
   float *c = (float *)malloc(elems * sizeof(float));
-  if (!a || !b || !b1 || !c)
+  if (!a || !b || !b1 || !b_row || !c)
     return 1;
 
   Rng rng = {0};
   Mat3 A = {B, n, n, n * n, n, 1, a};
   Mat3 Bm = {B, n, n, n * n, n, 1, b};
   Mat3 B1 = {1, n, n, n * n, n, 1, b1};
+  Mat3 BRow = {1, 1, n, n, n, 1, b_row};
   Mat3 C = {B, n, n, n * n, n, 1, c};
   Mat3 AT = transposeMat3(&A);
   initMat3(&A, rng_init3, &rng);
   initMat3(&Bm, rng_init3, &rng);
   initMat3(&B1, rng_init3, &rng);
+  initMat3(&BRow, rng_init3, &rng);
 
 #define RUN_EW(name, bytes_per_elem, expr)                                     \
   do {                                                                         \
@@ -80,12 +96,18 @@ int main(int argc, char **argv) {
   RUN_EW("copy transpose", 8, copyMat3(&C, &AT));
   RUN_EW("map sigmoid", 8, mapMat3(&C, &A, sigmoid_fn, NULL));
   RUN_EW("map sigmoid par", 8, mapMat3Parallel(&C, &A, sigmoid_fn, NULL));
+  RUN_EW("add bcast [1,1,N]", 8, addMat3(&C, &A, &BRow));
+  RUN_EW("mapBlock relu par", 8,
+         mapBlockMat3Parallel(&C, &A, relu_block_fn, NULL));
+  RUN_EW("mapBlock2 relu_bwd", 12,
+         mapBlock2Mat3Parallel(&C, &A, &Bm, relu_bwd_block2_fn, NULL));
 
 #undef RUN_EW
 
   free(a);
   free(b);
   free(b1);
+  free(b_row);
   free(c);
   return 0;
 }

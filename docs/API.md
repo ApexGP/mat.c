@@ -20,7 +20,7 @@ Authoritative reference for all public types, functions, runtime controls, optio
 ### 1.1 Non-Owning Views, Memory Management, and Language Compatibility
 
 - **Non-owning views**: `Mat2` and `Mat3` are lightweight descriptors containing dimensions, element strides, and a raw `float *data` pointer. The library never allocates or frees backing matrix buffers; callers own all memory lifetime, alignment, and initialization.
-- **Standard & C++ compatibility**: The library is written in ISO **C11** (`-std=c11`). All four public headers (`mat/include/utils.h`, `mat/include/mul.h`, `mat/include/elementwise.h`, `mat/include/reduce.h`) — exposing **56** public functions in `libmat.a` (`20` in `utils.h`, `4` in `mul.h`, `18` in `elementwise.h`, `14` in `reduce.h`) — and `vendor/rng/rng.h` wrap declarations in `#ifdef __cplusplus extern "C" { ... } #endif`, so they can be included directly from C++ translation units. `vendor/timer/timer.h` provides a header-only `static inline` function compatible with both C11 and C++.
+- **Standard & C++ compatibility**: The library is written in ISO **C11** (`-std=c11`). All four public headers (`mat/include/utils.h`, `mat/include/mul.h`, `mat/include/elementwise.h`, `mat/include/reduce.h`) — exposing **64** public functions in `libmat.a` (`20` in `utils.h`, `4` in `mul.h`, `26` in `elementwise.h`, `14` in `reduce.h`) and **7** public typedefs (`Mat2`, `Mat3`, `Mat2InitFn`, `Mat3InitFn`, `MatMapFn`, `MatBlockFn`, `MatBlock2Fn`) — and `vendor/rng/rng.h` wrap declarations in `#ifdef __cplusplus extern "C" { ... } #endif`, so they can be included directly from C++ translation units. `vendor/timer/timer.h` provides a header-only `static inline` function compatible with both C11 and C++.
 - **Header dependencies**: `mul.h`, `elementwise.h`, and `reduce.h` all `#include "utils.h"`. Public headers never include private headers under `mat/src/`, and `libmat.a` has zero `<math.h>` (`-lm`) dependency.
 - **View interoperability**: Zero-copy view constructors (`transposeMat2`, `subMat2`, `sliceMat3`, `transposeMat3`, `permuteMat3`, `subMat3`) return plain `Mat2` or `Mat3` structs that are first-class inputs and outputs for **every** library function.
 
@@ -56,8 +56,8 @@ Every writable output view (`dst`, `m`, `C`, in-place `A`, in-place `Y`) **must 
 
 Any view with at least one zero extent (`rows == 0 || cols == 0` for `Mat2`; `batch == 0 || rows == 0 || cols == 0` for `Mat3`) represents an empty matrix/tensor:
 
-- Data operations (`copyMat*`, `copySubMat*`, `fillMat*`, `initMat*`, `addMat*`, `subtractMat*`, `mulElemMat*`, `axpyMat*`, `mapMat*`, and `mulMat*`/`gemmMat*` when output `C` has a zero extent) return immediately as a **safe no-op** without dereferencing `data` (`data == NULL` is safe).
-- Callbacks (`Mat2InitFn`, `Mat3InitFn`, `MatMapFn`) are invoked **0 times**.
+- Data operations (`copyMat*`, `copySubMat*`, `fillMat*`, `initMat*`, `addMat*`, `subtractMat*`, `mulElemMat*`, `axpyMat*`, `mapMat*`, `mapBlockMat*`, `mapBlock2Mat*`, and `mulMat*`/`gemmMat*` when output `C` has a zero extent) return immediately as a **safe no-op** without dereferencing `data` (`data == NULL` is safe).
+- Callbacks (`Mat2InitFn`, `Mat3InitFn`, `MatMapFn`, `MatBlockFn`, `MatBlock2Fn`) are invoked **0 times**.
 - `subMat2` / `subMat3` skip pointer arithmetic whenever any requested output extent is `0`, preserving `m->data` verbatim (safe even when `m->data == NULL` or offsets equal parent bounds).
 - In `mulMat*` / `gemmMat*`, if output `C` is non-empty (`M > 0 && N > 0`, and `batch > 0` for `Mat3`) while the inner dimension `K == 0`, the call follows the `alpha == 0.0f` path: `A` and `B` are not read, and `C` is set to `beta * D` (or `+0.0f` if `beta == 0.0f || D == NULL`).
 - In `reduce.h`:
@@ -68,7 +68,7 @@ Any view with at least one zero extent (`rows == 0 || cols == 0` for `Mat2`; `ba
 
 ### 1.5 Debug `assert` vs Release (`-DNDEBUG`) Behavior
 
-All preconditions (non-`NULL` struct/callback pointers, matching shapes, valid `batch == 1` broadcast dimensions, in-bounds sub-view coordinates, valid axis permutations, valid reduction `axis` and non-empty reduced extents for `max`/`argmax`) are enforced via standard `<assert.h>` in debug builds (when `NDEBUG` is not defined).
+All preconditions (non-`NULL` struct/callback pointers, matching shapes, valid broadcast dimensions, in-bounds sub-view coordinates, valid axis permutations, valid reduction `axis` and non-empty reduced extents for `max`/`argmax`) are enforced via standard `<assert.h>` in debug builds (when `NDEBUG` is not defined).
 
 When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two categories:
 
@@ -77,20 +77,20 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
 | **Defensively guarded** | `subMat2`, `subMat3` | Returns an empty zero-dimension view with `data == NULL` (`0` strides if `m == NULL`; preserves `m`'s strides if out-of-bounds). |
 | **Defensively guarded** | `copyMat2`, `copyMat3`, `copySubMat2`, `copySubMat3` | Returns immediately without writing if pointers are `NULL`, ranges/shapes are out-of-bounds, non-empty `data == NULL`, or snapshot temporary allocation fails / overflows `size_t`. |
 | **Defensively guarded** | `permuteMat3` | Returns `*m` unchanged if `(d0, d1, d2)` is not a valid permutation of `{0, 1, 2}` (`m` must still be non-`NULL`). |
-| **Precondition-unchecked** | `printMat*`, `transposeMat*`, `sliceMat3`, `fillMat*`, `initMat*`, `mulMat*`, `gemmMat*`, `addMat*`, `subtractMat*`, `mulElemMat*`, `axpyMat*`, `mapMat*`, `sumMat*`, `meanMat*`, `maxMat*`, `reduceSumMat*`, `reduceMeanMat*`, `reduceMaxMat*`, `argmaxMat*` | Relies on caller-upheld preconditions; violating them under `-DNDEBUG` is undefined behavior. |
+| **Precondition-unchecked** | `printMat*`, `transposeMat*`, `sliceMat3`, `fillMat*`, `initMat*`, `mulMat*`, `gemmMat*`, `addMat*`, `subtractMat*`, `mulElemMat*`, `axpyMat*`, `mapMat*`, `mapBlockMat*`, `mapBlock2Mat*`, `sumMat*`, `meanMat*`, `maxMat*`, `reduceSumMat*`, `reduceMeanMat*`, `reduceMaxMat*`, `argmaxMat*` | Relies on caller-upheld preconditions; violating them under `-DNDEBUG` is undefined behavior. |
 
 ### 1.6 IEEE-754 Floating-Point Notes
 
 - **Element type**: All data elements are IEEE-754 single-precision `float` (binary32).
 - **Rounding & FMA (`mulMat*`, `gemmMat*`, `axpyMat*`)**:
-  - `mulMat2`, `gemmMat2`, `mulMat3`, and `gemmMat3` may differ from a naive scalar triple loop in the last ULP(s) due to hardware fused multiply-add (FMA), blocked `K`-dimension accumulation order (`MATMUL_KC` / `MAT3_BATCH_KC`), and multithreading.
+  - `mulMat2`, `gemmMat2`, `mulMat3`, and `gemmMat3` may differ from a naive scalar triple loop in the last ULP(s) due to hardware fused multiply-add (FMA), blocked `K`-dimension accumulation order (`MATMUL_KC` / `MATMUL_SKINNY_KC` / `MAT3_BATCH_KC`), and multithreading.
   - `axpyMat2` and `axpyMat3` use hardware FMA (`vfmaq_f32` on NEON, `_mm256_fmadd_ps` on AVX2) on contiguous (`col_stride == 1`) fast paths and standard `y += alpha * x` on strided/scalar paths.
 - **Exact bit preservation (`fillMat*`, `copyMat*`, `copySubMat*`)**:
   - Constant fills and copies transfer raw `float` values (`vst1q_f32` / `_mm256_storeu_ps` / scalar assignment / `memcpy` / `memmove`) with no arithmetic, preserving exact bit patterns including `-0.0f`, subnormals, `±Inf`, and `NaN` payloads.
 - **NaN & Inf protection in GEMM (`mulMat*`, `gemmMat*`)**:
   - When `beta == 0.0f` or `D == NULL`, neither `D` nor pre-existing contents of `C` are read; pre-existing `NaN`/`Inf` values in `C` cannot poison the output.
   - When `alpha == 0.0f` or `K == 0`, neither `A` nor `B` is read; `NaN`/`Inf` in `A` or `B` cannot poison `C`.
-  - When `alpha == 0.0f` (or `K == 0`), `D` is the exact same view as `C`, and `beta == 1.0f`, `gemmMat*` returns immediately without modifying `C`.
+  - When `alpha == 0.0f` (or `K == 0`), `D` is the exact same non-broadcast view as `C`, and `beta == 1.0f`, `gemmMat*` returns immediately without modifying `C`.
 - **Reductions (`sumMat*`, `meanMat*`, `maxMat*`, `reduce*`, `argmax*`)**:
   - `sumMat*`, `meanMat*`, `reduceSumMat*`, and `reduceMeanMat*` accumulate in IEEE-754 `double` precision (contiguous 1-D SIMD paths reduce blocks of up to 256 elements into `double`, falling back to per-element `double` summation if a block sum is non-finite) and divide/narrow once to `float`. Multi-threaded reductions accumulate into fixed ordered slots and merge sequentially for deterministic, scheduling-independent results.
   - `maxMat*`, `reduceMaxMat*`, and `argmaxMat*` seed running maxima from the slice's first element rather than a finite sentinel (`-FLT_MAX`), so IEEE-754 `-INFINITY` values are handled accurately.
@@ -102,7 +102,7 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
 
 > **Legend**: **Pool** = shared thread pool (`mat2SetNumThreads` / `MAT2_NUM_THREADS`). **Disjoint** = output must not overlap inputs. **Same-view** = exact identical view (`data`, dims, and all strides equal) allowed; partial overlap is UB. **Self-overlap** = output view itself must never self-overlap.
 
-| Function | Header | Rank | Broadcast (`batch=1`) | Aliasing / Overlap | Parallelism |
+| Function | Header | Rank | Broadcast | Aliasing / Overlap | Parallelism |
 |---|---|---|---|---|---|
 | `printMat2` | `utils.h` | 2 | N/A | Read-only | Sequential |
 | `transposeMat2` | `utils.h` | 2 | N/A | Zero-copy shared `data` | O(1) view |
@@ -124,28 +124,36 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
 | `initMat3Parallel` | `utils.h` | 3 | N/A | Single output view | Pool (`>= 64K` elems) |
 | `mat2SetNumThreads` | `utils.h` | Runtime | N/A | Not concurrent with matrix ops | Reconfigures shared pool |
 | `mat2GetNumThreads` | `utils.h` | Runtime | N/A | Thread-safe query | Queries pool / target count |
-| `mulMat2` | `mul.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` MACs; `packB >= 64K`) + SIMD; pack-free GEMV/Tiny fast paths |
-| `gemmMat2` | `mul.h` | 2 | N/A | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK | Pool (`>= 512K` MACs; `packB >= 64K`; epilogue `>= 512K`) + SIMD; pack-free GEMV/Tiny fast paths |
-| `mulMat3` | `mul.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD; pack-free GEMV/Tiny fast paths |
-| `gemmMat3` | `mul.h` | 3 | `A`, `B`, `D` | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK (`D->batch == C->batch`); broadcast `D` aliasing `C` UB | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD; pack-free GEMV/Tiny fast paths |
-| `addMat2` | `elementwise.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `addMat2InPlace` | `elementwise.h` | 2 | N/A | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `subtractMat2` | `elementwise.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `subtractMat2InPlace` | `elementwise.h` | 2 | N/A | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `mulElemMat2` | `elementwise.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `mulElemMat2InPlace` | `elementwise.h` | 2 | N/A | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `axpyMat2` | `elementwise.h` | 2 | N/A | `Y` disjoint from `X` | Pool (`>= 512K` elems) + SIMD FMA (`col_stride == 1`) |
-| `mapMat2` | `elementwise.h` | 2 | N/A | Disjoint or exact `dst == src` same-view | Sequential (row-major) |
-| `mapMat2Parallel` | `elementwise.h` | 2 | N/A | Disjoint or exact `dst == src` same-view | Pool (`>= 64K` elems) |
-| `addMat3` | `elementwise.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `addMat3InPlace` | `elementwise.h` | 3 | `B` | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `subtractMat3` | `elementwise.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `subtractMat3InPlace` | `elementwise.h` | 3 | `B` | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `mulElemMat3` | `elementwise.h` | 3 | `A`, `B` | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `mulElemMat3InPlace` | `elementwise.h` | 3 | `B` | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
-| `axpyMat3` | `elementwise.h` | 3 | `X` | `Y` disjoint from `X` | Pool (`>= 512K` elems) + SIMD FMA (`col_stride == 1`) |
-| `mapMat3` | `elementwise.h` | 3 | `src` | Disjoint or exact `dst == src` (`src->batch == dst->batch`); broadcast `src` aliasing `dst` UB | Sequential (`batch→row→col`) |
-| `mapMat3Parallel` | `elementwise.h` | 3 | `src` | Disjoint or exact `dst == src` (`src->batch == dst->batch`); broadcast `src` aliasing `dst` UB | Pool (`>= 64K` elems) |
+| `mulMat2` | `mul.h` | 2 | N/A | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` MACs; `packB >= 64K`) + SIMD; pack-free GEMV/Tiny & Skinny N-parallel paths |
+| `gemmMat2` | `mul.h` | 2 | `D` (`[1,N]`) | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK only if `D->rows == C->rows`; broadcast `D` aliasing `C` UB | Pool (`>= 512K` MACs; `packB >= 64K`; epilogue `>= 512K`) + SIMD; pack-free GEMV/Tiny & Skinny N-parallel paths |
+| `mulMat3` | `mul.h` | 3 | `A`, `B` (`batch=1`) | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD; pack-free GEMV/Tiny & Skinny N-parallel paths |
+| `gemmMat3` | `mul.h` | 3 | `A`, `B` (`batch=1`); `D` (`[B\|1,M\|1,N]`) | `C`,`D` disjoint from `A`,`B`; `D == C` same-view OK only if non-broadcast (`batch`/`rows` match); broadcast `D` aliasing `C` UB | Pool (broadcast-B / batch / intra-slice auto-dispatch) + SIMD; pack-free GEMV/Tiny & Skinny N-parallel paths |
+| `addMat2` | `elementwise.h` | 2 | `A`, `B` (`[M\|1,N\|1]`) | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `addMat2InPlace` | `elementwise.h` | 2 | `B` (`[M\|1,N\|1]`) | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `subtractMat2` | `elementwise.h` | 2 | `A`, `B` (`[M\|1,N\|1]`) | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `subtractMat2InPlace` | `elementwise.h` | 2 | `B` (`[M\|1,N\|1]`) | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `mulElemMat2` | `elementwise.h` | 2 | `A`, `B` (`[M\|1,N\|1]`) | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `mulElemMat2InPlace` | `elementwise.h` | 2 | `B` (`[M\|1,N\|1]`) | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `axpyMat2` | `elementwise.h` | 2 | `X` (`[M\|1,N\|1]`) | `Y` disjoint from `X` | Pool (`>= 512K` elems) + SIMD FMA (`col_stride == 1`) |
+| `mapMat2` | `elementwise.h` | 2 | `src` (`[M\|1,N\|1]`) | Disjoint or exact non-broadcast `dst == src`; broadcast `src` aliasing `dst` UB | Sequential (row-major) |
+| `mapMat2Parallel` | `elementwise.h` | 2 | `src` (`[M\|1,N\|1]`) | Disjoint or exact non-broadcast `dst == src`; broadcast `src` aliasing `dst` UB | Pool (`>= 64K` elems) |
+| `mapBlockMat2` | `elementwise.h` | 2 | `src` (`[M\|1,N\|1]`) | Disjoint (disjoint ptrs guaranteed) or exact non-broadcast `dst == src`; broadcast `src` aliasing `dst` UB | Sequential (row-major; staged for strided/col-bcast) |
+| `mapBlockMat2Parallel` | `elementwise.h` | 2 | `src` (`[M\|1,N\|1]`) | Same as `mapBlockMat2` | Pool (`>= 64K` elems; 64-float units if packed 1-D, else row chunks) |
+| `mapBlock2Mat2` | `elementwise.h` | 2 | `a`, `b` (`[M\|1,N\|1]`) | Disjoint (disjoint ptrs guaranteed) or exact non-broadcast `dst == a`/`b`; `a`/`b` may alias; broadcast input aliasing `dst` UB | Sequential (row-major; staged for strided/col-bcast) |
+| `mapBlock2Mat2Parallel` | `elementwise.h` | 2 | `a`, `b` (`[M\|1,N\|1]`) | Same as `mapBlock2Mat2` | Pool (`>= 64K` elems; 64-float units if packed 1-D, else row chunks) |
+| `addMat3` | `elementwise.h` | 3 | `A`, `B` (`[B\|1,M\|1,N\|1]`) | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `addMat3InPlace` | `elementwise.h` | 3 | `B` (`[B\|1,M\|1,N\|1]`) | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `subtractMat3` | `elementwise.h` | 3 | `A`, `B` (`[B\|1,M\|1,N\|1]`) | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `subtractMat3InPlace` | `elementwise.h` | 3 | `B` (`[B\|1,M\|1,N\|1]`) | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `mulElemMat3` | `elementwise.h` | 3 | `A`, `B` (`[B\|1,M\|1,N\|1]`) | `C` disjoint from `A`, `B`; `A`/`B` may alias | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `mulElemMat3InPlace` | `elementwise.h` | 3 | `B` (`[B\|1,M\|1,N\|1]`) | `A` disjoint from `B` | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
+| `axpyMat3` | `elementwise.h` | 3 | `X` (`[B\|1,M\|1,N\|1]`) | `Y` disjoint from `X` | Pool (`>= 512K` elems) + SIMD FMA (`col_stride == 1`) |
+| `mapMat3` | `elementwise.h` | 3 | `src` (`[B\|1,M\|1,N\|1]`) | Disjoint or exact non-broadcast `dst == src`; broadcast `src` aliasing `dst` UB | Sequential (`batch→row→col`) |
+| `mapMat3Parallel` | `elementwise.h` | 3 | `src` (`[B\|1,M\|1,N\|1]`) | Disjoint or exact non-broadcast `dst == src`; broadcast `src` aliasing `dst` UB | Pool (`>= 64K` elems) |
+| `mapBlockMat3` | `elementwise.h` | 3 | `src` (`[B\|1,M\|1,N\|1]`) | Disjoint (disjoint ptrs guaranteed) or exact non-broadcast `dst == src`; broadcast `src` aliasing `dst` UB | Sequential (`batch→row→col`; staged for strided/col-bcast) |
+| `mapBlockMat3Parallel` | `elementwise.h` | 3 | `src` (`[B\|1,M\|1,N\|1]`) | Same as `mapBlockMat3` | Pool (`>= 64K` elems; 64-float units if packed 1-D, else flattened `(batch, row)`) |
+| `mapBlock2Mat3` | `elementwise.h` | 3 | `a`, `b` (`[B\|1,M\|1,N\|1]`) | Disjoint (disjoint ptrs guaranteed) or exact non-broadcast `dst == a`/`b`; `a`/`b` may alias; broadcast input aliasing `dst` UB | Sequential (`batch→row→col`; staged for strided/col-bcast) |
+| `mapBlock2Mat3Parallel` | `elementwise.h` | 3 | `a`, `b` (`[B\|1,M\|1,N\|1]`) | Same as `mapBlock2Mat3` | Pool (`>= 64K` elems; 64-float units if packed 1-D, else flattened `(batch, row)`) |
 | `sumMat2` | `reduce.h` | 2→scalar | N/A | Read-only | Pool (`>= 512K` elems, fixed slots) + SIMD (`double` acc) |
 | `meanMat2` | `reduce.h` | 2→scalar | N/A | Read-only | Pool (`>= 512K` elems, fixed slots) + SIMD (`double` acc) |
 | `maxMat2` | `reduce.h` | 2→scalar | N/A | Read-only | Pool (`>= 512K` elems, fixed slots) + SIMD (NaN-propagating) |
@@ -525,7 +533,7 @@ uint32_t mat2GetNumThreads(void);
 
 Provides BLIS-style blocked, SIMD-accelerated 2-D and batched 3-D matrix multiplication and general matrix multiply-accumulate (GEMM). Includes `utils.h`.
 
-> **Pack-free GEMV & Tiny GEMM fast paths**: `mulMat2`, `gemmMat2`, `mulMat3`, and `gemmMat3` automatically bypass BLIS panel packing (with zero heap allocation) for `M == 1` (row-GEMV), `N == 1` (column-GEMV, mapped onto row-GEMV via transposed views), and Tiny shapes (`M > 1 && N > 1 && (uint64_t)M * N * K <= MATMUL_TINY_MAX_WORK`, default `4,096` MACs; applies in `Mat2`, single-batch `Mat3`, and `Mat3` batch-parallel mode). Public signatures, aliasing rules (including `D == C`), NaN/Inf protection, and numerical/rounding contracts are unchanged.
+> **Fast paths (GEMV, Tiny GEMM & Skinny N-parallel)**: `mulMat2`, `gemmMat2`, `mulMat3`, and `gemmMat3` automatically bypass BLIS panel packing (with zero heap allocation) for `M == 1` (row-GEMV), `N == 1` (column-GEMV, mapped onto row-GEMV via transposed views), and Tiny shapes (`M > 1 && N > 1 && (uint64_t)M * N * K <= MATMUL_TINY_MAX_WORK`, default `4,096` MACs; applies in `Mat2`, single-batch `Mat3`, and `Mat3` batch-parallel mode). For skinny shapes (`2 <= M <= 2 * MR`, `ceil(N / NR) >= 4`, `M * N * K >= MATMUL_SKINNY_THREAD_MIN_WORK`, `active_threads > 1`), `Mat2` (and single-batch / intra-slice `Mat3`) partitions `N` panels across the thread pool with stack-local `packA`/`packB` (`MATMUL_SKINNY_KC`) and a single barrier over full `K`. Public signatures, aliasing rules (including `D == C`), fused row-bias broadcast, NaN/Inf protection, and numerical/rounding contracts are unchanged.
 
 ### `mulMat2`
 
@@ -547,6 +555,7 @@ void mulMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
 - **Parallelism**:
   - Pack-free GEMV (`M == 1` or `N == 1`): parallelized across the output length (`N` or `M`) when `(uint64_t)K * out_len >= MATMUL_GEMV_THREAD_MIN_WORK` (default `524,288` MACs) and `out_len >= 2`.
   - Pack-free Tiny GEMM (`M > 1 && N > 1 && M * N * K <= MATMUL_TINY_MAX_WORK`): runs inline with SIMD kernels and zero packing/heap overhead.
+  - Skinny N-parallel (`2 <= M <= 2 * MR`, `ceil(N / NR) >= 4`, `active_threads > 1`): parallelized across `N` panels with stack-local `packA`/`packB` (`MATMUL_SKINNY_KC`, default `256`) when `M * N * K >= MATMUL_SKINNY_THREAD_MIN_WORK` (default `524,288` MACs).
   - Panel packing (`packB`): parallelized when `(uint64_t)kc * nc >= MATMUL_PACKB_THREAD_MIN_WORK` (default `65,536`).
   - Macro-panel compute (`M` aligned to `2 * MR`): parallelized when `(uint64_t)M * nc * kc >= MATMUL_THREAD_MIN_WORK` (default `524,288` MACs).
   - Clear fallback (`K == 0`): parallelized when `(uint64_t)M * N >= MATMUL_EPILOGUE_THREAD_MIN_WORK` (default `524,288`).
@@ -566,22 +575,22 @@ void gemmMat2(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
   - `A` — left operand (`M × K`).
   - `B` — right operand (`K × N`).
   - `alpha` — scalar multiplier for `A * B`.
-  - `D` — optional addend matrix (`M × N` when `D != NULL && beta != 0.0f`; may be `NULL`).
+  - `D` — optional addend matrix (may be `NULL`). When `D != NULL && beta != 0.0f`, `D` may have shape `M × N` (exact) or **`1 × N` (row-bias broadcast)**: row `0` of `D` is broadcast across all `M` rows of `C`, fused directly into the microkernel epilogue write-back (and handled identically in the `alpha == 0.0f || K == 0` scale path and GEMV/Tiny/Skinny fast paths).
   - `beta` — scalar multiplier for `D`.
-- **Preconditions**: `C != NULL && A != NULL && B != NULL`; `A->rows == C->rows`, `B->cols == C->cols`, `A->cols == B->rows`; if `D != NULL && beta != 0.0f`, `D->rows == C->rows && D->cols == C->cols`; `C` must not self-overlap.
+- **Preconditions**: `C != NULL && A != NULL && B != NULL`; `A->rows == C->rows`, `B->cols == C->cols`, `A->cols == B->rows`; if `D != NULL && beta != 0.0f`, `(D->rows == C->rows || D->rows == 1) && D->cols == C->cols`; `C` must not self-overlap.
 - **Special scalar & `NULL` rules (NaN protection)**:
   - `M == 0 || N == 0`: safe no-op.
   - `alpha == 0.0f` or `K == 0`: **`A` and `B` are never read** (prevents `0 * NaN` / `0 * Inf`).
     - If `beta == 0.0f || D == NULL`: sets `C = +0.0f` without reading `C` or `D`.
-    - Otherwise: computes `C = beta * D` (if `D` is the exact same view as `C` and `beta == 1.0f`, returns immediately without touching `C`).
+    - Otherwise: computes `C = beta * D` (broadcasting row `0` if `D->rows == 1`; if `D` is the exact same non-broadcast view as `C` and `beta == 1.0f`, returns immediately without touching `C`).
   - `alpha != 0.0f && K > 0`:
     - If `beta == 0.0f || D == NULL`: drops the `D` term (`D` and prior `C` are never read) and overwrites `C` with `alpha * A * B`.
-    - Otherwise: fuses `+ beta * D` directly into the first `pc == 0` microkernel write-back.
+    - Otherwise: fuses `+ beta * D` (including `[1, N]` row-bias broadcast via `d_row_stride = 0`) directly into the first `pc == 0` microkernel write-back.
 - **Aliasing**:
   - `C` and (when active) `D` must not overlap `A` or `B`. `A` and `B` may alias or overlap each other.
-  - **In-place accumulate (`D == C`)**: Permitted when `D` is the **exact same view** as `C` (`data`, `rows`, `cols`, `row_stride`, `col_stride` all equal), computing `C = alpha * A * B + beta * C`.
-  - **Partial overlap between `C` and `D`** (e.g., shifted sub-views or `D = transposeMat2(&C)`): **Undefined behavior**.
-- **Parallelism**: Same thresholds and pack-free GEMV/Tiny fast paths as `mulMat2` (`MATMUL_TINY_MAX_WORK`, `MATMUL_GEMV_THREAD_MIN_WORK`, `MATMUL_PACKB_THREAD_MIN_WORK`, `MATMUL_THREAD_MIN_WORK`, `MATMUL_EPILOGUE_THREAD_MIN_WORK`).
+  - **In-place accumulate (`D == C`)**: Permitted **only** when `D` is the **exact same non-broadcast view** as `C` (`D->rows == C->rows`, with identical `data`, `cols`, and active strides), computing `C = alpha * A * B + beta * C`.
+  - **Forbidden (Undefined behavior)**: Any partial overlap between `C` and `D` (e.g., shifted sub-views or `D = transposeMat2(&C)`), OR a row-bias broadcast `D` (`D->rows == 1 && C->rows > 1`) overlapping `C` (e.g., `D = subMat2(&C, 0, 0, 1, N)`).
+- **Parallelism**: Same thresholds and GEMV/Tiny/Skinny fast paths as `mulMat2` (`MATMUL_TINY_MAX_WORK`, `MATMUL_GEMV_THREAD_MIN_WORK`, `MATMUL_SKINNY_THREAD_MIN_WORK`, `MATMUL_SKINNY_KC`, `MATMUL_PACKB_THREAD_MIN_WORK`, `MATMUL_THREAD_MIN_WORK`, `MATMUL_EPILOGUE_THREAD_MIN_WORK`).
 - **Rounding caveat**: Same last-bit FMA/blocking/threading caveat as `mulMat2`.
 
 ### `mulMat3`
@@ -604,21 +613,20 @@ void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha,
 - **Operation**: Batched 3-D GEMM `C[b] = alpha * A[b] * B[b] + beta * D[b]` for `0 <= b < C->batch`.
 - **Parameters & Shapes**:
   - `C`: `[B, M, N]`.
-  - `A`: `[Ba, M, K]` with `Ba == B` or `Ba == 1`.
-  - `B`: `[Bb, K, N]` with `Bb == B` or `Bb == 1`.
-  - `D`: optional `[Bd, M, N]` (required only when `D != NULL && beta != 0.0f`) with `Bd == B` or `Bd == 1`.
-  - Any input with `batch == 1` broadcasts its single slice across all `B` output slices.
-- **Preconditions**: `C != NULL && A != NULL && B != NULL`; matching `M`, `N`, `K` and valid batch/broadcast dimensions; `C` must not self-overlap.
+  - `A`: `[Ba, M, K]` with `Ba ∈ {B, 1}` (`batch == 1` broadcasts across all `B` output slices).
+  - `B`: `[Bb, K, N]` with `Bb ∈ {B, 1}` (`batch == 1` broadcasts across all `B` output slices).
+  - `D`: optional `[Bd, Md, N]` (required only when `D != NULL && beta != 0.0f`) with `Bd ∈ {B, 1}` and `Md ∈ {M, 1}`, covering `[B, M, N]`, `[1, M, N]`, `[B, 1, N]`, and `[1, 1, N]`. Batch broadcast (`Bd == 1`) and row-bias broadcast (`Md == 1`) compose orthogonally and fuse directly into the microkernel epilogue write-back.
+- **Preconditions**: `C != NULL && A != NULL && B != NULL`; matching `M`, `N`, `K` and valid broadcast dimensions (`A->batch ∈ {B, 1}`, `B->batch ∈ {B, 1}`, and when `D != NULL && beta != 0.0f`: `D->batch ∈ {B, 1}`, `D->rows ∈ {M, 1}`, `D->cols == N`); `C` must not self-overlap.
 - **Special scalar & `NULL` rules (NaN protection)**:
   - `B == 0 || M == 0 || N == 0`: safe no-op.
-  - `alpha == 0.0f` or `K == 0`: `A` and `B` are never read; clears `C` if `beta == 0.0f || D == NULL`, else scales `C = beta * D` (immediate no-op if exact `D == C` and `beta == 1.0f`).
+  - `alpha == 0.0f` or `K == 0`: `A` and `B` are never read; clears `C` if `beta == 0.0f || D == NULL`, else scales `C = beta * D` with full `[B|1, M|1, N]` broadcasting (immediate no-op if exact non-broadcast `D == C` and `beta == 1.0f`).
   - `beta == 0.0f || D == NULL`: drops `D` without reading `D` or prior `C`.
 - **Aliasing**:
   - `C` and (when active) `D` must not overlap `A` or `B`. `A` and `B` may alias or overlap each other.
-  - **In-place accumulate (`D == C`)**: Permitted only when `D` is the **exact same view** as `C` (which requires `D->batch == C->batch` and identical `data`, dims, and all three strides).
+  - **In-place accumulate (`D == C`)**: Permitted **only** when `D` is the **exact same non-broadcast view** as `C` (which requires `D->batch == C->batch && D->rows == C->rows` and identical `data`, `cols`, and active strides).
   - **Forbidden (Undefined behavior)**:
     - Any partial overlap between `C` and `D`.
-    - A **broadcast `D` (`D->batch == 1, C->batch > 1`) aliasing any slice of `C`** (concurrent writes to `C` race with other batches reading `D[0]`).
+    - Any **broadcast `D` (`D->batch == 1 && C->batch > 1`, or `D->rows == 1 && C->rows > 1`) overlapping `C`** (concurrent writes to `C` race with other batches/rows reading broadcast slices or rows of `D`).
 - **Parallelism**: Automatically chooses among four execution strategies:
   1. **Single batch (`B == 1`)**: delegates directly to `gemmMat2`.
   2. **Broadcast `B` (`B->batch == 1, C->batch > 1`)**: packs shared `B` once per `(jc, pc)` block (parallel `packB` at `MATMUL_PACKB_THREAD_MIN_WORK`) and dynamically parallelizes across all `(batch, MR-strip)` pairs when `(uint64_t)B * M * nc * kc >= MATMUL_THREAD_MIN_WORK`.
@@ -632,23 +640,36 @@ void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha,
 
 ## 5. Header: `mat/include/elementwise.h`
 
-Provides 2-D and batched 3-D elementwise arithmetic (`add`, `subtract`, `mulElem` — each out-of-place and in-place — plus `axpy`) and callback-driven unary transforms (`map`, `mapParallel`). Includes `utils.h`.
+Provides 2-D and batched 3-D elementwise arithmetic (`add`, `subtract`, `mulElem` — each out-of-place and in-place — plus `axpy`), NumPy-style broadcasting across all axes, per-element unary callbacks (`map`, `mapParallel`), and unary/binary block-level SIMD callbacks (`mapBlock`, `mapBlock2`, and their `Parallel` counterparts). Includes `utils.h`.
 
 > **Naming note**: Elementwise subtraction uses `subtractMat2`/`subtractMat3` (`subtractMat*InPlace`) to distinguish it from the zero-copy sub-matrix/sub-tensor view constructors `subMat2`/`subMat3` in `mat/include/utils.h`. Elementwise (Hadamard) multiplication uses `mulElemMat2`/`mulElemMat3` (`mulElemMat*InPlace`), distinct from matrix multiplication `mulMat2`/`mulMat3` in `mat/include/mul.h`.
 
-### 5.1 Transform Callback
+### 5.1 Transform Callbacks & Block-Map Contract
 
 ```c
 typedef float (*MatMapFn)(float x, void *ctx);
+typedef void (*MatBlockFn)(float *dst, const float *src, uint32_t n, void *ctx);
+typedef void (*MatBlock2Fn)(float *dst, const float *a, const float *b,
+                            uint32_t n, void *ctx);
 ```
 
-- Shared by `mapMat2`, `mapMat2Parallel`, `mapMat3`, and `mapMat3Parallel` to compute `y = fn(x, ctx)` for every element (e.g., ReLU, sigmoid, clamp, affine bias/scale). Pass `NULL` for `ctx` when unused.
+- **`MatMapFn`**: Shared by `mapMat2`, `mapMat2Parallel`, `mapMat3`, and `mapMat3Parallel` to compute `y = fn(x, ctx)` element by element (e.g., ReLU, clamp, affine scale). Pass `NULL` for `ctx` when unused.
+- **`MatBlockFn`**: Shared by `mapBlockMat2`, `mapBlockMat2Parallel`, `mapBlockMat3`, and `mapBlockMat3Parallel`. Processes a contiguous vector of `n` (`n > 0`) `float` elements from `src` into `dst`, enabling caller-supplied SIMD / vectorized kernels (e.g., `exp`, `GELU`, `SiLU`) while keeping `libmat.a` free of `<math.h>`.
+- **`MatBlock2Fn`**: Shared by `mapBlock2Mat2`, `mapBlock2Mat2Parallel`, `mapBlock2Mat3`, and `mapBlock2Mat3Parallel`. Processes contiguous input vectors `a` and `b` of `n` (`n > 0`) `float` elements into `dst` (e.g., fused residual/gate activations, elementwise division/power, custom binary SIMD ops).
+
+**Shared `mapBlock` / `mapBlock2` execution & aliasing guarantees**:
+- **Disjoint pointer guarantee**: Whenever `dst` is disjoint from the input view(s), pointers passed into `fn` (`dst`, `src` or `dst`, `a`, `b`) are guaranteed disjoint. Strided, column-broadcast (`[M, 1]`), and scalar-broadcast (`[1, 1]` / `[1, 1, 1]`) inputs are gathered/splatted into 64-byte-aligned stack-local staging tiles of up to `256` floats (`MAT2_MAP_BLOCK_STAGE_LEN`); strided outputs scatter back from a separate stack-local staging tile.
+- **Exact same-view in-place contract**: `dst` may alias an input **only** when `dst` is the exact same non-broadcast view as `src` (unary) or `a` and/or `b` (binary) — in which case `fn` must tolerate `dst == src` (or `dst == a` / `dst == b`). In binary block maps, `a` and `b` may always alias each other when both are disjoint from `dst`.
+- **Forbidden (Undefined behavior)**: Partial overlap between `dst` and any input, or **any broadcast input aliasing `dst`**.
+- **Serial order vs. parallel partitioning**:
+  - Serial variants traverse strictly in row-major `(row, col)` (`Mat2`) or `(batch, row, col)` (`Mat3`) order (safe for stateful `ctx`), passing contiguous slices directly to `fn` (chunked at `2^28` elements max per call) when packed/contiguous, or 256-float staging tiles otherwise.
+  - Parallel variants (`*Parallel`) require thread-safe `fn` and `ctx`, and dispatch on the shared thread pool at `MAT2_MAP_BLOCK_THREAD_MIN_WORK` (default `65,536` elements). When `dst` is densely packed and each input is either densely packed or a scalar broadcast (`[1, 1]` / `[1, 1, 1]`), the 1-D range is partitioned on cache-line-safe **64-float** (`256 B`, `MAT2_MAP_BLOCK_PAR_ALIGN`) alignment units (`min_chunk = 16` units = `1,024` floats); otherwise work is partitioned over row chunks (`Mat2`) or flattened `(batch, row)` chunks (`Mat3`).
 
 ---
 
 ### 5.2 `Mat2` Elementwise Functions
 
-All `Mat2` elementwise functions require identical `(rows, cols)` across operands, support arbitrary positive strides (`col_stride == 1` takes SIMD fast paths for `add`/`subtract`/`mulElem`/`axpy`), are safe no-ops when `rows == 0 || cols == 0`, and require non-self-overlapping output views.
+All `Mat2` elementwise functions support independent NumPy-style broadcasting on every input operand: `in->rows ∈ {out->rows, 1}` and `in->cols ∈ {out->cols, 1}`, covering `[M, N]`, `[1, N]` (row broadcast), `[M, 1]` (column broadcast), `[1, 1]` (scalar broadcast), and outer combinations such as `[M, 1] op [1, N]`. Arbitrary positive strides are supported (`col_stride == 1` outputs with contiguous or column/scalar-broadcast inputs take hand-written NEON and AVX2 SIMD fast paths). Zero extents are safe no-ops, output views must not self-overlap, **broadcast inputs must never alias the output**, and binary/in-place/`axpy` outputs must not overlap any input.
 
 #### `addMat2`
 
@@ -656,10 +677,10 @@ All `Mat2` elementwise functions require identical `(rows, cols)` across operand
 void addMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
 ```
 
-- **Operation**: `C = A + B`.
-- **Preconditions**: `C`, `A`, `B` non-`NULL` with equal `rows` and `cols`.
-- **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
-- **Parallelism**: SIMD when `C`, `A`, and `B` all have `col_stride == 1` (enabling non-temporal stores above `MAT2_EW_NT_MIN_WORK`); scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) when `(uint64_t)rows * cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements).
+- **Operation**: `C = A + B` with independent `[M|1, N|1]` broadcasting on `A` and `B`.
+- **Preconditions**: `C`, `A`, `B` non-`NULL`; `A->rows ∈ {C->rows, 1}`, `A->cols ∈ {C->cols, 1}`, `B->rows ∈ {C->rows, 1}`, `B->cols ∈ {C->cols, 1}`.
+- **Aliasing**: `C` must not overlap `A` or `B` (including broadcast inputs). `A` and `B` may alias each other.
+- **Parallelism**: SIMD when `C->col_stride == 1` and each input has `col_stride == 1` or column/scalar broadcast (`eff_col_stride == 0`), enabling non-temporal stores above `MAT2_EW_NT_MIN_WORK`; scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) when `(uint64_t)rows * cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements).
 
 #### `addMat2InPlace`
 
@@ -667,10 +688,10 @@ void addMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
 void addMat2InPlace(Mat2 *A, const Mat2 *B);
 ```
 
-- **Operation**: `A += B`.
-- **Preconditions**: `A`, `B` non-`NULL` with equal `rows` and `cols`.
-- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
-- **Parallelism**: SIMD when both have `col_stride == 1`. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Operation**: `A += B` with `[M|1, N|1]` broadcasting on `B`.
+- **Preconditions**: `A`, `B` non-`NULL`; `B->rows ∈ {A->rows, 1}`, `B->cols ∈ {A->cols, 1}`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B` or broadcast `B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when `A->col_stride == 1` and `B` has `col_stride == 1` or column/scalar broadcast. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
 
 #### `subtractMat2`
 
@@ -678,10 +699,10 @@ void addMat2InPlace(Mat2 *A, const Mat2 *B);
 void subtractMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
 ```
 
-- **Operation**: `C = A - B` (elementwise subtraction; distinct from `subMat2` in `utils.h`, which constructs a zero-copy sub-matrix view).
-- **Preconditions**: `C`, `A`, `B` non-`NULL` with equal `rows` and `cols`.
+- **Operation**: `C = A - B` (elementwise subtraction; distinct from `subMat2` in `utils.h`, which constructs a zero-copy sub-matrix view), with independent `[M|1, N|1]` broadcasting on `A` and `B`.
+- **Preconditions**: `C`, `A`, `B` non-`NULL`; `A->rows ∈ {C->rows, 1}`, `A->cols ∈ {C->cols, 1}`, `B->rows ∈ {C->rows, 1}`, `B->cols ∈ {C->cols, 1}`.
 - **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
-- **Parallelism**: SIMD when `C`, `A`, and `B` all have `col_stride == 1` (enabling non-temporal stores above `MAT2_EW_NT_MIN_WORK`); scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Parallelism**: SIMD when `C->col_stride == 1` and each input has `col_stride == 1` or column/scalar broadcast (enabling non-temporal stores above `MAT2_EW_NT_MIN_WORK`); scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
 
 #### `subtractMat2InPlace`
 
@@ -689,10 +710,10 @@ void subtractMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
 void subtractMat2InPlace(Mat2 *A, const Mat2 *B);
 ```
 
-- **Operation**: `A -= B` (in-place elementwise subtraction).
-- **Preconditions**: `A`, `B` non-`NULL` with equal `rows` and `cols`.
-- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
-- **Parallelism**: SIMD when both have `col_stride == 1`; scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Operation**: `A -= B` (in-place elementwise subtraction) with `[M|1, N|1]` broadcasting on `B`.
+- **Preconditions**: `A`, `B` non-`NULL`; `B->rows ∈ {A->rows, 1}`, `B->cols ∈ {A->cols, 1}`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B` or broadcast `B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when `A->col_stride == 1` and `B` has `col_stride == 1` or column/scalar broadcast; scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
 
 #### `mulElemMat2`
 
@@ -700,10 +721,10 @@ void subtractMat2InPlace(Mat2 *A, const Mat2 *B);
 void mulElemMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
 ```
 
-- **Operation**: `C = A * B` (Hadamard / elementwise product; distinct from matrix multiplication `mulMat2` in `mul.h`).
-- **Preconditions**: `C`, `A`, `B` non-`NULL` with equal `rows` and `cols`.
+- **Operation**: `C = A * B` (Hadamard / elementwise product; distinct from matrix multiplication `mulMat2` in `mul.h`), with independent `[M|1, N|1]` broadcasting on `A` and `B`.
+- **Preconditions**: `C`, `A`, `B` non-`NULL`; `A->rows ∈ {C->rows, 1}`, `A->cols ∈ {C->cols, 1}`, `B->rows ∈ {C->rows, 1}`, `B->cols ∈ {C->cols, 1}`.
 - **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other (e.g., elementwise squaring `mulElemMat2(&C, &A, &A)`).
-- **Parallelism**: SIMD when `C`, `A`, and `B` all have `col_stride == 1` (enabling non-temporal stores above `MAT2_EW_NT_MIN_WORK`); scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Parallelism**: SIMD when `C->col_stride == 1` and each input has `col_stride == 1` or column/scalar broadcast (enabling non-temporal stores above `MAT2_EW_NT_MIN_WORK`); scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
 
 #### `mulElemMat2InPlace`
 
@@ -711,10 +732,10 @@ void mulElemMat2(Mat2 *C, const Mat2 *A, const Mat2 *B);
 void mulElemMat2InPlace(Mat2 *A, const Mat2 *B);
 ```
 
-- **Operation**: `A *= B` (in-place Hadamard / elementwise product).
-- **Preconditions**: `A`, `B` non-`NULL` with equal `rows` and `cols`.
-- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
-- **Parallelism**: SIMD when both have `col_stride == 1`; scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Operation**: `A *= B` (in-place Hadamard / elementwise product) with `[M|1, N|1]` broadcasting on `B`.
+- **Preconditions**: `A`, `B` non-`NULL`; `B->rows ∈ {A->rows, 1}`, `B->cols ∈ {A->cols, 1}`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B` or broadcast `B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when `A->col_stride == 1` and `B` has `col_stride == 1` or column/scalar broadcast; scalar strided otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
 
 #### `axpyMat2`
 
@@ -722,10 +743,10 @@ void mulElemMat2InPlace(Mat2 *A, const Mat2 *B);
 void axpyMat2(Mat2 *Y, float alpha, const Mat2 *X);
 ```
 
-- **Operation**: `Y += alpha * X`.
-- **Preconditions**: `Y`, `X` non-`NULL` with equal `rows` and `cols`.
+- **Operation**: `Y += alpha * X` with `[M|1, N|1]` broadcasting on `X`.
+- **Preconditions**: `Y`, `X` non-`NULL`; `X->rows ∈ {Y->rows, 1}`, `X->cols ∈ {Y->cols, 1}`.
 - **Aliasing**: `Y` must not overlap `X` (internal contiguous kernels use `restrict`).
-- **Parallelism**: SIMD FMA when both have `col_stride == 1`; scalar `y += alpha * x` otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
+- **Parallelism**: SIMD FMA when `Y->col_stride == 1` and `X` has `col_stride == 1` or column/scalar broadcast; scalar `y += alpha * x` otherwise. Shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK`.
 - **Usage note**: Unlike `gemmMat2`, `alpha == 0.0f` still evaluates `Y + 0.0f * X` on every element (standard IEEE-754 semantics).
 
 #### `mapMat2`
@@ -734,11 +755,11 @@ void axpyMat2(Mat2 *Y, float alpha, const Mat2 *X);
 void mapMat2(Mat2 *dst, const Mat2 *src, MatMapFn fn, void *ctx);
 ```
 
-- **Operation**: `dst[i, j] = fn(src[i, j], ctx)`, evaluated sequentially in strict row-major order (`row 0..rows-1`, `col 0..cols-1`).
-- **Preconditions**: `dst`, `src`, `fn` non-`NULL`; `src->rows == dst->rows && src->cols == dst->cols`.
+- **Operation**: `dst[i, j] = fn(src[i, j], ctx)`, evaluated sequentially in strict row-major order (`row 0..rows-1`, `col 0..cols-1`). Supports `[M|1, N|1]` broadcasting on `src`.
+- **Preconditions**: `dst`, `src`, `fn` non-`NULL`; `src->rows ∈ {dst->rows, 1}`, `src->cols ∈ {dst->cols, 1}`.
 - **Aliasing**:
-  - `src` is never modified unless `dst` is the **exact same view** as `src` (in-place transform supported, e.g., `mapMat2(&X, &X, relu, NULL)`).
-  - Partial overlap between `dst` and `src` (e.g., shifted sub-views or `dst = transposeMat2(&src)`) is **undefined behavior**.
+  - `src` is never modified unless `dst` is the **exact same non-broadcast view** as `src` (`src->rows == dst->rows && src->cols == dst->cols`, e.g., `mapMat2(&X, &X, relu, NULL)`).
+  - Partial overlap between `dst` and `src` (e.g., shifted sub-views or `dst = transposeMat2(&src)`), OR a **broadcast `src` aliasing `dst`**, is **undefined behavior**.
 - **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
 - **Parallelism**: Strictly sequential; safe for stateful callbacks (e.g., running accumulators or stateful transforms in `ctx`).
 
@@ -748,17 +769,73 @@ void mapMat2(Mat2 *dst, const Mat2 *src, MatMapFn fn, void *ctx);
 void mapMat2Parallel(Mat2 *dst, const Mat2 *src, MatMapFn fn, void *ctx);
 ```
 
-- **Operation**: Parallel counterpart of `mapMat2` over disjoint row chunks on the shared thread pool.
+- **Operation**: Parallel counterpart of `mapMat2` over disjoint row chunks on the shared thread pool. Supports `[M|1, N|1]` broadcasting on `src`.
 - **Preconditions**: Same as `mapMat2`, plus `fn` **must be thread-safe** with respect to `ctx` (pure math function or read-only `ctx`).
-- **Aliasing**: Disjoint `dst`/`src` or exact same view `dst == src` supported; partial overlap is **undefined behavior**.
+- **Aliasing**: Disjoint `dst`/`src` or exact non-broadcast same view `dst == src` supported; partial overlap or broadcast `src` aliasing `dst` is **undefined behavior**.
 - **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
 - **Parallelism**: Shared thread pool when `(uint64_t)rows * cols >= MAT2_MAP_THREAD_MIN_WORK` (default `65,536` elements; `min_chunk = cols >= 128 ? 1 : 16`). Falls back inline for smaller views or `rows < 2`.
+
+#### `mapBlockMat2`
+
+```c
+void mapBlockMat2(Mat2 *dst, const Mat2 *src, MatBlockFn fn, void *ctx);
+```
+
+- **Operation**: Unary block-level transform invoking `fn(dst_slice, src_slice, n, ctx)` on contiguous `float` slices of length `n` (`n > 0`), traversing strictly in row-major `(row, col)` order. Supports `[M|1, N|1]` broadcasting on `src` and arbitrary positive strides.
+- **Preconditions**: `dst`, `src`, `fn` non-`NULL`; `src->rows ∈ {dst->rows, 1}`, `src->cols ∈ {dst->cols, 1}`; `dst` must not self-overlap.
+- **Aliasing**:
+  - When `dst` is disjoint from `src`, disjoint pointers are guaranteed to `fn` (strided / column-broadcast / scalar-broadcast inputs stage through stack-local buffers of up to `256` floats).
+  - Exact same non-broadcast view `dst == src` is permitted (in-place transform; `fn` must tolerate `dst == src`).
+  - Partial overlap or broadcast `src` aliasing `dst` is **undefined behavior**.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Strictly sequential in row-major order; safe for stateful `ctx`. Densely packed views flatten into 1-D chunks (up to `2^28` elements per call).
+
+#### `mapBlockMat2Parallel`
+
+```c
+void mapBlockMat2Parallel(Mat2 *dst, const Mat2 *src, MatBlockFn fn, void *ctx);
+```
+
+- **Operation**: Parallel counterpart of `mapBlockMat2` partitioning disjoint ranges across the shared thread pool. Supports `[M|1, N|1]` broadcasting on `src`.
+- **Preconditions**: Same as `mapBlockMat2`, plus `fn` and `ctx` **must be thread-safe**.
+- **Aliasing**: Same aliasing contract as `mapBlockMat2`.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Shared thread pool at `MAT2_MAP_BLOCK_THREAD_MIN_WORK` (default `65,536` elements). When `dst` is densely packed and `src` is densely packed or scalar `[1, 1]`, partitions the flattened 1-D span in **64-float** (`MAT2_MAP_BLOCK_PAR_ALIGN`) units (`min_chunk = 16` units); otherwise partitions rows (`min_chunk = cols >= 128 ? 1 : 16`). Falls back inline below threshold.
+
+#### `mapBlock2Mat2`
+
+```c
+void mapBlock2Mat2(Mat2 *dst, const Mat2 *a, const Mat2 *b, MatBlock2Fn fn,
+                   void *ctx);
+```
+
+- **Operation**: Binary block-level transform invoking `fn(dst_slice, a_slice, b_slice, n, ctx)` on contiguous `float` slices of length `n` (`n > 0`), traversing strictly in row-major `(row, col)` order. `a` and `b` each independently support `[M|1, N|1]` broadcasting and arbitrary positive strides.
+- **Preconditions**: `dst`, `a`, `b`, `fn` non-`NULL`; `a->rows, b->rows ∈ {dst->rows, 1}`; `a->cols, b->cols ∈ {dst->cols, 1}`; `dst` must not self-overlap.
+- **Aliasing**:
+  - When `dst` is disjoint from `a` and `b`, disjoint output/input pointers are guaranteed to `fn` (`a` and `b` may alias each other).
+  - `dst` may be the exact same non-broadcast view as `a` and/or `b` (`fn` must tolerate `dst == a` / `dst == b`).
+  - Partial overlap or any broadcast input aliasing `dst` is **undefined behavior**.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Strictly sequential in row-major order; safe for stateful `ctx`. Densely packed / scalar-broadcast combinations flatten across 1-D chunks.
+
+#### `mapBlock2Mat2Parallel`
+
+```c
+void mapBlock2Mat2Parallel(Mat2 *dst, const Mat2 *a, const Mat2 *b,
+                           MatBlock2Fn fn, void *ctx);
+```
+
+- **Operation**: Parallel counterpart of `mapBlock2Mat2` partitioning disjoint ranges across the shared thread pool. Supports independent `[M|1, N|1]` broadcasting on `a` and `b`.
+- **Preconditions**: Same as `mapBlock2Mat2`, plus `fn` and `ctx` **must be thread-safe**.
+- **Aliasing**: Same aliasing contract as `mapBlock2Mat2`.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Shared thread pool at `MAT2_MAP_BLOCK_THREAD_MIN_WORK` (default `65,536` elements). When `dst` is densely packed and each of `a`, `b` is densely packed or scalar `[1, 1]`, partitions the 1-D span in **64-float** (`MAT2_MAP_BLOCK_PAR_ALIGN`) units (`min_chunk = 16` units); otherwise partitions rows (`min_chunk = cols >= 128 ? 1 : 16`). Falls back inline below threshold.
 
 ---
 
 ### 5.3 `Mat3` Elementwise Functions
 
-All `Mat3` elementwise functions require matching `(rows, cols)` across operands and allow any input operand to broadcast with `batch == 1` across the output's `batch` dimension (`in->batch == out->batch || in->batch == 1`). Arbitrary positive strides are supported, zero extents are safe no-ops, and output views must not self-overlap.
+All `Mat3` elementwise functions support independent NumPy-style broadcasting on all three axes (`in->batch ∈ {out->batch, 1}`, `in->rows ∈ {out->rows, 1}`, `in->cols ∈ {out->cols, 1}`) — row/column/scalar broadcasting is completely orthogonal to `batch == 1` broadcasting. Arbitrary positive strides are supported, zero extents are safe no-ops, output views must not self-overlap, **broadcast inputs must never alias the output**, and binary/in-place/`axpy` outputs must not overlap any input.
 
 #### `addMat3`
 
@@ -766,10 +843,10 @@ All `Mat3` elementwise functions require matching `(rows, cols)` across operands
 void addMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
 ```
 
-- **Operation**: `C[b] = A[b] + B[b]` (`A->batch == 1` and/or `B->batch == 1` broadcast across `C->batch`).
-- **Preconditions**: `C`, `A`, `B` non-`NULL`; equal `rows` and `cols`; `A->batch ∈ {C->batch, 1}`, `B->batch ∈ {C->batch, 1}`.
+- **Operation**: `C[b] = A[b] + B[b]` with independent `[B|1, M|1, N|1]` broadcasting on `A` and `B`.
+- **Preconditions**: `C`, `A`, `B` non-`NULL`; `A->batch, B->batch ∈ {C->batch, 1}`; `A->rows, B->rows ∈ {C->rows, 1}`; `A->cols, B->cols ∈ {C->cols, 1}`.
 - **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
-- **Parallelism**: SIMD when all three have `col_stride == 1` (with packed 1-D flattening and non-temporal stores gated by `MAT2_EW_NT_MIN_WORK` / `MAT2_EW_SLICE_NT_MIN_ELEMS`). Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `addMat2` if `batch * rows > UINT32_MAX`).
+- **Parallelism**: SIMD when `C->col_stride == 1` and each input has `col_stride == 1` or column/scalar broadcast (with packed 1-D flattening for all-packed or packed+scalar `[1, 1, 1]` operands, and non-temporal stores gated by `MAT2_EW_NT_MIN_WORK` / `MAT2_EW_SLICE_NT_MIN_ELEMS`). Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `addMat2` if `batch * rows > UINT32_MAX`).
 
 #### `addMat3InPlace`
 
@@ -777,10 +854,10 @@ void addMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
 void addMat3InPlace(Mat3 *A, const Mat3 *B);
 ```
 
-- **Operation**: `A[b] += B[b]` (`B->batch == 1` broadcasts across `A->batch`).
-- **Preconditions**: `A`, `B` non-`NULL`; equal `rows` and `cols`; `B->batch ∈ {A->batch, 1}`.
+- **Operation**: `A[b] += B[b]` with `[B|1, M|1, N|1]` broadcasting on `B`.
+- **Preconditions**: `A`, `B` non-`NULL`; `B->batch ∈ {A->batch, 1}`, `B->rows ∈ {A->rows, 1}`, `B->cols ∈ {A->cols, 1}`.
 - **Aliasing**: `A` must not overlap `B`.
-- **Parallelism**: SIMD when both have `col_stride == 1` (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (per-slice fallback if `batch * rows > UINT32_MAX`).
+- **Parallelism**: SIMD when `A->col_stride == 1` and `B` has `col_stride == 1` or column/scalar broadcast (with packed 1-D flattening for packed or scalar `B`). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (per-slice fallback if `batch * rows > UINT32_MAX`).
 
 #### `subtractMat3`
 
@@ -788,10 +865,10 @@ void addMat3InPlace(Mat3 *A, const Mat3 *B);
 void subtractMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
 ```
 
-- **Operation**: `C[b] = A[b] - B[b]` (elementwise subtraction; distinct from `subMat3` in `utils.h`, which constructs a zero-copy 3-D sub-tensor view). `A->batch == 1` and/or `B->batch == 1` broadcast slice `0` across all `C->batch` output slices.
-- **Preconditions**: `C`, `A`, `B` non-`NULL`; equal `rows` and `cols`; `A->batch ∈ {C->batch, 1}`, `B->batch ∈ {C->batch, 1}`.
+- **Operation**: `C[b] = A[b] - B[b]` (elementwise subtraction; distinct from `subMat3` in `utils.h`, which constructs a zero-copy 3-D sub-tensor view), with independent `[B|1, M|1, N|1]` broadcasting on `A` and `B`.
+- **Preconditions**: `C`, `A`, `B` non-`NULL`; `A->batch, B->batch ∈ {C->batch, 1}`; `A->rows, B->rows ∈ {C->rows, 1}`; `A->cols, B->cols ∈ {C->cols, 1}`.
 - **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
-- **Parallelism**: SIMD when all three have `col_stride == 1` (with packed 1-D flattening and non-temporal stores gated by `MAT2_EW_NT_MIN_WORK` / `MAT2_EW_SLICE_NT_MIN_ELEMS`). Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `subtractMat2` if `batch * rows > UINT32_MAX`).
+- **Parallelism**: SIMD when `C->col_stride == 1` and each input has `col_stride == 1` or column/scalar broadcast (with packed 1-D flattening and non-temporal stores gated by `MAT2_EW_NT_MIN_WORK` / `MAT2_EW_SLICE_NT_MIN_ELEMS`). Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `subtractMat2` if `batch * rows > UINT32_MAX`).
 
 #### `subtractMat3InPlace`
 
@@ -799,10 +876,10 @@ void subtractMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
 void subtractMat3InPlace(Mat3 *A, const Mat3 *B);
 ```
 
-- **Operation**: `A[b] -= B[b]` (in-place elementwise subtraction; `B->batch == 1` broadcasts slice `0` across all `A->batch` slices).
-- **Preconditions**: `A`, `B` non-`NULL`; equal `rows` and `cols`; `B->batch ∈ {A->batch, 1}`.
-- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
-- **Parallelism**: SIMD when both have `col_stride == 1` (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `subtractMat2InPlace` if `batch * rows > UINT32_MAX`).
+- **Operation**: `A[b] -= B[b]` (in-place elementwise subtraction) with `[B|1, M|1, N|1]` broadcasting on `B`.
+- **Preconditions**: `A`, `B` non-`NULL`; `B->batch ∈ {A->batch, 1}`, `B->rows ∈ {A->rows, 1}`, `B->cols ∈ {A->cols, 1}`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B` or broadcast `B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when `A->col_stride == 1` and `B` has `col_stride == 1` or column/scalar broadcast (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `subtractMat2InPlace` if `batch * rows > UINT32_MAX`).
 
 #### `mulElemMat3`
 
@@ -810,10 +887,10 @@ void subtractMat3InPlace(Mat3 *A, const Mat3 *B);
 void mulElemMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
 ```
 
-- **Operation**: `C[b] = A[b] * B[b]` (Hadamard / elementwise product; distinct from batched matrix multiplication `mulMat3` in `mul.h`). `A->batch == 1` and/or `B->batch == 1` broadcast slice `0` across all `C->batch` output slices.
-- **Preconditions**: `C`, `A`, `B` non-`NULL`; equal `rows` and `cols`; `A->batch ∈ {C->batch, 1}`, `B->batch ∈ {C->batch, 1}`.
+- **Operation**: `C[b] = A[b] * B[b]` (Hadamard / elementwise product; distinct from batched matrix multiplication `mulMat3` in `mul.h`), with independent `[B|1, M|1, N|1]` broadcasting on `A` and `B`.
+- **Preconditions**: `C`, `A`, `B` non-`NULL`; `A->batch, B->batch ∈ {C->batch, 1}`; `A->rows, B->rows ∈ {C->rows, 1}`; `A->cols, B->cols ∈ {C->cols, 1}`.
 - **Aliasing**: `C` must not overlap `A` or `B`. `A` and `B` may alias each other.
-- **Parallelism**: SIMD when all three have `col_stride == 1` (with packed 1-D flattening and non-temporal stores gated by `MAT2_EW_NT_MIN_WORK` / `MAT2_EW_SLICE_NT_MIN_ELEMS`). Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `mulElemMat2` if `batch * rows > UINT32_MAX`).
+- **Parallelism**: SIMD when `C->col_stride == 1` and each input has `col_stride == 1` or column/scalar broadcast (with packed 1-D flattening and non-temporal stores gated by `MAT2_EW_NT_MIN_WORK` / `MAT2_EW_SLICE_NT_MIN_ELEMS`). Flattens `C->batch * C->rows` onto the shared thread pool (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `mulElemMat2` if `batch * rows > UINT32_MAX`).
 
 #### `mulElemMat3InPlace`
 
@@ -821,10 +898,10 @@ void mulElemMat3(Mat3 *C, const Mat3 *A, const Mat3 *B);
 void mulElemMat3InPlace(Mat3 *A, const Mat3 *B);
 ```
 
-- **Operation**: `A[b] *= B[b]` (in-place Hadamard / elementwise product; `B->batch == 1` broadcasts slice `0` across all `A->batch` slices).
-- **Preconditions**: `A`, `B` non-`NULL`; equal `rows` and `cols`; `B->batch ∈ {A->batch, 1}`.
-- **Aliasing**: `A` must not overlap `B` (including `A == B`; internal contiguous SIMD kernels declare `restrict` pointers).
-- **Parallelism**: SIMD when both have `col_stride == 1` (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `mulElemMat2InPlace` if `batch * rows > UINT32_MAX`).
+- **Operation**: `A[b] *= B[b]` (in-place Hadamard / elementwise product) with `[B|1, M|1, N|1]` broadcasting on `B`.
+- **Preconditions**: `A`, `B` non-`NULL`; `B->batch ∈ {A->batch, 1}`, `B->rows ∈ {A->rows, 1}`, `B->cols ∈ {A->cols, 1}`.
+- **Aliasing**: `A` must not overlap `B` (including `A == B` or broadcast `B`; internal contiguous SIMD kernels declare `restrict` pointers).
+- **Parallelism**: SIMD when `A->col_stride == 1` and `B` has `col_stride == 1` or column/scalar broadcast (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (falls back to per-slice `mulElemMat2InPlace` if `batch * rows > UINT32_MAX`).
 
 #### `axpyMat3`
 
@@ -832,10 +909,10 @@ void mulElemMat3InPlace(Mat3 *A, const Mat3 *B);
 void axpyMat3(Mat3 *Y, float alpha, const Mat3 *X);
 ```
 
-- **Operation**: `Y[b] += alpha * X[b]` (`X->batch == 1` broadcasts across `Y->batch`).
-- **Preconditions**: `Y`, `X` non-`NULL`; equal `rows` and `cols`; `X->batch ∈ {Y->batch, 1}`.
+- **Operation**: `Y[b] += alpha * X[b]` with `[B|1, M|1, N|1]` broadcasting on `X`.
+- **Preconditions**: `Y`, `X` non-`NULL`; `X->batch ∈ {Y->batch, 1}`, `X->rows ∈ {Y->rows, 1}`, `X->cols ∈ {Y->cols, 1}`.
 - **Aliasing**: `Y` must not overlap `X`.
-- **Parallelism**: SIMD FMA when both have `col_stride == 1` (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (per-slice fallback if `batch * rows > UINT32_MAX`).
+- **Parallelism**: SIMD FMA when `Y->col_stride == 1` and `X` has `col_stride == 1` or column/scalar broadcast (with packed 1-D flattening). Flattened `(batch, row)` dispatch (`min_chunk = cols >= 128 ? 1 : 16`) at `MAT2_ELEMENTWISE_THREAD_MIN_WORK` (per-slice fallback if `batch * rows > UINT32_MAX`).
 
 #### `mapMat3`
 
@@ -843,11 +920,11 @@ void axpyMat3(Mat3 *Y, float alpha, const Mat3 *X);
 void mapMat3(Mat3 *dst, const Mat3 *src, MatMapFn fn, void *ctx);
 ```
 
-- **Operation**: `dst[b, i, j] = fn(src[b, i, j], ctx)` evaluated sequentially in strict `(batch, row, col)` order. Supports `src->batch == 1` broadcast across `dst->batch`.
-- **Preconditions**: `dst`, `src`, `fn` non-`NULL`; equal `rows` and `cols`; `src->batch ∈ {dst->batch, 1}`.
+- **Operation**: `dst[b, i, j] = fn(src[b, i, j], ctx)` evaluated sequentially in strict `(batch, row, col)` order. Supports independent `[B|1, M|1, N|1]` broadcasting on `src`.
+- **Preconditions**: `dst`, `src`, `fn` non-`NULL`; `src->batch ∈ {dst->batch, 1}`, `src->rows ∈ {dst->rows, 1}`, `src->cols ∈ {dst->cols, 1}`.
 - **Aliasing**:
-  - `src` is never modified unless `dst` is the **exact same view** as `src` (valid **only** when `src->batch == dst->batch`).
-  - Partial overlap OR a **broadcast `src` (`src->batch == 1, dst->batch > 1`) aliasing any slice of `dst`** is **undefined behavior**.
+  - `src` is never modified unless `dst` is the **exact same non-broadcast view** as `src` (`src->batch == dst->batch && src->rows == dst->rows && src->cols == dst->cols`).
+  - Partial overlap OR any **broadcast `src` aliasing `dst`** is **undefined behavior**.
 - **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
 - **Parallelism**: Strictly sequential; safe for stateful callbacks.
 
@@ -857,11 +934,61 @@ void mapMat3(Mat3 *dst, const Mat3 *src, MatMapFn fn, void *ctx);
 void mapMat3Parallel(Mat3 *dst, const Mat3 *src, MatMapFn fn, void *ctx);
 ```
 
-- **Operation**: Parallel counterpart of `mapMat3` over flattened disjoint `(batch, row)` chunks on the shared thread pool (falls back to per-slice `mapMat2Parallel` if `batch * rows > UINT32_MAX`). Supports `src->batch == 1` broadcast.
+- **Operation**: Parallel counterpart of `mapMat3` over flattened disjoint `(batch, row)` chunks on the shared thread pool (falls back to per-slice `mapMat2Parallel` if `batch * rows > UINT32_MAX`). Supports independent `[B|1, M|1, N|1]` broadcasting on `src`.
 - **Preconditions**: Same as `mapMat3`, plus `fn` **must be thread-safe** with respect to `ctx`.
-- **Aliasing**: Same aliasing contract as `mapMat3` (exact `dst == src` valid only when `src->batch == dst->batch`; partial overlap or broadcast `src` aliasing `dst` is UB).
+- **Aliasing**: Same aliasing contract as `mapMat3` (exact non-broadcast `dst == src` only; partial overlap or broadcast `src` aliasing `dst` is UB).
 - **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
 - **Parallelism**: Shared thread pool when `(uint64_t)batch * rows * cols >= MAT2_MAP_THREAD_MIN_WORK` (default `65,536` elements; `min_chunk = cols >= 128 ? 1 : 16`).
+
+#### `mapBlockMat3`
+
+```c
+void mapBlockMat3(Mat3 *dst, const Mat3 *src, MatBlockFn fn, void *ctx);
+```
+
+- **Operation**: Unary block-level transform over `Mat3` invoking `fn(dst_slice, src_slice, n, ctx)` on contiguous `float` slices of length `n` (`n > 0`), traversing strictly in `(batch, row, col)` order. Supports independent `[B|1, M|1, N|1]` broadcasting on `src` and arbitrary positive strides.
+- **Preconditions**: `dst`, `src`, `fn` non-`NULL`; `src->batch ∈ {dst->batch, 1}`, `src->rows ∈ {dst->rows, 1}`, `src->cols ∈ {dst->cols, 1}`; `dst` must not self-overlap.
+- **Aliasing**: Disjoint `dst`/`src` guarantees disjoint pointers to `fn`; exact same non-broadcast view `dst == src` is permitted (`fn` must tolerate `dst == src`). Partial overlap or broadcast `src` aliasing `dst` is **undefined behavior**.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Strictly sequential in `(batch, row, col)` order; safe for stateful `ctx`. Densely packed views (or packed `dst` with scalar `[1, 1, 1]` `src`) flatten across the full 1-D span.
+
+#### `mapBlockMat3Parallel`
+
+```c
+void mapBlockMat3Parallel(Mat3 *dst, const Mat3 *src, MatBlockFn fn, void *ctx);
+```
+
+- **Operation**: Parallel counterpart of `mapBlockMat3` partitioning disjoint ranges across the shared thread pool. Supports independent `[B|1, M|1, N|1]` broadcasting on `src`.
+- **Preconditions**: Same as `mapBlockMat3`, plus `fn` and `ctx` **must be thread-safe**.
+- **Aliasing**: Same aliasing contract as `mapBlockMat3`.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Shared thread pool at `MAT2_MAP_BLOCK_THREAD_MIN_WORK` (default `65,536` elements). When `dst` is densely packed and `src` is densely packed or scalar `[1, 1, 1]`, partitions the 1-D span in **64-float** (`MAT2_MAP_BLOCK_PAR_ALIGN`) units (`min_chunk = 16` units); otherwise flattens `batch * rows` chunks (`min_chunk = cols >= 128 ? 1 : 16`, with per-slice `mapBlockMat2Parallel` fallback if `batch * rows > UINT32_MAX`).
+
+#### `mapBlock2Mat3`
+
+```c
+void mapBlock2Mat3(Mat3 *dst, const Mat3 *a, const Mat3 *b, MatBlock2Fn fn,
+                   void *ctx);
+```
+
+- **Operation**: Binary block-level transform over `Mat3` invoking `fn(dst_slice, a_slice, b_slice, n, ctx)` on contiguous `float` slices of length `n` (`n > 0`), traversing strictly in `(batch, row, col)` order. `a` and `b` each independently support `[B|1, M|1, N|1]` broadcasting and arbitrary positive strides.
+- **Preconditions**: `dst`, `a`, `b`, `fn` non-`NULL`; `a->batch, b->batch ∈ {dst->batch, 1}`; `a->rows, b->rows ∈ {dst->rows, 1}`; `a->cols, b->cols ∈ {dst->cols, 1}`; `dst` must not self-overlap.
+- **Aliasing**: Disjoint `dst` from inputs guarantees disjoint output/input pointers to `fn` (`a` and `b` may alias each other); exact same non-broadcast view `dst == a` and/or `dst == b` is permitted (`fn` must tolerate `dst == a` / `dst == b`). Partial overlap or any broadcast input aliasing `dst` is **undefined behavior**.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Strictly sequential in `(batch, row, col)` order; safe for stateful `ctx`. Densely packed / scalar `[1, 1, 1]` combinations flatten across the full 1-D span.
+
+#### `mapBlock2Mat3Parallel`
+
+```c
+void mapBlock2Mat3Parallel(Mat3 *dst, const Mat3 *a, const Mat3 *b,
+                           MatBlock2Fn fn, void *ctx);
+```
+
+- **Operation**: Parallel counterpart of `mapBlock2Mat3` partitioning disjoint ranges across the shared thread pool. Supports independent `[B|1, M|1, N|1]` broadcasting on `a` and `b`.
+- **Preconditions**: Same as `mapBlock2Mat3`, plus `fn` and `ctx` **must be thread-safe**.
+- **Aliasing**: Same aliasing contract as `mapBlock2Mat3`.
+- **Zero-dimension behavior**: Safe no-op; `fn` invoked 0 times.
+- **Parallelism**: Shared thread pool at `MAT2_MAP_BLOCK_THREAD_MIN_WORK` (default `65,536` elements). When `dst` is densely packed and each of `a`, `b` is densely packed or scalar `[1, 1, 1]`, partitions the 1-D span in **64-float** (`MAT2_MAP_BLOCK_PAR_ALIGN`) units (`min_chunk = 16` units); otherwise flattens `batch * rows` chunks (`min_chunk = cols >= 128 ? 1 : 16`, with per-slice `mapBlock2Mat2Parallel` fallback if `batch * rows > UINT32_MAX`).
 
 ---
 
@@ -1122,7 +1249,7 @@ static inline double timer_now_ms(void);
 
 ## 8. Compile-Time Configuration Macros
 
-All macros below are evaluated **when compiling `libmat.a`** (`mat/src/**/*.c`). Override them via compiler flags (`-DMACRO=value` / `/DMACRO=value`) during library build; defining them only in application `.c` files has no effect.
+All **24** overridable macros below (`23` `#ifndef` tuning macros plus `MAT2_FORCE_RUNTIME_AVX2`) are evaluated **when compiling `libmat.a`** (`mat/src/**/*.c`). Override them via compiler flags (`-DMACRO=value` / `/DMACRO=value`) during library build; defining them only in application `.c` files has no effect.
 
 | Macro | Defined In | Default Value | Effect |
 |---|---|---|---|
@@ -1133,12 +1260,15 @@ All macros below are evaluated **when compiling `libmat.a`** (`mat/src/**/*.c`).
 | `MATMUL_EPILOGUE_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 19)` (`524,288`) | Minimum output elements (`M * N` or `B * M * N`) before parallelizing standalone clear/scale epilogues (`alpha == 0.0f` or `K == 0`). |
 | `MATMUL_TINY_MAX_WORK` | `mat/src/kernels/gemm_kernel.h` | `4096u` | Maximum `M * N * K` multiply-add count (overflow-checked) for which `mulMat2`/`gemmMat2` (and `mulMat3`/`gemmMat3` single-batch & batch-parallel modes) with `M > 1 && N > 1` take the pack-free direct Tiny GEMM fast path instead of BLIS panel packing. |
 | `MATMUL_GEMV_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 19)` (`524,288`) | Minimum multiply-add work (`K * N` for `M == 1`, `K * M` for `N == 1`, or `B * M * N * K` in `gemmMat3` batch-parallel GEMV mode) before dispatching pack-free GEMV onto the shared thread pool. |
+| `MATMUL_SKINNY_THREAD_MIN_WORK` | `mat/src/kernels/gemm_kernel.h` | `(1u << 19)` (`524,288`) | Minimum `M * N * K` multiply-add count for `mulMat2`/`gemmMat2` (and single-batch / intra-slice `Mat3`) with `2 <= M <= 2 * MR`, `ceil(N / NR) >= 4`, and `active_threads > 1` to dispatch the Skinny GEMM N-parallel fast path instead of M-parallel BLIS packing. |
+| `MATMUL_SKINNY_KC` | `mat/src/kernels/gemm_kernel.h` | `256u` | `K`-dimension blocking size for the Skinny GEMM N-parallel fast path. Sizes stack-local `pa` (`2 * MAT2_GEMM_MAX_MR * MATMUL_SKINNY_KC * 4` bytes, `<= 16 KB`) and `pb` (`MAT2_GEMM_MAX_NR * MATMUL_SKINNY_KC * 4` bytes, `<= 16 KB`) so both stay L1D-resident with zero heap allocation and a single barrier over full `K`. |
 | `MATMUL_GEMV_ROWMAJOR_STRIP` | `mat/src/kernels/gemm_kernel.h` | `1024u` | Stack accumulator strip length (in `float`s; `4 KB` at default) used by pack-free row-major GEMV kernels (`b_col_stride == 1`) to keep output tiles L1D-resident with zero heap allocation. |
 | `MATMUL_GEMV_AX_BLOCK` | `mat/src/kernels/gemm_kernel.h` | `4096u` | Stack staging buffer length (in `float`s; `16 KB` at default) used by pack-free column-major GEMV kernels (`b_row_stride == 1`) to prepare scaled/gathered `alpha * A` blocks when `alpha != 1.0f` or the vector stride `!= 1` (zero heap allocation). |
 | `MAT3_INTRA_SLICE_MIN_WORK` | `mat/src/mat3/mul.c` | `(1ULL << 27)` (`134,217,728`, i.e., `512³`) | Per-slice `M * N * K` threshold at which `gemmMat3` (non-broadcast `B`, `M >= 4 * MR`) switches from batch-parallel to intra-slice parallel mode (`gemmMat2` per slice) to bound L2/SLC working set and avoid heterogeneous-core tail stragglers. |
 | `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 19)` (`524,288`) | Minimum element count before parallelizing bandwidth-bound ops: `addMat*`, `subtractMat*`, `mulElemMat*` (out-of-place and in-place), `axpyMat*`, `fillMat*`, `copyMat*`/`copySubMat*`, and all `reduce.h` reductions (`sumMat*`, `meanMat*`, `maxMat*`, `reduceSumMat*`, `reduceMeanMat*`, `reduceMaxMat*`, `argmaxMat*`). |
 | `MAT2_INIT_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 16)` (`65,536`) | Minimum element count before parallelizing `initMat2Parallel` and `initMat3Parallel`. |
 | `MAT2_MAP_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 16)` (`65,536`) | Minimum element count before parallelizing `mapMat2Parallel` and `mapMat3Parallel`. |
+| `MAT2_MAP_BLOCK_THREAD_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 16)` (`65,536`) | Minimum element count before parallelizing `mapBlockMat2Parallel`, `mapBlock2Mat2Parallel`, `mapBlockMat3Parallel`, and `mapBlock2Mat3Parallel` on the shared thread pool. |
 | `MAT2_TRANSPOSE_NT_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 22)` (`4,194,304`, i.e., 16 MiB/buf) | Minimum element count above which disjoint 2-D/3-D transpose copies (`copyMat2`/`copyMat3` with transposed unit-stride pairs) enable cache-line-aligned non-temporal stores (`stnp` on ARM64 NEON, `_mm256_stream_ps` + `_mm_sfence` on AVX2) to avoid write-allocate (RFO) DRAM traffic. |
 | `MAT2_EW_NT_MIN_WORK` | `mat/src/kernels/ew_kernel.h` | `(1u << 23)` (`8,388,608`, i.e., 32 MiB/buf) | Minimum element count above which contiguous pure-write 1-D kernels (`addMat*`, `subtractMat*`, `mulElemMat*`, `fillMat*`, and GEMM clear / out-of-place scale epilogues) enable non-temporal stores. Gated by `mat2EwShouldUseNt` (on ARM64 NEON, single-threaded runs keep regular cached stores while multi-threaded runs and x86-64 AVX2 emit NT stores). Set to `UINT64_MAX` to disable. |
 | `MAT2_EW_SLICE_NT_MIN_ELEMS` | `mat/src/kernels/ew_kernel.h` | `4096u` | Minimum per-slice element count (`rows * cols`) required for non-packed `Mat3` pure-write operations (`addMat3`, `subtractMat3`, `mulElemMat3`, `fillMat3`, GEMM clear / out-of-place scale, and non-packed contiguous `copyMat3`) to enable non-temporal stores, preventing repeated alignment peeling and x86 `_mm_sfence` overhead on tiny slices. Fully packed 3-D tensors flatten across batches and bypass this floor. |

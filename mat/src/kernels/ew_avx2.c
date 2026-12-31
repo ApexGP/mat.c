@@ -22,6 +22,14 @@
 #define MAT2_EW_SCALE_IP_NAME mat2EwScaleInPlaceAvx2
 #define MAT2_EW_FILL_NAME mat2EwFillAvx2
 #define MAT2_EW_COPY_NT_NAME mat2EwCopyNtAvx2
+#define MAT2_EW_ADD_COL_NAME mat2EwAddColAvx2
+#define MAT2_EW_SUB_COL_NAME mat2EwSubColAvx2
+#define MAT2_EW_MUL_COL_NAME mat2EwMulColAvx2
+#define MAT2_EW_ADD_IP_COL_NAME mat2EwAddInPlaceColAvx2
+#define MAT2_EW_SUB_IP_COL_NAME mat2EwSubInPlaceColAvx2
+#define MAT2_EW_MUL_IP_COL_NAME mat2EwMulInPlaceColAvx2
+#define MAT2_EW_AXPY_COL_NAME mat2EwAxpyColAvx2
+#define MAT2_EW_BIN_COLCOL_NAME mat2EwBinaryColColAvx2
 #define MAT2_EW_COPY_TRANS_NAME mat2EwCopyTransposedAvx2
 #define MAT2_EW_TRANS_SQ_IP_NAME mat2EwTransposeSquareInPlaceBlockRowAvx2
 #define MAT2_EW_SUM1D_NAME mat2EwSum1DAvx2
@@ -43,6 +51,14 @@
 #define MAT2_EW_SCALE_IP_NAME mat2EwScaleInPlaceContiguous
 #define MAT2_EW_FILL_NAME mat2EwFillContiguous
 #define MAT2_EW_COPY_NT_NAME mat2EwCopyNtContiguous
+#define MAT2_EW_ADD_COL_NAME mat2EwAddColContiguous
+#define MAT2_EW_SUB_COL_NAME mat2EwSubColContiguous
+#define MAT2_EW_MUL_COL_NAME mat2EwMulColContiguous
+#define MAT2_EW_ADD_IP_COL_NAME mat2EwAddInPlaceColContiguous
+#define MAT2_EW_SUB_IP_COL_NAME mat2EwSubInPlaceColContiguous
+#define MAT2_EW_MUL_IP_COL_NAME mat2EwMulInPlaceColContiguous
+#define MAT2_EW_AXPY_COL_NAME mat2EwAxpyColContiguous
+#define MAT2_EW_BIN_COLCOL_NAME mat2EwBinaryColColContiguous
 #define MAT2_EW_COPY_TRANS_NAME mat2EwCopyTransposed
 #define MAT2_EW_TRANS_SQ_IP_NAME mat2EwTransposeSquareInPlaceBlockRow
 #define MAT2_EW_SUM1D_NAME mat2EwSum1D
@@ -690,6 +706,428 @@ void MAT2_EW_COPY_NT_NAME(float *restrict dst, const float *restrict src,
     for (uint32_t i = m0; i < m1; ++i) {
       avx2_ew_copy_nt_1d(dst + (size_t)i * dst_row_stride,
                          src + (size_t)i * src_row_stride, (size_t)N, &did_nt);
+    }
+  }
+  if (did_nt)
+    _mm_sfence();
+  MAT2_AVX2_EXIT();
+}
+
+// ======================= Col / Scalar Broadcast =============================
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_add_col_1d(float *restrict cr,
+                                      const float *restrict vr, float sv,
+                                      __m256 vs, size_t count, int use_nt,
+                                      int *did_nt) {
+  size_t j = 0;
+  if (use_nt && count >= 64u && (((uintptr_t)cr & 3u) == 0u)) {
+    const size_t peel = (16u - (size_t)(((uintptr_t)cr >> 2) & 15u)) & 15u;
+    for (; j < peel; ++j)
+      cr[j] = vr[j] + sv;
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 0u), vs));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 8u), vs));
+      _mm256_stream_ps(cr + j + 16u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 16u), vs));
+      _mm256_stream_ps(cr + j + 24u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 24u), vs));
+    }
+    if (j + 16u <= count) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 0u), vs));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 8u), vs));
+      j += 16u;
+    }
+    *did_nt = 1;
+  } else {
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_storeu_ps(cr + j + 0u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 0u), vs));
+      _mm256_storeu_ps(cr + j + 8u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 8u), vs));
+      _mm256_storeu_ps(cr + j + 16u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 16u), vs));
+      _mm256_storeu_ps(cr + j + 24u,
+                       _mm256_add_ps(_mm256_loadu_ps(vr + j + 24u), vs));
+    }
+  }
+  for (; j + 8u <= count; j += 8u)
+    _mm256_storeu_ps(cr + j, _mm256_add_ps(_mm256_loadu_ps(vr + j), vs));
+  for (; j < count; ++j)
+    cr[j] = vr[j] + sv;
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_ADD_COL_NAME(float *restrict c, const float *restrict v,
+                          const float *restrict s, uint32_t N, uint32_t m0,
+                          uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                          uint32_t s_rs, int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  int did_nt = 0;
+  if (s_rs == 0u && c_rs == N && v_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t total = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_add_col_1d(c + off, v + off, sv, _mm256_set1_ps(sv), total, use_nt,
+                       &did_nt);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float sv = s[(size_t)i * s_rs];
+      avx2_ew_add_col_1d(c + (size_t)i * c_rs, v + (size_t)i * v_rs, sv,
+                         _mm256_set1_ps(sv), (size_t)N, use_nt, &did_nt);
+    }
+  }
+  if (did_nt)
+    _mm_sfence();
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_sub_col_1d(float *restrict cr,
+                                      const float *restrict vr, float sv,
+                                      __m256 vs, size_t count, int use_nt,
+                                      int *did_nt) {
+  size_t j = 0;
+  if (use_nt && count >= 64u && (((uintptr_t)cr & 3u) == 0u)) {
+    const size_t peel = (16u - (size_t)(((uintptr_t)cr >> 2) & 15u)) & 15u;
+    for (; j < peel; ++j)
+      cr[j] = vr[j] - sv;
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 0u), vs));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 8u), vs));
+      _mm256_stream_ps(cr + j + 16u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 16u), vs));
+      _mm256_stream_ps(cr + j + 24u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 24u), vs));
+    }
+    if (j + 16u <= count) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 0u), vs));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 8u), vs));
+      j += 16u;
+    }
+    *did_nt = 1;
+  } else {
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_storeu_ps(cr + j + 0u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 0u), vs));
+      _mm256_storeu_ps(cr + j + 8u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 8u), vs));
+      _mm256_storeu_ps(cr + j + 16u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 16u), vs));
+      _mm256_storeu_ps(cr + j + 24u,
+                       _mm256_sub_ps(_mm256_loadu_ps(vr + j + 24u), vs));
+    }
+  }
+  for (; j + 8u <= count; j += 8u)
+    _mm256_storeu_ps(cr + j, _mm256_sub_ps(_mm256_loadu_ps(vr + j), vs));
+  for (; j < count; ++j)
+    cr[j] = vr[j] - sv;
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_rsub_col_1d(float *restrict cr,
+                                       const float *restrict vr, float sv,
+                                       __m256 vs, size_t count, int use_nt,
+                                       int *did_nt) {
+  size_t j = 0;
+  if (use_nt && count >= 64u && (((uintptr_t)cr & 3u) == 0u)) {
+    const size_t peel = (16u - (size_t)(((uintptr_t)cr >> 2) & 15u)) & 15u;
+    for (; j < peel; ++j)
+      cr[j] = sv - vr[j];
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 0u)));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 8u)));
+      _mm256_stream_ps(cr + j + 16u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 16u)));
+      _mm256_stream_ps(cr + j + 24u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 24u)));
+    }
+    if (j + 16u <= count) {
+      _mm256_stream_ps(cr + j + 0u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 0u)));
+      _mm256_stream_ps(cr + j + 8u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 8u)));
+      j += 16u;
+    }
+    *did_nt = 1;
+  } else {
+    for (; j + 32u <= count; j += 32u) {
+      _mm256_storeu_ps(cr + j + 0u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 0u)));
+      _mm256_storeu_ps(cr + j + 8u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 8u)));
+      _mm256_storeu_ps(cr + j + 16u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 16u)));
+      _mm256_storeu_ps(cr + j + 24u,
+                       _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j + 24u)));
+    }
+  }
+  for (; j + 8u <= count; j += 8u)
+    _mm256_storeu_ps(cr + j, _mm256_sub_ps(vs, _mm256_loadu_ps(vr + j)));
+  for (; j < count; ++j)
+    cr[j] = sv - vr[j];
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_SUB_COL_NAME(float *restrict c, const float *restrict v,
+                          const float *restrict s, uint32_t N, uint32_t m0,
+                          uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                          uint32_t s_rs, int reverse, int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  int did_nt = 0;
+  if (!reverse) {
+    if (s_rs == 0u && c_rs == N && v_rs == N) {
+      const float sv = s[0];
+      const size_t off = (size_t)m0 * (size_t)N;
+      const size_t total = (size_t)(m1 - m0) * (size_t)N;
+      avx2_ew_sub_col_1d(c + off, v + off, sv, _mm256_set1_ps(sv), total,
+                         use_nt, &did_nt);
+    } else {
+      for (uint32_t i = m0; i < m1; ++i) {
+        const float sv = s[(size_t)i * s_rs];
+        avx2_ew_sub_col_1d(c + (size_t)i * c_rs, v + (size_t)i * v_rs, sv,
+                           _mm256_set1_ps(sv), (size_t)N, use_nt, &did_nt);
+      }
+    }
+  } else {
+    if (s_rs == 0u && c_rs == N && v_rs == N) {
+      const float sv = s[0];
+      const size_t off = (size_t)m0 * (size_t)N;
+      const size_t total = (size_t)(m1 - m0) * (size_t)N;
+      avx2_ew_rsub_col_1d(c + off, v + off, sv, _mm256_set1_ps(sv), total,
+                          use_nt, &did_nt);
+    } else {
+      for (uint32_t i = m0; i < m1; ++i) {
+        const float sv = s[(size_t)i * s_rs];
+        avx2_ew_rsub_col_1d(c + (size_t)i * c_rs, v + (size_t)i * v_rs, sv,
+                            _mm256_set1_ps(sv), (size_t)N, use_nt, &did_nt);
+      }
+    }
+  }
+  if (did_nt)
+    _mm_sfence();
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_MUL_COL_NAME(float *restrict c, const float *restrict v,
+                          const float *restrict s, uint32_t N, uint32_t m0,
+                          uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                          uint32_t s_rs, int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  int did_nt = 0;
+  if (s_rs == 0u && c_rs == N && v_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t total = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_scale_1d(c + off, v + off, sv, _mm256_set1_ps(sv), total, use_nt,
+                     &did_nt);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float sv = s[(size_t)i * s_rs];
+      avx2_ew_scale_1d(c + (size_t)i * c_rs, v + (size_t)i * v_rs, sv,
+                       _mm256_set1_ps(sv), (size_t)N, use_nt, &did_nt);
+    }
+  }
+  if (did_nt)
+    _mm_sfence();
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_add_in_place_col_1d(float *restrict ar, float sv,
+                                               __m256 vs, size_t count) {
+  size_t j = 0;
+  for (; j + 32u <= count; j += 32u) {
+    _mm256_storeu_ps(ar + j + 0u,
+                     _mm256_add_ps(_mm256_loadu_ps(ar + j + 0u), vs));
+    _mm256_storeu_ps(ar + j + 8u,
+                     _mm256_add_ps(_mm256_loadu_ps(ar + j + 8u), vs));
+    _mm256_storeu_ps(ar + j + 16u,
+                     _mm256_add_ps(_mm256_loadu_ps(ar + j + 16u), vs));
+    _mm256_storeu_ps(ar + j + 24u,
+                     _mm256_add_ps(_mm256_loadu_ps(ar + j + 24u), vs));
+  }
+  for (; j + 8u <= count; j += 8u)
+    _mm256_storeu_ps(ar + j, _mm256_add_ps(_mm256_loadu_ps(ar + j), vs));
+  for (; j < count; ++j)
+    ar[j] += sv;
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_ADD_IP_COL_NAME(float *restrict a, const float *restrict s,
+                             uint32_t N, uint32_t m0, uint32_t m1,
+                             uint32_t a_rs, uint32_t s_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (s_rs == 0u && a_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_add_in_place_col_1d(a + off, sv, _mm256_set1_ps(sv), count);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float sv = s[(size_t)i * s_rs];
+      avx2_ew_add_in_place_col_1d(a + (size_t)i * a_rs, sv, _mm256_set1_ps(sv),
+                                  (size_t)N);
+    }
+  }
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_sub_in_place_col_1d(float *restrict ar, float sv,
+                                               __m256 vs, size_t count) {
+  size_t j = 0;
+  for (; j + 32u <= count; j += 32u) {
+    _mm256_storeu_ps(ar + j + 0u,
+                     _mm256_sub_ps(_mm256_loadu_ps(ar + j + 0u), vs));
+    _mm256_storeu_ps(ar + j + 8u,
+                     _mm256_sub_ps(_mm256_loadu_ps(ar + j + 8u), vs));
+    _mm256_storeu_ps(ar + j + 16u,
+                     _mm256_sub_ps(_mm256_loadu_ps(ar + j + 16u), vs));
+    _mm256_storeu_ps(ar + j + 24u,
+                     _mm256_sub_ps(_mm256_loadu_ps(ar + j + 24u), vs));
+  }
+  for (; j + 8u <= count; j += 8u)
+    _mm256_storeu_ps(ar + j, _mm256_sub_ps(_mm256_loadu_ps(ar + j), vs));
+  for (; j < count; ++j)
+    ar[j] -= sv;
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_SUB_IP_COL_NAME(float *restrict a, const float *restrict s,
+                             uint32_t N, uint32_t m0, uint32_t m1,
+                             uint32_t a_rs, uint32_t s_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (s_rs == 0u && a_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_sub_in_place_col_1d(a + off, sv, _mm256_set1_ps(sv), count);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float sv = s[(size_t)i * s_rs];
+      avx2_ew_sub_in_place_col_1d(a + (size_t)i * a_rs, sv, _mm256_set1_ps(sv),
+                                  (size_t)N);
+    }
+  }
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_MUL_IP_COL_NAME(float *restrict a, const float *restrict s,
+                             uint32_t N, uint32_t m0, uint32_t m1,
+                             uint32_t a_rs, uint32_t s_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (s_rs == 0u && a_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_scale_in_place_1d(a + off, sv, _mm256_set1_ps(sv), count);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float sv = s[(size_t)i * s_rs];
+      avx2_ew_scale_in_place_1d(a + (size_t)i * a_rs, sv, _mm256_set1_ps(sv),
+                                (size_t)N);
+    }
+  }
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+static inline void avx2_ew_axpy_col_1d(float *restrict yr, float alpha,
+                                       __m256 va, float xv, __m256 vx,
+                                       size_t count) {
+  size_t j = 0;
+  for (; j + 32u <= count; j += 32u) {
+    _mm256_storeu_ps(yr + j + 0u,
+                     _mm256_fmadd_ps(va, vx, _mm256_loadu_ps(yr + j + 0u)));
+    _mm256_storeu_ps(yr + j + 8u,
+                     _mm256_fmadd_ps(va, vx, _mm256_loadu_ps(yr + j + 8u)));
+    _mm256_storeu_ps(yr + j + 16u,
+                     _mm256_fmadd_ps(va, vx, _mm256_loadu_ps(yr + j + 16u)));
+    _mm256_storeu_ps(yr + j + 24u,
+                     _mm256_fmadd_ps(va, vx, _mm256_loadu_ps(yr + j + 24u)));
+  }
+  for (; j + 8u <= count; j += 8u) {
+    _mm256_storeu_ps(yr + j, _mm256_fmadd_ps(va, vx, _mm256_loadu_ps(yr + j)));
+  }
+  for (; j < count; ++j)
+    yr[j] += alpha * xv;
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_AXPY_COL_NAME(float *restrict y, const float *restrict x,
+                           float alpha, uint32_t N, uint32_t m0, uint32_t m1,
+                           uint32_t y_rs, uint32_t x_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  const __m256 va = _mm256_set1_ps(alpha);
+  if (x_rs == 0u && y_rs == N) {
+    const float xv = x[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_axpy_col_1d(y + off, alpha, va, xv, _mm256_set1_ps(xv), count);
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float xv = x[(size_t)i * x_rs];
+      avx2_ew_axpy_col_1d(y + (size_t)i * y_rs, alpha, va, xv,
+                          _mm256_set1_ps(xv), (size_t)N);
+    }
+  }
+  MAT2_AVX2_EXIT();
+}
+
+MAT2_AVX2_ATTR
+void MAT2_EW_BIN_COLCOL_NAME(float *restrict c, const float *restrict a,
+                             const float *restrict b, uint32_t N, uint32_t m0,
+                             uint32_t m1, uint32_t c_rs, uint32_t a_rs,
+                             uint32_t b_rs, int op, int use_nt) {
+  if (m0 >= m1 || N == 0)
+    return;
+  assert(op >= 0 && op <= 2);
+  int did_nt = 0;
+  if (a_rs == 0u && b_rs == 0u && c_rs == N) {
+    const float av = a[0];
+    const float bv = b[0];
+    const float val =
+        (op == 0) ? (av + bv) : ((op == 1) ? (av - bv) : (av * bv));
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t total = (size_t)(m1 - m0) * (size_t)N;
+    avx2_ew_fill_1d(c + off, val, _mm256_set1_ps(val), total, use_nt, &did_nt);
+  } else if (op == 0) {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float val = a[(size_t)i * a_rs] + b[(size_t)i * b_rs];
+      avx2_ew_fill_1d(c + (size_t)i * c_rs, val, _mm256_set1_ps(val), (size_t)N,
+                      use_nt, &did_nt);
+    }
+  } else if (op == 1) {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float val = a[(size_t)i * a_rs] - b[(size_t)i * b_rs];
+      avx2_ew_fill_1d(c + (size_t)i * c_rs, val, _mm256_set1_ps(val), (size_t)N,
+                      use_nt, &did_nt);
+    }
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float val = a[(size_t)i * a_rs] * b[(size_t)i * b_rs];
+      avx2_ew_fill_1d(c + (size_t)i * c_rs, val, _mm256_set1_ps(val), (size_t)N,
+                      use_nt, &did_nt);
     }
   }
   if (did_nt)

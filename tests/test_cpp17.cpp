@@ -15,6 +15,19 @@ float cpp_scale_fn(float x, void *ctx) {
   const float *k = static_cast<const float *>(ctx);
   return x * (*k);
 }
+
+void cpp_block_scale_fn(float *dst, const float *src, uint32_t n, void *ctx) {
+  const float *k = static_cast<const float *>(ctx);
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = src[i] * (*k);
+}
+
+void cpp_block2_axpy_fn(float *dst, const float *a, const float *b, uint32_t n,
+                        void *ctx) {
+  const float *k = static_cast<const float *>(ctx);
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = a[i] + (*k) * b[i];
+}
 }
 
 int main() {
@@ -188,6 +201,84 @@ int main() {
          r3_out[3] == 7.0f);
   argmaxMat3(idx3, &R3, 2);
   assert(idx3[0] == 1u && idx3[1] == 0u && idx3[2] == 0u && idx3[3] == 1u);
+
+  // P1: Mat2 broadcast elementwise, block map, and [1, N] GEMM bias.
+  float row2_buf[2] = {10.0f, 20.0f};
+  float col2_buf[2] = {2.0f, 3.0f};
+  Mat2 Row2{1, 2, 2, 1, row2_buf};
+  Mat2 Col2{2, 1, 1, 1, col2_buf};
+
+  addMat2(&C, &A, &Row2);
+  assert(c[0] == 11.0f && c[1] == 22.0f && c[2] == 13.0f && c[3] == 24.0f);
+  addMat2InPlace(&C, &Col2);
+  assert(c[0] == 13.0f && c[1] == 24.0f && c[2] == 16.0f && c[3] == 27.0f);
+  subtractMat2(&C, &Row2, &Col2);
+  assert(c[0] == 8.0f && c[1] == 18.0f && c[2] == 7.0f && c[3] == 17.0f);
+  subtractMat2InPlace(&C, &Row2);
+  assert(c[0] == -2.0f && c[1] == -2.0f && c[2] == -3.0f && c[3] == -3.0f);
+  mulElemMat2(&C, &A, &Col2);
+  assert(c[0] == 2.0f && c[1] == 4.0f && c[2] == 9.0f && c[3] == 12.0f);
+  mulElemMat2InPlace(&C, &Row2);
+  assert(c[0] == 20.0f && c[1] == 80.0f && c[2] == 90.0f && c[3] == 240.0f);
+  axpyMat2(&C, 0.5f, &Row2);
+  assert(c[0] == 25.0f && c[1] == 90.0f && c[2] == 95.0f && c[3] == 250.0f);
+
+  mapBlockMat2(&D, &Row2, cpp_block_scale_fn, &k2);
+  assert(d[0] == 20.0f && d[1] == 40.0f && d[2] == 20.0f && d[3] == 40.0f);
+  mapBlockMat2Parallel(&D, &Col2, cpp_block_scale_fn, &k3);
+  assert(d[0] == 6.0f && d[1] == 6.0f && d[2] == 9.0f && d[3] == 9.0f);
+  mapBlock2Mat2(&D, &A, &Row2, cpp_block2_axpy_fn, &k2);
+  assert(d[0] == 21.0f && d[1] == 42.0f && d[2] == 23.0f && d[3] == 44.0f);
+  mapBlock2Mat2Parallel(&D, &Col2, &Row2, cpp_block2_axpy_fn, &k3);
+  assert(d[0] == 32.0f && d[1] == 62.0f && d[2] == 33.0f && d[3] == 63.0f);
+
+  gemmMat2(&C, &A, &B, 1.0f, &Row2, 2.0f);
+  assert(c[0] == 39.0f && c[1] == 62.0f && c[2] == 63.0f && c[3] == 90.0f);
+
+  // P1: Mat3 broadcast elementwise, block map, and [1, 1, N] GEMM bias.
+  float row3_buf[2] = {10.0f, 20.0f};
+  float col3_buf[2] = {2.0f, 3.0f};
+  Mat3 Row3{1, 1, 2, 2, 2, 1, row3_buf};
+  Mat3 Col3{1, 2, 1, 2, 1, 1, col3_buf};
+
+  addMat3(&C3, &A3, &Row3);
+  assert(c3[0] == 11.0f && c3[1] == 22.0f && c3[2] == 13.0f && c3[3] == 24.0f);
+  assert(c3[4] == 12.0f && c3[5] == 20.0f && c3[6] == 10.0f && c3[7] == 22.0f);
+  addMat3InPlace(&C3, &Col3);
+  assert(c3[0] == 13.0f && c3[1] == 24.0f && c3[2] == 16.0f && c3[3] == 27.0f);
+  assert(c3[4] == 14.0f && c3[5] == 22.0f && c3[6] == 13.0f && c3[7] == 25.0f);
+  subtractMat3(&C3, &Row3, &Col3);
+  assert(c3[0] == 8.0f && c3[1] == 18.0f && c3[2] == 7.0f && c3[3] == 17.0f);
+  assert(c3[4] == 8.0f && c3[5] == 18.0f && c3[6] == 7.0f && c3[7] == 17.0f);
+  subtractMat3InPlace(&C3, &Row3);
+  assert(c3[0] == -2.0f && c3[1] == -2.0f && c3[2] == -3.0f && c3[3] == -3.0f);
+  assert(c3[4] == -2.0f && c3[5] == -2.0f && c3[6] == -3.0f && c3[7] == -3.0f);
+  mulElemMat3(&C3, &A3, &Col3);
+  assert(c3[0] == 2.0f && c3[1] == 4.0f && c3[2] == 9.0f && c3[3] == 12.0f);
+  assert(c3[4] == 4.0f && c3[5] == 0.0f && c3[6] == 0.0f && c3[7] == 6.0f);
+  mulElemMat3InPlace(&C3, &Row3);
+  assert(c3[0] == 20.0f && c3[1] == 80.0f && c3[2] == 90.0f && c3[3] == 240.0f);
+  assert(c3[4] == 40.0f && c3[5] == 0.0f && c3[6] == 0.0f && c3[7] == 120.0f);
+  axpyMat3(&C3, 0.5f, &Row3);
+  assert(c3[0] == 25.0f && c3[1] == 90.0f && c3[2] == 95.0f && c3[3] == 250.0f);
+  assert(c3[4] == 45.0f && c3[5] == 10.0f && c3[6] == 5.0f && c3[7] == 130.0f);
+
+  mapBlockMat3(&M3, &Row3, cpp_block_scale_fn, &k2);
+  assert(m3[0] == 20.0f && m3[1] == 40.0f && m3[2] == 20.0f && m3[3] == 40.0f);
+  assert(m3[4] == 20.0f && m3[5] == 40.0f && m3[6] == 20.0f && m3[7] == 40.0f);
+  mapBlockMat3Parallel(&M3, &Col3, cpp_block_scale_fn, &k3);
+  assert(m3[0] == 6.0f && m3[1] == 6.0f && m3[2] == 9.0f && m3[3] == 9.0f);
+  assert(m3[4] == 6.0f && m3[5] == 6.0f && m3[6] == 9.0f && m3[7] == 9.0f);
+  mapBlock2Mat3(&M3, &A3, &Row3, cpp_block2_axpy_fn, &k2);
+  assert(m3[0] == 21.0f && m3[1] == 42.0f && m3[2] == 23.0f && m3[3] == 44.0f);
+  assert(m3[4] == 22.0f && m3[5] == 40.0f && m3[6] == 20.0f && m3[7] == 42.0f);
+  mapBlock2Mat3Parallel(&M3, &Col3, &Row3, cpp_block2_axpy_fn, &k3);
+  assert(m3[0] == 32.0f && m3[1] == 62.0f && m3[2] == 33.0f && m3[3] == 63.0f);
+  assert(m3[4] == 32.0f && m3[5] == 62.0f && m3[6] == 33.0f && m3[7] == 63.0f);
+
+  gemmMat3(&C3, &A3, &B3, 1.0f, &Row3, 2.0f);
+  assert(c3[0] == 39.0f && c3[1] == 62.0f && c3[2] == 63.0f && c3[3] == 90.0f);
+  assert(c3[4] == 22.0f && c3[5] == 46.0f && c3[6] == 30.0f && c3[7] == 54.0f);
 
   return 0;
 }

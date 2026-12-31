@@ -6002,6 +6002,1370 @@ static void test_reduce3(Rng *rng) {
   }
 }
 
+// ============================================================================
+// P1: Mat3 Broadcast Elementwise, Block Map, and GEMM Bias Tests
+// ============================================================================
+
+static int ptr_ranges_disjoint3(const void *p, size_t pn, const void *q,
+                                size_t qn) {
+  uintptr_t a0 = (uintptr_t)p;
+  uintptr_t a1 = a0 + pn * sizeof(float);
+  uintptr_t b0 = (uintptr_t)q;
+  uintptr_t b1 = b0 + qn * sizeof(float);
+  return (a1 <= b0) || (b1 <= a0);
+}
+
+static float get_bcast3(const Mat3 *m, uint32_t b, uint32_t i, uint32_t j) {
+  uint32_t bb = (m->batch == 1u) ? 0u : b;
+  uint32_t ri = (m->rows == 1u) ? 0u : i;
+  uint32_t cj = (m->cols == 1u) ? 0u : j;
+  return get3(m, bb, ri, cj);
+}
+
+typedef struct {
+  float *raw;
+  float *base;
+  size_t span;
+  size_t guard;
+  uint32_t store_b;
+  uint32_t store_m;
+  uint32_t store_n;
+  uint32_t store_rs;
+  uint32_t store_bs;
+  Mat3 view;
+} GuardedMat3;
+
+// perm_mode: 0 = identity (0,1,2), 1 = transposeMat3 (0,2,1),
+//            2 = permute (2,0,1), 3 = permute (1,2,0).
+static GuardedMat3 alloc_guarded_mat3(uint32_t B, uint32_t M, uint32_t N,
+                                      uint32_t rpad, uint32_t bpad,
+                                      int perm_mode, float sentinel) {
+  GuardedMat3 g;
+  g.guard = 16u;
+  if (perm_mode == 1) {
+    g.store_b = B;
+    g.store_m = N;
+    g.store_n = M;
+  } else if (perm_mode == 2) {
+    // base is [M, N, B], permute(2,0,1) -> [B, M, N]
+    g.store_b = M;
+    g.store_m = N;
+    g.store_n = B;
+  } else if (perm_mode == 3) {
+    // base is [N, B, M], permute(1,2,0) -> [B, M, N]
+    g.store_b = N;
+    g.store_m = B;
+    g.store_n = M;
+  } else {
+    g.store_b = B;
+    g.store_m = M;
+    g.store_n = N;
+  }
+  g.store_rs = g.store_n + rpad;
+  if (g.store_rs == 0u)
+    g.store_rs = 1u;
+  g.store_bs = g.store_m * g.store_rs + bpad;
+  if (g.store_bs == 0u)
+    g.store_bs = 1u;
+  g.span = (size_t)g.store_b * g.store_bs;
+  size_t total = g.guard + g.span + g.guard + 4u;
+  g.raw = (float *)malloc(total * sizeof(float));
+  for (size_t k = 0; k < total; ++k)
+    g.raw[k] = sentinel;
+  g.base = g.raw + g.guard;
+  Mat3 base_v = {g.store_b,  g.store_m, g.store_n, g.store_bs,
+                 g.store_rs, 1u,        g.base};
+  if (perm_mode == 1)
+    g.view = transposeMat3(&base_v);
+  else if (perm_mode == 2)
+    g.view = permuteMat3(&base_v, 2u, 0u, 1u);
+  else if (perm_mode == 3)
+    g.view = permuteMat3(&base_v, 1u, 2u, 0u);
+  else
+    g.view = base_v;
+  return g;
+}
+
+static void check_guarded_mat3(const char *tag, const GuardedMat3 *g,
+                               float sentinel) {
+  nt3_check_guards(tag, g->base, g->span, g->guard, sentinel);
+  if (g->store_b > 0u &&
+      (g->store_rs > g->store_n || g->store_bs > g->store_m * g->store_rs)) {
+    nt3_check_padding(tag, g->base, g->store_b, g->store_m, g->store_n,
+                      g->store_bs, g->store_rs, sentinel);
+  }
+}
+
+static void free_guarded_mat3(GuardedMat3 *g) {
+  free(g->raw);
+  g->raw = NULL;
+  g->base = NULL;
+}
+
+typedef struct {
+  uint64_t pos;
+  const float *exp_src;
+  int errors;
+} Map3BcastSeqCtx;
+
+static float map3_bcast_seq_cb(float x, void *ctx) {
+  Map3BcastSeqCtx *c = (Map3BcastSeqCtx *)ctx;
+  if (!float_bit_eq(x, c->exp_src[c->pos]))
+    ++c->errors;
+  float out = x * 1.5f + (float)((c->pos % 61u) + 1u) * 0.125f;
+  ++c->pos;
+  return out;
+}
+
+static float map3_bcast_pure_cb(float x, void *ctx) {
+  const float *k = (const float *)ctx;
+  return x * (*k) - 0.375f;
+}
+
+static void check_ew3_bcast_all64(const char *tag, uint32_t B, uint32_t M,
+                                  uint32_t N, uint32_t rpad, uint32_t bpad,
+                                  int perm_a, int perm_b, int perm_c,
+                                  Rng *rng) {
+  const float SENT = 54321.125f;
+  GuardedMat3 C = alloc_guarded_mat3(B, M, N, rpad, bpad, perm_c, SENT);
+  GuardedMat3 A_views[8];
+  GuardedMat3 B_views[8];
+
+  for (int mask = 0; mask < 8; ++mask) {
+    uint32_t sb = (mask & 4) ? 1u : B;
+    uint32_t sm = (mask & 2) ? 1u : M;
+    uint32_t sn = (mask & 1) ? 1u : N;
+    A_views[mask] = alloc_guarded_mat3(sb, sm, sn, rpad, bpad, perm_a, SENT);
+    B_views[mask] = alloc_guarded_mat3(sb, sm, sn, rpad, bpad, perm_b, SENT);
+    for (uint32_t b = 0; b < sb; ++b)
+      for (uint32_t i = 0; i < sm; ++i)
+        for (uint32_t j = 0; j < sn; ++j) {
+          A_views[mask].view.data[(size_t)b * A_views[mask].view.batch_stride +
+                                  (size_t)i * A_views[mask].view.row_stride +
+                                  (size_t)j * A_views[mask].view.col_stride] =
+              rng_f(rng) * 2.0f + 1.25f;
+          B_views[mask].view.data[(size_t)b * B_views[mask].view.batch_stride +
+                                  (size_t)i * B_views[mask].view.row_stride +
+                                  (size_t)j * B_views[mask].view.col_stride] =
+              rng_f(rng) * 2.0f - 3.5f;
+        }
+  }
+
+  // All 64 (8 A shapes x 8 B shapes) orthogonal 3-D broadcast combinations.
+  for (int ma = 0; ma < 8; ++ma) {
+    for (int mb = 0; mb < 8; ++mb) {
+      const Mat3 *A = &A_views[ma].view;
+      const Mat3 *Bm = &B_views[mb].view;
+
+      addMat3(&C.view, A, Bm);
+      for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp = get_bcast3(A, b, i, j) + get_bcast3(Bm, b, i, j);
+            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f) {
+              check_fail(tag, get3(&C.view, b, i, j), exp, b, i, j);
+              goto fail_early;
+            }
+          }
+
+      subtractMat3(&C.view, A, Bm);
+      for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp = get_bcast3(A, b, i, j) - get_bcast3(Bm, b, i, j);
+            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f) {
+              check_fail(tag, get3(&C.view, b, i, j), exp, b, i, j);
+              goto fail_early;
+            }
+          }
+
+      mulElemMat3(&C.view, A, Bm);
+      for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp = get_bcast3(A, b, i, j) * get_bcast3(Bm, b, i, j);
+            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-5f) {
+              check_fail(tag, get3(&C.view, b, i, j), exp, b, i, j);
+              goto fail_early;
+            }
+          }
+    }
+  }
+
+  // All 8 RHS shapes for InPlace ops, axpy (alpha=0, 1, -1.75), mapMat3[Par].
+  {
+    const float alphas[3] = {0.0f, 1.0f, -1.75f};
+    size_t elems = (size_t)B * M * N;
+    float *snap = (float *)malloc((elems + 1u) * sizeof(float));
+    float *exp_src = (float *)malloc((elems + 1u) * sizeof(float));
+    for (uint32_t b = 0; b < B; ++b)
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j)
+          snap[((size_t)b * M + i) * N + j] = get3(&A_views[0].view, b, i, j);
+
+    for (int mb = 0; mb < 8; ++mb) {
+      const Mat3 *Bm = &B_views[mb].view;
+
+      copyMat3(&C.view, &A_views[0].view);
+      addMat3InPlace(&C.view, Bm);
+      for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp =
+                snap[((size_t)b * M + i) * N + j] + get_bcast3(Bm, b, i, j);
+            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f) {
+              check_fail("ew3_bcast_add_ip", get3(&C.view, b, i, j), exp, b, i,
+                         j);
+              goto rhs_done;
+            }
+          }
+
+      copyMat3(&C.view, &A_views[0].view);
+      subtractMat3InPlace(&C.view, Bm);
+      for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp =
+                snap[((size_t)b * M + i) * N + j] - get_bcast3(Bm, b, i, j);
+            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f) {
+              check_fail("ew3_bcast_sub_ip", get3(&C.view, b, i, j), exp, b, i,
+                         j);
+              goto rhs_done;
+            }
+          }
+
+      copyMat3(&C.view, &A_views[0].view);
+      mulElemMat3InPlace(&C.view, Bm);
+      for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp =
+                snap[((size_t)b * M + i) * N + j] * get_bcast3(Bm, b, i, j);
+            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-5f) {
+              check_fail("ew3_bcast_mul_ip", get3(&C.view, b, i, j), exp, b, i,
+                         j);
+              goto rhs_done;
+            }
+          }
+
+      for (int ai = 0; ai < 3; ++ai) {
+        copyMat3(&C.view, &A_views[0].view);
+        axpyMat3(&C.view, alphas[ai], Bm);
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float exp = snap[((size_t)b * M + i) * N + j] +
+                          alphas[ai] * get_bcast3(Bm, b, i, j);
+              if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-5f) {
+                check_fail("ew3_bcast_axpy", get3(&C.view, b, i, j), exp, b, i,
+                           j);
+                goto rhs_done;
+              }
+            }
+      }
+
+      for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j)
+            exp_src[((size_t)b * M + i) * N + j] = get_bcast3(Bm, b, i, j);
+
+      Map3BcastSeqCtx sctx = {0u, exp_src, 0};
+      mapMat3(&C.view, Bm, map3_bcast_seq_cb, &sctx);
+      if (sctx.errors != 0 || sctx.pos != (uint64_t)elems) {
+        fprintf(stderr, "FAIL [%s mapMat3 seq]: errs=%d pos=%llu\n", tag,
+                sctx.errors, (unsigned long long)sctx.pos);
+        ++g_failures;
+      } else {
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              uint64_t idx = ((uint64_t)b * M + i) * N + j;
+              float exp =
+                  exp_src[idx] * 1.5f + (float)((idx % 61u) + 1u) * 0.125f;
+              if (!float_bit_eq(get3(&C.view, b, i, j), exp)) {
+                check_fail("ew3_bcast_map_seq", get3(&C.view, b, i, j), exp, b,
+                           i, j);
+                goto rhs_done;
+              }
+            }
+      }
+
+      float scale = -2.25f;
+      mapMat3Parallel(&C.view, Bm, map3_bcast_pure_cb, &scale);
+      for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp = get_bcast3(Bm, b, i, j) * scale - 0.375f;
+            if (!float_bit_eq(get3(&C.view, b, i, j), exp)) {
+              check_fail("ew3_bcast_map_par", get3(&C.view, b, i, j), exp, b, i,
+                         j);
+              goto rhs_done;
+            }
+          }
+    }
+  rhs_done:
+    free(snap);
+    free(exp_src);
+  }
+
+fail_early:
+  check_guarded_mat3(tag, &C, SENT);
+  for (int m = 0; m < 8; ++m) {
+    check_guarded_mat3(tag, &A_views[m], SENT);
+    check_guarded_mat3(tag, &B_views[m], SENT);
+    free_guarded_mat3(&A_views[m]);
+    free_guarded_mat3(&B_views[m]);
+  }
+  free_guarded_mat3(&C);
+}
+
+static void test_ew3_broadcast(Rng *rng) {
+  const float SENT = 54321.125f;
+
+  // 1) Exhaustive 64 orthogonal 3-D broadcast combos across packed, padded,
+  //    transposed, and permuted 3-D views.
+  check_ew3_bcast_all64("ew3_bcast_pack", 5u, 7u, 13u, 0u, 0u, 0, 0, 0, rng);
+  check_ew3_bcast_all64("ew3_bcast_pad", 5u, 7u, 13u, 5u, 7u, 0, 0, 0, rng);
+  check_ew3_bcast_all64("ew3_bcast_trans", 4u, 5u, 9u, 3u, 5u, 1, 1, 0, rng);
+  check_ew3_bcast_all64("ew3_bcast_perm", 4u, 5u, 9u, 2u, 3u, 2, 3, 2, rng);
+
+  // 2) Explicit mat3IsPacked & scalar cross-batch 1-D flattening at MT size
+  //    (> 512K: [16, 181, 193] = 558,928 > 524,288) + mapMat3Parallel (> 64K).
+  {
+    const uint32_t B = 16u, M = 181u, N = 193u;
+    GuardedMat3 A = alloc_guarded_mat3(B, M, N, 0u, 0u, 0, SENT);
+    GuardedMat3 C = alloc_guarded_mat3(B, M, N, 0u, 0u, 0, SENT);
+    GuardedMat3 S1 = alloc_guarded_mat3(1u, 1u, 1u, 0u, 0u, 0, SENT);
+    GuardedMat3 S2 = alloc_guarded_mat3(1u, 1u, 1u, 0u, 0u, 0, SENT);
+    GuardedMat3 BR = alloc_guarded_mat3(B, 1u, N, 0u, 0u, 0, SENT);
+    GuardedMat3 A1 = alloc_guarded_mat3(1u, M, N, 0u, 0u, 0, SENT);
+    GuardedMat3 BS = alloc_guarded_mat3(B, 1u, 1u, 0u, 0u, 0, SENT);
+
+    HashInitCtx ha = {0x11112222ULL};
+    HashInitCtx hbr = {0x33334444ULL};
+    HashInitCtx ha1 = {0x55556666ULL};
+    HashInitCtx hbs = {0x77778888ULL};
+    initMat3Parallel(&A.view, init_hash3_cb, &ha);
+    initMat3(&BR.view, init_hash3_cb, &hbr);
+    initMat3(&A1.view, init_hash3_cb, &ha1);
+    initMat3(&BS.view, init_hash3_cb, &hbs);
+    S1.view.data[0] = 2.25f;
+    S2.view.data[0] = -0.75f;
+
+    // packed [B,M,N] + [1,1,1]
+    addMat3(&C.view, &A.view, &S1.view);
+    for (uint32_t b = 0; b < B; b += 3u)
+      for (uint32_t i = 0; i < M; i += 17u)
+        for (uint32_t j = 0; j < N; j += 19u) {
+          float exp = get3(&A.view, b, i, j) + S1.view.data[0];
+          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f)
+            check_fail("ew3_mt_pack_plus_sc", get3(&C.view, b, i, j), exp, b, i,
+                       j);
+        }
+
+    // [1,1,1] - packed [B,M,N] (non-commutative!)
+    subtractMat3(&C.view, &S1.view, &A.view);
+    for (uint32_t b = 0; b < B; b += 3u)
+      for (uint32_t i = 0; i < M; i += 17u)
+        for (uint32_t j = 0; j < N; j += 19u) {
+          float exp = S1.view.data[0] - get3(&A.view, b, i, j);
+          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f)
+            check_fail("ew3_mt_sc_minus_pack", get3(&C.view, b, i, j), exp, b,
+                       i, j);
+        }
+
+    // [1,1,1] + [1,1,1]
+    addMat3(&C.view, &S1.view, &S2.view);
+    for (uint32_t b = 0; b < B; b += 5u)
+      for (uint32_t i = 0; i < M; i += 23u)
+        for (uint32_t j = 0; j < N; j += 29u) {
+          float exp = S1.view.data[0] + S2.view.data[0];
+          if (!float_bit_eq(get3(&C.view, b, i, j), exp))
+            check_fail("ew3_mt_sc_plus_sc", get3(&C.view, b, i, j), exp, b, i,
+                       j);
+        }
+
+    // packed [B,M,N] + [B,1,N]
+    addMat3(&C.view, &A.view, &BR.view);
+    for (uint32_t b = 0; b < B; b += 3u)
+      for (uint32_t i = 0; i < M; i += 17u)
+        for (uint32_t j = 0; j < N; j += 19u) {
+          float exp = get3(&A.view, b, i, j) + get3(&BR.view, b, 0u, j);
+          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f)
+            check_fail("ew3_mt_pack_plus_B1N", get3(&C.view, b, i, j), exp, b,
+                       i, j);
+        }
+
+    // [1,M,N] + [B,1,1]
+    addMat3(&C.view, &A1.view, &BS.view);
+    for (uint32_t b = 0; b < B; b += 3u)
+      for (uint32_t i = 0; i < M; i += 17u)
+        for (uint32_t j = 0; j < N; j += 19u) {
+          float exp = get3(&A1.view, 0u, i, j) + get3(&BS.view, b, 0u, 0u);
+          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f)
+            check_fail("ew3_mt_1MN_plus_B11", get3(&C.view, b, i, j), exp, b, i,
+                       j);
+        }
+
+    // In-place & axpy with [1,1,1] and [B,1,N], plus mapMat3Parallel (> 64K)
+    copyMat3(&C.view, &A.view);
+    addMat3InPlace(&C.view, &S1.view);
+    subtractMat3InPlace(&C.view, &S2.view);
+    axpyMat3(&C.view, -0.5f, &BR.view);
+    for (uint32_t b = 0; b < B; b += 5u)
+      for (uint32_t i = 0; i < M; i += 29u)
+        for (uint32_t j = 0; j < N; j += 31u) {
+          float exp =
+              (get3(&A.view, b, i, j) + S1.view.data[0] - S2.view.data[0]) -
+              0.5f * get3(&BR.view, b, 0u, j);
+          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-5f)
+            check_fail("ew3_mt_inplace_axpy", get3(&C.view, b, i, j), exp, b, i,
+                       j);
+        }
+
+    float k = 1.75f;
+    mapMat3Parallel(&C.view, &BR.view, map3_bcast_pure_cb, &k);
+    for (uint32_t b = 0; b < B; b += 3u)
+      for (uint32_t i = 0; i < M; i += 19u)
+        for (uint32_t j = 0; j < N; j += 23u) {
+          float exp = get3(&BR.view, b, 0u, j) * k - 0.375f;
+          if (!float_bit_eq(get3(&C.view, b, i, j), exp))
+            check_fail("ew3_mt_map_par", get3(&C.view, b, i, j), exp, b, i, j);
+        }
+
+    check_guarded_mat3("ew3_mt_guard", &C, SENT);
+    free_guarded_mat3(&A);
+    free_guarded_mat3(&C);
+    free_guarded_mat3(&S1);
+    free_guarded_mat3(&S2);
+    free_guarded_mat3(&BR);
+    free_guarded_mat3(&A1);
+    free_guarded_mat3(&BS);
+  }
+
+  // 3) Zero-dim edge cases: [0,4,4], [4,0,4], [4,4,0], [0,0,0].
+  {
+    float guard_buf[32];
+    for (size_t k = 0; k < 32u; ++k)
+      guard_buf[k] = SENT;
+    float r16[16];
+    for (size_t k = 0; k < 16u; ++k)
+      r16[k] = (float)(k + 1u);
+    float s1[1] = {3.0f};
+    Mat3 Z0 = {0u, 4u, 4u, 16u, 4u, 1u, guard_buf + 8u};
+    Mat3 Z1 = {4u, 0u, 4u, 4u, 4u, 1u, guard_buf + 8u};
+    Mat3 Z2 = {4u, 4u, 0u, 4u, 1u, 1u, guard_buf + 8u};
+    Mat3 Z3 = {0u, 0u, 0u, 1u, 1u, 1u, guard_buf + 8u};
+    Mat3 B0 = {1u, 4u, 4u, 16u, 4u, 1u, r16};
+    Mat3 B1 = {4u, 1u, 4u, 4u, 4u, 1u, r16};
+    Mat3 B2 = {4u, 4u, 1u, 4u, 1u, 1u, r16};
+    Mat3 Sc = {1u, 1u, 1u, 1u, 1u, 1u, s1};
+    Mat3 *zs[4] = {&Z0, &Z1, &Z2, &Z3};
+    const Mat3 *bs[4] = {&B0, &B1, &B2, &Sc};
+    float k = 2.0f;
+    for (int zi = 0; zi < 4; ++zi) {
+      addMat3(zs[zi], bs[zi], &Sc);
+      subtractMat3(zs[zi], &Sc, bs[zi]);
+      mulElemMat3(zs[zi], bs[zi], bs[zi]);
+      addMat3InPlace(zs[zi], bs[zi]);
+      subtractMat3InPlace(zs[zi], &Sc);
+      mulElemMat3InPlace(zs[zi], bs[zi]);
+      axpyMat3(zs[zi], 1.5f, bs[zi]);
+      mapMat3(zs[zi], bs[zi], map3_bcast_pure_cb, &k);
+      mapMat3Parallel(zs[zi], &Sc, map3_bcast_pure_cb, &k);
+    }
+    for (size_t i = 0; i < 32u; ++i) {
+      if (!float_bit_eq(guard_buf[i], SENT)) {
+        check_fail("ew3_bcast_zero_guard", guard_buf[i], SENT, 0u, 0u,
+                   (uint32_t)i);
+        break;
+      }
+    }
+  }
+
+  // 4) Large > 8M NT broadcast: [16, 513, 1029] = 8,446,032 > 2^23, reused
+  //    across [1,1,N], [1,M,1] (both directions), and [1,1,1] with sentinels.
+  {
+    const uint32_t B = 16u, M = 513u, N = 1029u, RPAD = 5u, BPAD = 7u;
+    const uint32_t RS = N + RPAD;
+    const uint32_t BS = M * RS + BPAD;
+    const size_t PAD_SPAN = (size_t)B * BS;
+    const size_t CMP_SPAN = (size_t)B * M * N;
+    const size_t GUARD = 32u;
+    const size_t RAW_CAP = GUARD + 16u + 4u + PAD_SPAN + GUARD;
+
+    float *raw_a = (float *)malloc(RAW_CAP * sizeof(float));
+    float *raw_c = (float *)malloc(RAW_CAP * sizeof(float));
+    float *row_b = (float *)malloc((size_t)N * sizeof(float));
+    float *col_b = (float *)malloc((size_t)M * sizeof(float));
+    float sc_a[1] = {3.25f};
+    float sc_b[1] = {-1.5f};
+    if (!raw_a || !raw_c || !row_b || !col_b) {
+      fprintf(stderr, "FAIL [test_ew3_broadcast NT]: allocation failed\n");
+      ++g_failures;
+      free(raw_a);
+      free(raw_c);
+      free(row_b);
+      free(col_b);
+      return;
+    }
+
+    float *a_ptr = nt3_align64_guard_base(raw_a, GUARD) + 1u;
+    float *c_ptr = nt3_align64_guard_base(raw_c, GUARD) + 1u;
+
+    for (uint32_t j = 0; j < N; ++j)
+      row_b[j] = (float)((int32_t)(j % 31u) - 15) * 0.5f;
+    for (uint32_t i = 0; i < M; ++i)
+      col_b[i] = (float)((int32_t)(i % 29u) - 14) * 0.25f;
+    for (uint32_t b = 0; b < B; ++b) {
+      float bb = (float)(b + 1u) * 0.125f;
+      for (uint32_t i = 0; i < M; ++i) {
+        float *rp = a_ptr + (size_t)b * BS + (size_t)i * RS;
+        float bi = bb + (float)((int32_t)(i % 13u) - 6) * 0.25f;
+        for (uint32_t j = 0; j < N; ++j)
+          rp[j] = bi + (float)((int32_t)(j % 17u) - 8) * 0.5f;
+      }
+    }
+
+    Mat3 A_pad = {B, M, N, BS, RS, 1u, a_ptr};
+    Mat3 C_pad = {B, M, N, BS, RS, 1u, c_ptr};
+    Mat3 RowB = {1u, 1u, N, N, N, 1u, row_b};
+    Mat3 ColB = {1u, M, 1u, M, 1u, 1u, col_b};
+    Mat3 ScA = {1u, 1u, 1u, 1u, 1u, 1u, sc_a};
+    Mat3 ScB = {1u, 1u, 1u, 1u, 1u, 1u, sc_b};
+
+    nt3_set_guards(c_ptr, PAD_SPAN, GUARD, SENT);
+    nt3_set_padding(c_ptr, B, M, N, BS, RS, SENT);
+
+    for (int tc = 0; tc < 4; ++tc) {
+      if (tc == 0)
+        addMat3(&C_pad, &A_pad, &RowB);
+      else if (tc == 1)
+        subtractMat3(&C_pad, &A_pad, &ColB);
+      else if (tc == 2)
+        subtractMat3(&C_pad, &ColB, &A_pad);
+      else
+        mulElemMat3(&C_pad, &A_pad, &ScB);
+
+      int errs = 0;
+      for (uint32_t b = 0; b < B && errs < 3; b += 3u) {
+        for (uint32_t i = 0; i < M && errs < 3; i += 47u) {
+          for (uint32_t j = 0; j < N && errs < 3; j += 67u) {
+            float av = get3(&A_pad, b, i, j);
+            float exp;
+            if (tc == 0)
+              exp = av + row_b[j];
+            else if (tc == 1)
+              exp = av - col_b[i];
+            else if (tc == 2)
+              exp = col_b[i] - av;
+            else
+              exp = av * sc_b[0];
+            float got = get3(&C_pad, b, i, j);
+            if (!float_bit_eq(got, exp)) {
+              check_fail("ew3_bcast_nt_pad", got, exp, b, i, j);
+              ++errs;
+            }
+          }
+        }
+      }
+      // Always verify last element (B-1, M-1, N-1).
+      {
+        float av = get3(&A_pad, B - 1u, M - 1u, N - 1u);
+        float exp = (tc == 0)   ? (av + row_b[N - 1u])
+                    : (tc == 1) ? (av - col_b[M - 1u])
+                    : (tc == 2) ? (col_b[M - 1u] - av)
+                                : (av * sc_b[0]);
+        float got = get3(&C_pad, B - 1u, M - 1u, N - 1u);
+        if (!float_bit_eq(got, exp))
+          check_fail("ew3_bcast_nt_pad_last", got, exp, B - 1u, M - 1u, N - 1u);
+      }
+    }
+    nt3_check_guards("ew3_bcast_nt_pad_guard", c_ptr, PAD_SPAN, GUARD, SENT);
+    nt3_check_padding("ew3_bcast_nt_pad_pad", c_ptr, B, M, N, BS, RS, SENT);
+
+    // Compact packed +1 unaligned cross-batch scalar NT checks.
+    Mat3 A_cmp = {B, M, N, M * N, N, 1u, a_ptr};
+    Mat3 C_cmp = {B, M, N, M * N, N, 1u, c_ptr};
+    nt3_set_guards(c_ptr, CMP_SPAN, GUARD, SENT);
+    addMat3(&C_cmp, &A_cmp, &ScA);
+    for (uint32_t b = 0; b < B; b += 5u)
+      for (uint32_t i = 0; i < M; i += 61u)
+        for (uint32_t j = 0; j < N; j += 83u) {
+          float exp = get3(&A_cmp, b, i, j) + sc_a[0];
+          if (!float_bit_eq(get3(&C_cmp, b, i, j), exp))
+            check_fail("ew3_bcast_nt_cmp_as", get3(&C_cmp, b, i, j), exp, b, i,
+                       j);
+        }
+    addMat3(&C_cmp, &ScA, &ScB);
+    if (!float_bit_eq(get3(&C_cmp, 0u, 0u, 0u), sc_a[0] + sc_b[0]) ||
+        !float_bit_eq(get3(&C_cmp, B - 1u, M - 1u, N - 1u), sc_a[0] + sc_b[0]))
+      check_fail("ew3_bcast_nt_cmp_ss", get3(&C_cmp, B - 1u, M - 1u, N - 1u),
+                 sc_a[0] + sc_b[0], B - 1u, M - 1u, N - 1u);
+    nt3_check_guards("ew3_bcast_nt_cmp_guard", c_ptr, CMP_SPAN, GUARD, SENT);
+
+    free(raw_a);
+    free(raw_c);
+    free(row_b);
+    free(col_b);
+  }
+}
+
+typedef struct {
+  uint64_t pos;
+  const float *exp_a;
+  const float *exp_b;
+  int check_disjoint;
+  int errors;
+} MapBlock3SeqCtx;
+
+static void mb3_unary_seq_cb(float *dst, const float *src, uint32_t n,
+                             void *ctx) {
+  MapBlock3SeqCtx *c = (MapBlock3SeqCtx *)ctx;
+  if (n == 0u) {
+    ++c->errors;
+    return;
+  }
+  if (c->check_disjoint && !ptr_ranges_disjoint3(dst, n, src, n))
+    ++c->errors;
+  for (uint32_t k = 0; k < n; ++k) {
+    if (!float_bit_eq(src[k], c->exp_a[c->pos]))
+      ++c->errors;
+    dst[k] = src[k] * 2.0f + (float)((c->pos % 97u) + 1u) * 0.25f;
+    ++c->pos;
+  }
+}
+
+static void mb3_binary_seq_cb(float *dst, const float *a, const float *b,
+                              uint32_t n, void *ctx) {
+  MapBlock3SeqCtx *c = (MapBlock3SeqCtx *)ctx;
+  if (n == 0u) {
+    ++c->errors;
+    return;
+  }
+  if (c->check_disjoint && (!ptr_ranges_disjoint3(dst, n, a, n) ||
+                            !ptr_ranges_disjoint3(dst, n, b, n)))
+    ++c->errors;
+  for (uint32_t k = 0; k < n; ++k) {
+    if (!float_bit_eq(a[k], c->exp_a[c->pos]) ||
+        !float_bit_eq(b[k], c->exp_b[c->pos]))
+      ++c->errors;
+    dst[k] = (a[k] - b[k]) + (float)((c->pos % 89u) + 1u) * 0.125f;
+    ++c->pos;
+  }
+}
+
+typedef struct {
+  int check_disjoint;
+  int mode; // 0: affine/sub, 1: relu_bwd (b>0?a:0)
+  float scale;
+} MapBlock3ParCtx;
+
+static void mb3_unary_par_cb(float *dst, const float *src, uint32_t n,
+                             void *ctx) {
+  const MapBlock3ParCtx *c = (const MapBlock3ParCtx *)ctx;
+  if (n == 0u)
+    return;
+  if (c->check_disjoint && !ptr_ranges_disjoint3(dst, n, src, n)) {
+    dst[0] = NAN;
+    return;
+  }
+  for (uint32_t k = 0; k < n; ++k)
+    dst[k] = src[k] * c->scale + 0.5f;
+}
+
+static void mb3_binary_par_cb(float *dst, const float *a, const float *b,
+                              uint32_t n, void *ctx) {
+  const MapBlock3ParCtx *c = (const MapBlock3ParCtx *)ctx;
+  if (n == 0u)
+    return;
+  if (c->check_disjoint && (!ptr_ranges_disjoint3(dst, n, a, n) ||
+                            !ptr_ranges_disjoint3(dst, n, b, n))) {
+    dst[0] = NAN;
+    return;
+  }
+  if (c->mode == 1) {
+    for (uint32_t k = 0; k < n; ++k)
+      dst[k] = (b[k] > 0.0f) ? a[k] : 0.0f;
+  } else {
+    for (uint32_t k = 0; k < n; ++k)
+      dst[k] = a[k] - c->scale * b[k];
+  }
+}
+
+static void test_map_block3(Rng *rng) {
+  const float SENT = 54321.125f;
+
+  // 1) Serial (b,i,j) ordering + disjoint-pointer check across packed, padded,
+  //    permuted views and all broadcast axes (N=263 > stage len 256).
+  {
+    const uint32_t B = 3u, M = 5u, N = 263u;
+    const size_t elems = (size_t)B * M * N;
+    float *exp_a = (float *)malloc(elems * sizeof(float));
+    float *exp_b = (float *)malloc(elems * sizeof(float));
+    const uint32_t rpads[3] = {0u, 5u, 3u};
+    const uint32_t bpads[3] = {0u, 7u, 5u};
+    const int perms[3] = {0, 0, 2};
+    const int masks[5] = {0, 4, 5, 6,
+                          7}; // [B,M,N],[1,M,N],[1,M,1],[1,1,N],[1,1,1]
+
+    for (int lay = 0; lay < 3; ++lay) {
+      GuardedMat3 C =
+          alloc_guarded_mat3(B, M, N, rpads[lay], bpads[lay], perms[lay], SENT);
+      for (int mi = 0; mi < 5; ++mi) {
+        int m = masks[mi];
+        uint32_t sb = (m & 4) ? 1u : B;
+        uint32_t sm = (m & 2) ? 1u : M;
+        uint32_t sn = (m & 1) ? 1u : N;
+        GuardedMat3 S = alloc_guarded_mat3(sb, sm, sn, rpads[lay], bpads[lay],
+                                           perms[lay], SENT);
+        fill_rand3(&S.view, rng);
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j)
+              exp_a[((size_t)b * M + i) * N + j] = get_bcast3(&S.view, b, i, j);
+
+        MapBlock3SeqCtx sctx = {0u, exp_a, NULL, 1, 0};
+        mapBlockMat3(&C.view, &S.view, mb3_unary_seq_cb, &sctx);
+        if (sctx.errors != 0 || sctx.pos != (uint64_t)elems) {
+          fprintf(stderr, "FAIL [mapBlockMat3 seq lay=%d m=%d]: errs=%d\n", lay,
+                  m, sctx.errors);
+          ++g_failures;
+        } else {
+          for (uint32_t b = 0; b < B; ++b)
+            for (uint32_t i = 0; i < M; ++i)
+              for (uint32_t j = 0; j < N; ++j) {
+                uint64_t idx = ((uint64_t)b * M + i) * N + j;
+                float exp =
+                    exp_a[idx] * 2.0f + (float)((idx % 97u) + 1u) * 0.25f;
+                if (!float_bit_eq(get3(&C.view, b, i, j), exp)) {
+                  check_fail("mapBlockMat3_seq", get3(&C.view, b, i, j), exp, b,
+                             i, j);
+                  goto mb3_u_next;
+                }
+              }
+        }
+      mb3_u_next:
+        {
+          MapBlock3ParCtx pctx = {1, 0, -1.5f};
+          mapBlockMat3Parallel(&C.view, &S.view, mb3_unary_par_cb, &pctx);
+          for (uint32_t b = 0; b < B; ++b)
+            for (uint32_t i = 0; i < M; ++i)
+              for (uint32_t j = 0; j < N; ++j) {
+                float exp = exp_a[((size_t)b * M + i) * N + j] * (-1.5f) + 0.5f;
+                if (!float_bit_eq(get3(&C.view, b, i, j), exp)) {
+                  check_fail("mapBlockMat3Par_disjoint", get3(&C.view, b, i, j),
+                             exp, b, i, j);
+                  goto mb3_u_free;
+                }
+              }
+        }
+      mb3_u_free:
+        free_guarded_mat3(&S);
+      }
+
+      // Binary serial ordering + disjoint check.
+      const int pairs[5][2] = {{0, 0}, {0, 6}, {5, 0}, {6, 5}, {7, 7}};
+      for (int pi = 0; pi < 5; ++pi) {
+        int ma = pairs[pi][0], mb = pairs[pi][1];
+        GuardedMat3 A = alloc_guarded_mat3((ma & 4) ? 1u : B, (ma & 2) ? 1u : M,
+                                           (ma & 1) ? 1u : N, rpads[lay],
+                                           bpads[lay], perms[lay], SENT);
+        GuardedMat3 Bm = alloc_guarded_mat3(
+            (mb & 4) ? 1u : B, (mb & 2) ? 1u : M, (mb & 1) ? 1u : N, rpads[lay],
+            bpads[lay], perms[lay], SENT);
+        fill_rand3(&A.view, rng);
+        fill_rand3(&Bm.view, rng);
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              size_t idx = ((size_t)b * M + i) * N + j;
+              exp_a[idx] = get_bcast3(&A.view, b, i, j);
+              exp_b[idx] = get_bcast3(&Bm.view, b, i, j);
+            }
+        MapBlock3SeqCtx sctx = {0u, exp_a, exp_b, 1, 0};
+        mapBlock2Mat3(&C.view, &A.view, &Bm.view, mb3_binary_seq_cb, &sctx);
+        if (sctx.errors != 0 || sctx.pos != (uint64_t)elems) {
+          fprintf(stderr, "FAIL [mapBlock2Mat3 seq lay=%d pi=%d]: errs=%d\n",
+                  lay, pi, sctx.errors);
+          ++g_failures;
+        } else {
+          for (uint32_t b = 0; b < B; ++b)
+            for (uint32_t i = 0; i < M; ++i)
+              for (uint32_t j = 0; j < N; ++j) {
+                uint64_t idx = ((uint64_t)b * M + i) * N + j;
+                float exp = (exp_a[idx] - exp_b[idx]) +
+                            (float)((idx % 89u) + 1u) * 0.125f;
+                if (!float_bit_eq(get3(&C.view, b, i, j), exp)) {
+                  check_fail("mapBlock2Mat3_seq", get3(&C.view, b, i, j), exp,
+                             b, i, j);
+                  goto mb3_b_free;
+                }
+              }
+        }
+      mb3_b_free:
+        free_guarded_mat3(&A);
+        free_guarded_mat3(&Bm);
+      }
+      check_guarded_mat3("mb3_lay_guard", &C, SENT);
+      free_guarded_mat3(&C);
+    }
+    free(exp_a);
+    free(exp_b);
+  }
+
+  // 2) All 64 orthogonal 3-D broadcast combinations on mapBlock2Mat3Parallel.
+  {
+    const uint32_t B = 3u, M = 5u, N = 11u;
+    GuardedMat3 C = alloc_guarded_mat3(B, M, N, 3u, 5u, 0, SENT);
+    GuardedMat3 A[8], Bm[8];
+    for (int m = 0; m < 8; ++m) {
+      A[m] = alloc_guarded_mat3((m & 4) ? 1u : B, (m & 2) ? 1u : M,
+                                (m & 1) ? 1u : N, 3u, 5u, 0, SENT);
+      Bm[m] = alloc_guarded_mat3((m & 4) ? 1u : B, (m & 2) ? 1u : M,
+                                 (m & 1) ? 1u : N, 3u, 5u, 0, SENT);
+      fill_rand3(&A[m].view, rng);
+      fill_rand3(&Bm[m].view, rng);
+    }
+    MapBlock3ParCtx rb_ctx = {1, 1, 1.0f};
+    for (int ma = 0; ma < 8; ++ma) {
+      for (int mb = 0; mb < 8; ++mb) {
+        mapBlock2Mat3Parallel(&C.view, &A[ma].view, &Bm[mb].view,
+                              mb3_binary_par_cb, &rb_ctx);
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float av = get_bcast3(&A[ma].view, b, i, j);
+              float bv = get_bcast3(&Bm[mb].view, b, i, j);
+              float exp = (bv > 0.0f) ? av : 0.0f;
+              if (!float_bit_eq(get3(&C.view, b, i, j), exp)) {
+                check_fail("mb3_all64_relubwd", get3(&C.view, b, i, j), exp, b,
+                           i, j);
+                goto mb3_all64_done;
+              }
+            }
+      }
+    }
+  mb3_all64_done:
+    check_guarded_mat3("mb3_all64_guard", &C, SENT);
+    for (int m = 0; m < 8; ++m) {
+      free_guarded_mat3(&A[m]);
+      free_guarded_mat3(&Bm[m]);
+    }
+    free_guarded_mat3(&C);
+  }
+
+  // 3) Exact same-view in-place (dst==src, dst==a, dst==b, dst==a==b) on
+  //    packed, padded, permuted views (small serial + >64K parallel).
+  {
+    const uint32_t shapes[2][3] = {{3u, 5u, 261u}, {8u, 97u, 99u}};
+    const uint32_t rpads[3] = {0u, 3u, 2u};
+    const uint32_t bpads[3] = {0u, 5u, 3u};
+    const int perms[3] = {0, 0, 1};
+    for (int si = 0; si < 2; ++si) {
+      uint32_t B = shapes[si][0], M = shapes[si][1], N = shapes[si][2];
+      size_t elems = (size_t)B * M * N;
+      float *orig_a = (float *)malloc(elems * sizeof(float));
+      float *orig_b = (float *)malloc(elems * sizeof(float));
+      for (int lay = 0; lay < 3; ++lay) {
+        GuardedMat3 A = alloc_guarded_mat3(B, M, N, rpads[lay], bpads[lay],
+                                           perms[lay], SENT);
+        GuardedMat3 Bm = alloc_guarded_mat3(B, M, N, rpads[lay], bpads[lay],
+                                            perms[lay], SENT);
+        GuardedMat3 Row = alloc_guarded_mat3(1u, 1u, N, rpads[lay], bpads[lay],
+                                             perms[lay], SENT);
+        fill_rand3(&A.view, rng);
+        fill_rand3(&Bm.view, rng);
+        fill_rand3(&Row.view, rng);
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              size_t idx = ((size_t)b * M + i) * N + j;
+              orig_a[idx] = get3(&A.view, b, i, j);
+              orig_b[idx] = get3(&Bm.view, b, i, j);
+            }
+
+        MapBlock3ParCtx pctx = {0, 0, 2.0f};
+        if (si == 0)
+          mapBlockMat3(&A.view, &A.view, mb3_unary_par_cb, &pctx);
+        else
+          mapBlockMat3Parallel(&A.view, &A.view, mb3_unary_par_cb, &pctx);
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float exp = orig_a[((size_t)b * M + i) * N + j] * 2.0f + 0.5f;
+              if (!float_bit_eq(get3(&A.view, b, i, j), exp)) {
+                check_fail("mb3_ip_unary", get3(&A.view, b, i, j), exp, b, i,
+                           j);
+                goto mb3_ip_next;
+              }
+            }
+
+        // Restore A, test dst == a with non-broadcast Bm.
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j)
+              A.view.data[(size_t)b * A.view.batch_stride +
+                          (size_t)i * A.view.row_stride +
+                          (size_t)j * A.view.col_stride] =
+                  orig_a[((size_t)b * M + i) * N + j];
+        if (si == 0)
+          mapBlock2Mat3(&A.view, &A.view, &Bm.view, mb3_binary_par_cb, &pctx);
+        else
+          mapBlock2Mat3Parallel(&A.view, &A.view, &Bm.view, mb3_binary_par_cb,
+                                &pctx);
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              size_t idx = ((size_t)b * M + i) * N + j;
+              float exp = orig_a[idx] - 2.0f * orig_b[idx];
+              if (!float_bit_eq(get3(&A.view, b, i, j), exp)) {
+                check_fail("mb3_ip_dst_eq_a", get3(&A.view, b, i, j), exp, b, i,
+                           j);
+                goto mb3_ip_next;
+              }
+            }
+
+        // dst == b with broadcast [1,1,N] as `a`.
+        if (si == 0)
+          mapBlock2Mat3(&Bm.view, &Row.view, &Bm.view, mb3_binary_par_cb,
+                        &pctx);
+        else
+          mapBlock2Mat3Parallel(&Bm.view, &Row.view, &Bm.view,
+                                mb3_binary_par_cb, &pctx);
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float exp = get3(&Row.view, 0u, 0u, j) -
+                          2.0f * orig_b[((size_t)b * M + i) * N + j];
+              if (!float_bit_eq(get3(&Bm.view, b, i, j), exp)) {
+                check_fail("mb3_ip_dst_eq_b", get3(&Bm.view, b, i, j), exp, b,
+                           i, j);
+                goto mb3_ip_next;
+              }
+            }
+
+        // dst == a == b.
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j)
+              A.view.data[(size_t)b * A.view.batch_stride +
+                          (size_t)i * A.view.row_stride +
+                          (size_t)j * A.view.col_stride] =
+                  orig_a[((size_t)b * M + i) * N + j];
+        if (si == 0)
+          mapBlock2Mat3(&A.view, &A.view, &A.view, mb3_binary_par_cb, &pctx);
+        else
+          mapBlock2Mat3Parallel(&A.view, &A.view, &A.view, mb3_binary_par_cb,
+                                &pctx);
+        for (uint32_t b = 0; b < B; ++b)
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float v = orig_a[((size_t)b * M + i) * N + j];
+              float exp = v - 2.0f * v;
+              if (!float_bit_eq(get3(&A.view, b, i, j), exp)) {
+                check_fail("mb3_ip_dst_eq_ab", get3(&A.view, b, i, j), exp, b,
+                           i, j);
+                goto mb3_ip_next;
+              }
+            }
+
+      mb3_ip_next:
+        check_guarded_mat3("mb3_ip_A", &A, SENT);
+        check_guarded_mat3("mb3_ip_B", &Bm, SENT);
+        free_guarded_mat3(&A);
+        free_guarded_mat3(&Bm);
+        free_guarded_mat3(&Row);
+      }
+      free(orig_a);
+      free(orig_b);
+    }
+  }
+
+  // 3b) Multi-row parallel (> 64K: [8, 97, 99] = 76,824) disjoint broadcast
+  //     paths across unary & binary ([1,1,N], [1,M,1], [1,1,1]).
+  {
+    mat2SetNumThreads(4u);
+    const uint32_t B = 8u, M = 97u, N = 99u;
+    GuardedMat3 C = alloc_guarded_mat3(B, M, N, 3u, 5u, 0, SENT);
+    GuardedMat3 A = alloc_guarded_mat3(B, M, N, 3u, 5u, 0, SENT);
+    GuardedMat3 R = alloc_guarded_mat3(1u, 1u, N, 3u, 5u, 0, SENT);
+    GuardedMat3 K = alloc_guarded_mat3(1u, M, 1u, 3u, 5u, 0, SENT);
+    GuardedMat3 S = alloc_guarded_mat3(1u, 1u, 1u, 0u, 0u, 0, SENT);
+    HashInitCtx ha = {0x44440001ULL};
+    HashInitCtx hr = {0x44440002ULL};
+    HashInitCtx hk = {0x44440003ULL};
+    initMat3Parallel(&A.view, init_hash3_cb, &ha);
+    initMat3(&R.view, init_hash3_cb, &hr);
+    initMat3(&K.view, init_hash3_cb, &hk);
+    S.view.data[0] = -0.75f;
+
+    MapBlock3ParCtx u_ctx = {1, 0, -1.25f};
+    const Mat3 *usrcs[3] = {&R.view, &K.view, &S.view};
+    for (int ui = 0; ui < 3; ++ui) {
+      mapBlockMat3Parallel(&C.view, usrcs[ui], mb3_unary_par_cb, &u_ctx);
+      for (uint32_t b = 0; b < B; b += 3u)
+        for (uint32_t i = 0; i < M; i += 13u)
+          for (uint32_t j = 0; j < N; j += 17u) {
+            float exp = get_bcast3(usrcs[ui], b, i, j) * (-1.25f) + 0.5f;
+            if (!float_bit_eq(get3(&C.view, b, i, j), exp))
+              check_fail("mb3_par_multirow_u", get3(&C.view, b, i, j), exp, b,
+                         i, j);
+          }
+    }
+    MapBlock3ParCtx b_ctx = {1, 0, 1.5f};
+    const Mat3 *bpairs[4][2] = {
+        {&A.view, &R.view},
+        {&K.view, &A.view},
+        {&K.view, &R.view},
+        {&A.view, &S.view},
+    };
+    for (int bi = 0; bi < 4; ++bi) {
+      mapBlock2Mat3Parallel(&C.view, bpairs[bi][0], bpairs[bi][1],
+                            mb3_binary_par_cb, &b_ctx);
+      for (uint32_t b = 0; b < B; b += 3u)
+        for (uint32_t i = 0; i < M; i += 13u)
+          for (uint32_t j = 0; j < N; j += 17u) {
+            float exp = get_bcast3(bpairs[bi][0], b, i, j) -
+                        1.5f * get_bcast3(bpairs[bi][1], b, i, j);
+            if (!float_bit_eq(get3(&C.view, b, i, j), exp))
+              check_fail("mb3_par_multirow_b", get3(&C.view, b, i, j), exp, b,
+                         i, j);
+          }
+    }
+    check_guarded_mat3("mb3_par_multirow_guard", &C, SENT);
+    free_guarded_mat3(&C);
+    free_guarded_mat3(&A);
+    free_guarded_mat3(&R);
+    free_guarded_mat3(&K);
+    free_guarded_mat3(&S);
+    mat2SetNumThreads(0u);
+  }
+
+  // 4) Wide [1, 1, 131072] & odd [1, 1, 131111] 1-D parallel split + zero-dim.
+  {
+    mat2SetNumThreads(4u);
+    const uint32_t widths[2] = {131072u, 131111u};
+    for (int wi = 0; wi < 2; ++wi) {
+      uint32_t N = widths[wi];
+      GuardedMat3 A = alloc_guarded_mat3(1u, 1u, N, 0u, 0u, 0, SENT);
+      GuardedMat3 B = alloc_guarded_mat3(1u, 1u, N, 0u, 0u, 0, SENT);
+      GuardedMat3 C = alloc_guarded_mat3(1u, 1u, N, 0u, 0u, 0, SENT);
+      GuardedMat3 S = alloc_guarded_mat3(1u, 1u, 1u, 0u, 0u, 0, SENT);
+      HashInitCtx ha = {0xAA000000ULL + (uint64_t)wi};
+      HashInitCtx hb = {0xBB000000ULL + (uint64_t)wi};
+      initMat3Parallel(&A.view, init_hash3_cb, &ha);
+      initMat3Parallel(&B.view, init_hash3_cb, &hb);
+      S.view.data[0] = -1.25f;
+
+      MapBlock3ParCtx u_ctx = {1, 0, 1.5f};
+      mapBlockMat3Parallel(&C.view, &A.view, mb3_unary_par_cb, &u_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = A.view.data[j] * 1.5f + 0.5f;
+        if (!float_bit_eq(C.view.data[j], exp)) {
+          check_fail("mb3_wide1d_u", C.view.data[j], exp, 0u, 0u, j);
+          break;
+        }
+      }
+      mapBlockMat3Parallel(&C.view, &S.view, mb3_unary_par_cb, &u_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = S.view.data[0] * 1.5f + 0.5f;
+        if (!float_bit_eq(C.view.data[j], exp)) {
+          check_fail("mb3_wide1d_us", C.view.data[j], exp, 0u, 0u, j);
+          break;
+        }
+      }
+
+      MapBlock3ParCtx b_ctx = {1, 0, 2.0f};
+      mapBlock2Mat3Parallel(&C.view, &A.view, &B.view, mb3_binary_par_cb,
+                            &b_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = A.view.data[j] - 2.0f * B.view.data[j];
+        if (!float_bit_eq(C.view.data[j], exp)) {
+          check_fail("mb3_wide1d_pp", C.view.data[j], exp, 0u, 0u, j);
+          break;
+        }
+      }
+      mapBlock2Mat3Parallel(&C.view, &A.view, &S.view, mb3_binary_par_cb,
+                            &b_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = A.view.data[j] - 2.0f * S.view.data[0];
+        if (!float_bit_eq(C.view.data[j], exp)) {
+          check_fail("mb3_wide1d_ps", C.view.data[j], exp, 0u, 0u, j);
+          break;
+        }
+      }
+      mapBlock2Mat3Parallel(&C.view, &S.view, &B.view, mb3_binary_par_cb,
+                            &b_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = S.view.data[0] - 2.0f * B.view.data[j];
+        if (!float_bit_eq(C.view.data[j], exp)) {
+          check_fail("mb3_wide1d_sp", C.view.data[j], exp, 0u, 0u, j);
+          break;
+        }
+      }
+      check_guarded_mat3("mb3_wide1d_guard", &C, SENT);
+      free_guarded_mat3(&A);
+      free_guarded_mat3(&B);
+      free_guarded_mat3(&C);
+      free_guarded_mat3(&S);
+    }
+    mat2SetNumThreads(0u);
+
+    // Zero-dim checks.
+    const uint32_t zdims[3][3] = {{0u, 4u, 4u}, {4u, 0u, 4u}, {4u, 4u, 0u}};
+    GuardedMat3 S = alloc_guarded_mat3(1u, 1u, 1u, 0u, 0u, 0, SENT);
+    S.view.data[0] = 1.0f;
+    MapBlock3ParCtx pctx = {1, 0, 1.0f};
+    for (int zi = 0; zi < 3; ++zi) {
+      GuardedMat3 Z = alloc_guarded_mat3(zdims[zi][0], zdims[zi][1],
+                                         zdims[zi][2], 0u, 0u, 0, SENT);
+      mapBlockMat3(&Z.view, &S.view, mb3_unary_par_cb, &pctx);
+      mapBlockMat3Parallel(&Z.view, &S.view, mb3_unary_par_cb, &pctx);
+      mapBlock2Mat3(&Z.view, &S.view, &S.view, mb3_binary_par_cb, &pctx);
+      mapBlock2Mat3Parallel(&Z.view, &S.view, &S.view, mb3_binary_par_cb,
+                            &pctx);
+      check_guarded_mat3("mb3_zero_guard", &Z, SENT);
+      free_guarded_mat3(&Z);
+    }
+    free_guarded_mat3(&S);
+  }
+}
+
+static void ref_gemm3_bias(double *ref, const Mat3 *A, const Mat3 *B,
+                           float alpha, const Mat3 *D, float beta,
+                           uint32_t batch, uint32_t M, uint32_t N, uint32_t K) {
+  for (uint32_t b = 0; b < batch; ++b) {
+    uint32_t ba = (A->batch == 1u) ? 0u : b;
+    uint32_t bb = (B->batch == 1u) ? 0u : b;
+    uint32_t bd = (D && D->batch == 1u) ? 0u : b;
+    for (uint32_t i = 0; i < M; ++i) {
+      uint32_t id = (D && D->rows == 1u) ? 0u : i;
+      for (uint32_t j = 0; j < N; ++j) {
+        double acc = 0.0;
+        if (alpha != 0.0f) {
+          for (uint32_t k = 0; k < K; ++k)
+            acc += (double)get3(A, ba, i, k) * (double)get3(B, bb, k, j);
+          acc *= (double)alpha;
+        }
+        if (D && beta != 0.0f)
+          acc += (double)beta * (double)get3(D, bd, id, j);
+        ref[((size_t)b * M + i) * N + j] = acc;
+      }
+    }
+  }
+}
+
+static void verify_gemm3_bias_case(const char *tag, uint32_t B, uint32_t M,
+                                   uint32_t N, uint32_t K, uint32_t ba,
+                                   uint32_t bb, uint32_t bd, uint32_t dm,
+                                   uint32_t rpad, uint32_t bpad, int perm_a,
+                                   int perm_b, int perm_c, int perm_d,
+                                   float alpha, float beta, Rng *rng) {
+  const float SENT = 54321.125f;
+  GuardedMat3 A = alloc_guarded_mat3(ba, M, K, rpad, bpad, perm_a, SENT);
+  GuardedMat3 Bm = alloc_guarded_mat3(bb, K, N, rpad, bpad, perm_b, SENT);
+  GuardedMat3 C = alloc_guarded_mat3(B, M, N, rpad, bpad, perm_c, SENT);
+  GuardedMat3 D = alloc_guarded_mat3(bd, dm, N, perm_d ? 3u : rpad,
+                                     perm_d ? 5u : bpad, perm_d, SENT);
+
+  if (alpha == 0.0f) {
+    fillMat3(&A.view, NAN);
+    fillMat3(&Bm.view, NAN);
+  } else {
+    fill_rand3(&A.view, rng);
+    fill_rand3(&Bm.view, rng);
+  }
+  fill_rand3(&D.view, rng);
+  if (beta == 0.0f)
+    fillMat3(&C.view, NAN);
+
+  double *ref = (double *)calloc((size_t)B * M * N + 1u, sizeof(double));
+  ref_gemm3_bias(ref, &A.view, &Bm.view, alpha, &D.view, beta, B, M, N, K);
+
+  gemmMat3(&C.view, &A.view, &Bm.view, alpha, &D.view, beta);
+
+  float tol = 1e-4f * (1.0f + sqrtf((float)(K > 0u ? K : 1u)) *
+                                  (fabsf(alpha) + fabsf(beta) + 1.0f));
+  int errs = 0;
+  for (uint32_t b = 0; b < B && errs < 3; ++b) {
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float got = get3(&C.view, b, i, j);
+        float exp = (float)ref[((size_t)b * M + i) * N + j];
+        if (isnan(got) || fabsf(got - exp) > tol) {
+          check_fail(tag, got, exp, b, i, j);
+          ++errs;
+        }
+      }
+    }
+  }
+
+  check_guarded_mat3(tag, &C, SENT);
+  check_guarded_mat3(tag, &D, SENT);
+  free(ref);
+  free_guarded_mat3(&A);
+  free_guarded_mat3(&Bm);
+  free_guarded_mat3(&C);
+  free_guarded_mat3(&D);
+}
+
+static void verify_gemm3_bias_all4d(const char *tag, uint32_t B, uint32_t M,
+                                    uint32_t N, uint32_t K, uint32_t ba,
+                                    uint32_t bb, uint32_t rpad, uint32_t bpad,
+                                    int perm_c, int perm_d, float alpha,
+                                    float beta, Rng *rng) {
+  const uint32_t bds[4] = {B, 1u, B, 1u};
+  const uint32_t dms[4] = {M, M, 1u, 1u};
+  for (int d = 0; d < 4; ++d) {
+    verify_gemm3_bias_case(tag, B, M, N, K, ba, bb, bds[d], dms[d], rpad, bpad,
+                           0, 0, perm_c, perm_d, alpha, beta, rng);
+  }
+}
+
+static void test_gemm3_bias(Rng *rng) {
+  const float SENT = 54321.125f;
+
+  // 1) alpha == 0 / K == 0: EXPLICIT packed (rpad=0, bpad=0) B=1 & B=4 with
+  //    continuous [1,1,N], [B,1,N], [1,M,N], [B,M,N] D (regression test for
+  //    mat3IsPacked under ASan!), plus padded + strided D + NAN A/B.
+  verify_gemm3_bias_all4d("g3_bias_a0_pack_b1", 1u, 13u, 29u, 7u, 1u, 1u, 0u,
+                          0u, 0, 0, 0.0f, -1.75f, rng);
+  verify_gemm3_bias_all4d("g3_bias_a0_pack_b4", 4u, 13u, 29u, 7u, 4u, 4u, 0u,
+                          0u, 0, 0, 0.0f, -1.75f, rng);
+  verify_gemm3_bias_all4d("g3_bias_a0_pad_b4_strD", 4u, 13u, 29u, 7u, 4u, 4u,
+                          5u, 7u, 1, 1, 0.0f, 2.25f, rng);
+  verify_gemm3_bias_all4d("g3_bias_k0_pack_b1", 1u, 13u, 29u, 0u, 1u, 1u, 0u,
+                          0u, 0, 0, 1.5f, -0.75f, rng);
+  verify_gemm3_bias_all4d("g3_bias_k0_pack_b4", 4u, 13u, 29u, 0u, 4u, 4u, 0u,
+                          0u, 0, 0, 1.5f, -0.75f, rng);
+
+  // 2) batch == 1 (standard + Skinny [1, 4, 260] @ [1, 260, 517] + [1,1,517]).
+  mat2SetNumThreads(4u);
+  verify_gemm3_bias_all4d("g3_bias_b1_std", 1u, 19u, 23u, 27u, 1u, 1u, 5u, 7u,
+                          1, 1, 1.25f, -0.5f, rng);
+  verify_gemm3_bias_case("g3_bias_b1_skinny", 1u, 4u, 517u, 260u, 1u, 1u, 1u,
+                         1u, 5u, 7u, 0, 0, 0, 0, 1.5f, -0.5f, rng);
+  verify_gemm3_bias_case("g3_bias_b1_skinny_strD", 1u, 4u, 517u, 260u, 1u, 1u,
+                         1u, 1u, 3u, 5u, 0, 1, 1, 1, 1.25f, 0.75f, rng);
+  verify_gemm3_bias_case("g3_bias_b1_skinny_b0", 1u, 4u, 517u, 260u, 1u, 1u, 1u,
+                         1u, 3u, 5u, 0, 0, 0, 0, 1.25f, 0.0f, rng);
+
+  // 3) Mode 1: B->batch == 1 Linear ([6, 17, 65] @ [1, 65, 37] + all 4 D,
+  //    plus multi-pc K=400).
+  verify_gemm3_bias_all4d("g3_bias_mode1_all4d", 6u, 17u, 37u, 65u, 6u, 1u, 5u,
+                          7u, 0, 0, 1.25f, -0.75f, rng);
+  verify_gemm3_bias_all4d("g3_bias_mode1_tC_strD", 6u, 17u, 37u, 65u, 6u, 1u,
+                          3u, 5u, 1, 1, -0.75f, 1.5f, rng);
+  verify_gemm3_bias_case("g3_bias_mode1_b0_nan", 6u, 17u, 37u, 65u, 6u, 1u, 1u,
+                         1u, 3u, 5u, 0, 0, 0, 0, 1.0f, 0.0f, rng);
+  verify_gemm3_bias_case("g3_bias_mode1_k400_11N", 6u, 17u, 37u, 400u, 6u, 1u,
+                         1u, 1u, 3u, 5u, 0, 1, 0, 1, 1.25f, -0.5f, rng);
+  verify_gemm3_bias_case("g3_bias_mode1_k400_B1N", 6u, 17u, 37u, 400u, 6u, 1u,
+                         6u, 1u, 3u, 5u, 1, 0, 1, 0, 0.75f, 1.25f, rng);
+
+  // 4) Mode 2 direct: M == 1, N == 1 (with D[B,1,1] & D[1,1,1]), and Tiny
+  //    [12, 4, 3] @ [12, 3, 2].
+  verify_gemm3_bias_all4d("g3_bias_m2_rgemv", 12u, 1u, 19u, 23u, 12u, 12u, 3u,
+                          5u, 0, 1, 1.25f, -0.5f, rng);
+  verify_gemm3_bias_all4d("g3_bias_m2_cgemv", 12u, 19u, 1u, 23u, 12u, 12u, 3u,
+                          5u, 1, 0, -0.75f, 1.5f, rng);
+  verify_gemm3_bias_all4d("g3_bias_m2_tiny", 12u, 4u, 2u, 3u, 12u, 12u, 3u, 5u,
+                          0, 0, 1.5f, -0.75f, rng);
+  verify_gemm3_bias_all4d("g3_bias_m2_tiny_t", 12u, 4u, 2u, 3u, 12u, 12u, 3u,
+                          5u, 1, 1, -1.25f, 0.5f, rng);
+
+  // 5) Mode 2 packed: [10, 33, 40] @ [10, 40, 35] + all 4 D, plus multi-pc
+  //    K=280 (> MAT3_BATCH_KC=256).
+  verify_gemm3_bias_all4d("g3_bias_m2_pack", 10u, 33u, 35u, 40u, 10u, 10u, 5u,
+                          7u, 0, 0, 1.25f, -0.75f, rng);
+  verify_gemm3_bias_all4d("g3_bias_m2_pack_tC_strD", 10u, 33u, 35u, 40u, 10u,
+                          10u, 3u, 5u, 1, 1, -0.5f, 1.25f, rng);
+  verify_gemm3_bias_case("g3_bias_m2_pack_b0_nan", 10u, 33u, 35u, 40u, 10u, 10u,
+                         1u, 1u, 3u, 5u, 0, 0, 0, 0, 1.0f, 0.0f, rng);
+  verify_gemm3_bias_case("g3_bias_m2_pack_k280_11N", 10u, 33u, 35u, 280u, 10u,
+                         10u, 1u, 1u, 3u, 5u, 0, 1, 0, 1, 1.5f, -0.5f, rng);
+  verify_gemm3_bias_case("g3_bias_m2_pack_k280_B1N", 10u, 33u, 35u, 280u, 10u,
+                         10u, 10u, 1u, 3u, 5u, 1, 0, 1, 0, -1.0f, 0.75f, rng);
+
+  // 6) Permuted C (permute(2,0,1)) and permuted strided D across Mode 1 & 2.
+  verify_gemm3_bias_case("g3_bias_perm_mode1", 6u, 15u, 21u, 19u, 6u, 1u, 1u,
+                         1u, 3u, 5u, 2, 1, 2, 2, 1.25f, -0.5f, rng);
+  verify_gemm3_bias_case("g3_bias_perm_mode2", 10u, 21u, 19u, 23u, 10u, 10u,
+                         10u, 1u, 3u, 5u, 1, 2, 2, 2, -0.75f, 1.25f, rng);
+
+  // 7) Mode 3 intra-slice:
+  //    7a) few_large_batches (B=2 < threads=4, 129*133*131 = 2.25M >= 2^21):
+  //        full exact check across all 4 D shapes.
+  verify_gemm3_bias_all4d("g3_bias_mode3_few", 2u, 129u, 133u, 131u, 2u, 2u, 3u,
+                          5u, 0, 0, 1.25f, -0.5f, rng);
+
+  //    7b) slice_saturates (512^3 = 2^27 == MAT3_INTRA_SLICE_MIN_WORK):
+  //        reusing one buffer for [1,1,512] and [2,1,512] with sampled + edge
+  //        verification and full sentinel checks so TSan stays fast.
+  {
+    const uint32_t B = 2u, M = 512u, N = 512u, K = 512u;
+    GuardedMat3 A = alloc_guarded_mat3(B, M, K, 5u, 7u, 0, SENT);
+    GuardedMat3 Bm = alloc_guarded_mat3(B, K, N, 5u, 7u, 0, SENT);
+    GuardedMat3 C = alloc_guarded_mat3(B, M, N, 5u, 7u, 0, SENT);
+    GuardedMat3 D1 = alloc_guarded_mat3(1u, 1u, N, 3u, 5u, 0, SENT);
+    GuardedMat3 Db = alloc_guarded_mat3(B, 1u, N, 3u, 5u, 0, SENT);
+    HashInitCtx ha = {0x12340001ULL};
+    HashInitCtx hb = {0x12340002ULL};
+    HashInitCtx hd = {0x12340003ULL};
+    initMat3Parallel(&A.view, init_hash3_cb, &ha);
+    initMat3Parallel(&Bm.view, init_hash3_cb, &hb);
+    initMat3(&D1.view, init_hash3_cb, &hd);
+    initMat3(&Db.view, init_hash3_cb, &hd);
+
+    const Mat3 *ds[2] = {&D1.view, &Db.view};
+    const float alpha = 1.25f, beta = -0.5f;
+    const float tol = 1e-4f * (1.0f + sqrtf((float)K) * 3.0f);
+    for (int di = 0; di < 2; ++di) {
+      gemmMat3(&C.view, &A.view, &Bm.view, alpha, ds[di], beta);
+      const uint32_t r_pts[10] = {0u,   1u,   7u,   63u,  128u,
+                                  255u, 256u, 383u, 510u, 511u};
+      const uint32_t c_pts[10] = {0u,   1u,   15u,  64u,  127u,
+                                  255u, 256u, 384u, 510u, 511u};
+      int errs = 0;
+      for (uint32_t b = 0; b < B && errs < 3; ++b) {
+        uint32_t bd = (ds[di]->batch == 1u) ? 0u : b;
+        for (size_t ri = 0; ri < 10u && errs < 3; ++ri) {
+          uint32_t i = r_pts[ri];
+          for (size_t ci = 0; ci < 10u && errs < 3; ++ci) {
+            uint32_t j = c_pts[ci];
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; ++k)
+              acc += (double)get3(&A.view, b, i, k) *
+                     (double)get3(&Bm.view, b, k, j);
+            acc = (double)alpha * acc +
+                  (double)beta * (double)get3(ds[di], bd, 0u, j);
+            float got = get3(&C.view, b, i, j);
+            if (isnan(got) || fabsf(got - (float)acc) > tol) {
+              check_fail("g3_bias_mode3_512", got, (float)acc, b, i, j);
+              ++errs;
+            }
+          }
+        }
+      }
+    }
+    check_guarded_mat3("g3_bias_mode3_512_C", &C, SENT);
+    free_guarded_mat3(&A);
+    free_guarded_mat3(&Bm);
+    free_guarded_mat3(&C);
+    free_guarded_mat3(&D1);
+    free_guarded_mat3(&Db);
+  }
+  mat2SetNumThreads(0u);
+}
+
+static void concurrent3_block2_fn(float *dst, const float *a, const float *b,
+                                  uint32_t n, void *ctx) {
+  (void)ctx;
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = b[i] > 0.0f ? a[i] : 0.0f;
+}
+
 typedef struct {
   int tid;
   int errors;
@@ -6039,6 +7403,10 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   float *gv_a = (float *)malloc((size_t)GB * GK * sizeof(float));
   float *gv_b = (float *)malloc((size_t)GB * GK * GM * sizeof(float));
   float *gv_c = (float *)malloc((size_t)GB * GM * sizeof(float));
+  float *bc_row = (float *)malloc((size_t)CN * sizeof(float));
+  float *bc_col = (float *)malloc((size_t)CM * sizeof(float));
+  float *w_row = (float *)malloc((size_t)WN * sizeof(float));
+  float *d_bias = (float *)malloc((size_t)N * sizeof(float));
 
   Mat3 A = {B, M, K, M * K, K, 1, a};
   Mat3 Bm = {B, K, N, K * N, N, 1, b};
@@ -6064,6 +7432,10 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   Mat3 CgvA = {GB, GM, GK, GM * GK, GK, 1u, gv_b};
   Mat3 CgvB = {GB, GK, 1u, GK, 1u, 1u, gv_a};
   Mat3 CgvC = {GB, GM, 1u, GM, 1u, 1u, gv_c};
+  Mat3 BcRow = {1u, 1u, CN, CN, CN, 1u, bc_row};
+  Mat3 BcCol = {1u, CM, 1u, CM, 1u, 1u, bc_col};
+  Mat3 WRow = {1u, 1u, WN, WN, WN, 1u, w_row};
+  Mat3 DBias = {1u, 1u, N, N, N, 1u, d_bias};
 
   HashInitCtx ha = {0xA5A50000ULL + (uint64_t)ca->tid * 97ULL};
   HashInitCtx hcp = {0xC0910000ULL + (uint64_t)ca->tid * 131ULL};
@@ -6080,9 +7452,14 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   fill_rand3(&D1, &rng);
   fill_rand3(&GvA, &rng);
   fill_rand3(&GvB, &rng);
+  fill_rand3(&BcRow, &rng);
+  fill_rand3(&BcCol, &rng);
+  fill_rand3(&WRow, &rng);
+  fill_rand3(&DBias, &rng);
 
   const Mat3 *B_use = (ca->tid % 2 == 0) ? &B1 : &Bm;
   double *ref = (double *)malloc((size_t)B * M * N * sizeof(double));
+  double *ref_bias = (double *)malloc((size_t)B * M * N * sizeof(double));
   double *ref_rg = (double *)malloc((size_t)GB * GM * sizeof(double));
   double *ref_cg = (double *)malloc((size_t)GB * GM * sizeof(double));
   double *ref_s0 = (double *)malloc((size_t)CM * CN * sizeof(double));
@@ -6092,6 +7469,7 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   double *ref_m2 = (double *)malloc((size_t)CB * CM * sizeof(double));
   uint32_t *ref_a2 = (uint32_t *)malloc((size_t)CB * CM * sizeof(uint32_t));
   ref_gemm3(ref, &A, B_use, 1.5f, &D1, -0.25f, B, M, N, K);
+  ref_gemm3_bias(ref_bias, &A, B_use, 1.5f, &DBias, -0.25f, B, M, N, K);
   ref_gemm3(ref_rg, &GvA, &GvB, 1.0f, NULL, 0.0f, GB, 1u, GM, GK);
   ref_gemm3(ref_cg, &CgvA, &CgvB, 1.0f, NULL, 0.0f, GB, GM, 1u, GK);
   double ref_cp_sum = 0.0, ref_cp_mean = 0.0;
@@ -6226,6 +7604,35 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
       for (uint32_t i = 0; i < CM; i += 19u)
         if (red_arg2[(size_t)k * CM + i] != ref_a2[(size_t)k * CM + i])
           ++ca->errors;
+
+    // Concurrent P1: Mat3 broadcast, mapBlock2Mat3Parallel, gemmMat3 [1,1,N]
+    // bias.
+    addMat3(&EwC, &CpSrc, &BcRow);
+    addMat3InPlace(&EwC, &BcCol);
+    for (uint32_t k = 0; k < CB; k += 3u)
+      for (uint32_t i = 0; i < CM; i += 51u)
+        for (uint32_t j = 0; j < CN; j += 53u) {
+          float exp = (get3(&CpSrc, k, i, j) + bc_row[j]) + bc_col[i];
+          if (fabsf(get3(&EwC, k, i, j) - exp) > 1e-5f)
+            ++ca->errors;
+        }
+    mapBlock2Mat3Parallel(&Z, &W, &WRow, concurrent3_block2_fn, NULL);
+    for (uint32_t k = 0; k < WB; k += 3u)
+      for (uint32_t i = 0; i < WM; i += 19u)
+        for (uint32_t j = 0; j < WN; j += 23u) {
+          float exp = w_row[j] > 0.0f ? get3(&W, k, i, j) : 0.0f;
+          if (!float_bit_eq(get3(&Z, k, i, j), exp))
+            ++ca->errors;
+        }
+    gemmMat3(&C, &A, B_use, 1.5f, &DBias, -0.25f);
+    for (uint32_t k = 0; k < B; k += 3u)
+      for (uint32_t i = 0; i < M; i += 5u)
+        for (uint32_t j = 0; j < N; j += 7u) {
+          float got = get3(&C, k, i, j);
+          float exp = (float)ref_bias[((size_t)k * M + i) * N + j];
+          if (fabsf(got - exp) > 1e-3f)
+            ++ca->errors;
+        }
   }
 
   free(a);
@@ -6248,7 +7655,12 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
   free(gv_a);
   free(gv_b);
   free(gv_c);
+  free(bc_row);
+  free(bc_col);
+  free(w_row);
+  free(d_bias);
   free(ref);
+  free(ref_bias);
   free(ref_rg);
   free(ref_cg);
   free(ref_s0);
@@ -6349,6 +7761,11 @@ int main(void) {
   test_large_batch_packed_nt3();
   test_small_slice_nonpacked_bcast3();
   test_wide_short_inplace3();
+
+  // 12f. P1: 3-D broadcast elementwise, block map, and Mat3 GEMM row-bias.
+  test_ew3_broadcast(&rng);
+  test_map_block3(&rng);
+  test_gemm3_bias(&rng);
 
   // 13. Concurrent multi-caller reentrancy
   test_thread_t tids[6];

@@ -19,6 +19,7 @@ typedef struct {
   uint32_t pc;
   uint32_t nc;
   uint32_t kc;
+  uint32_t d_rs;
   float alpha;
   float beta;
   int has_d;
@@ -37,6 +38,8 @@ static void gemm_macro_rows_range(void *context, uint32_t m0, uint32_t m1) {
   const Mat2 *A = ctx->A;
   Mat2 *C = ctx->C;
   const Mat2 *D = ctx->D;
+  const uint32_t d_rs = ctx->d_rs;
+  const uint32_t d_cs = ctx->has_d ? D->col_stride : 0u;
 
   // Stack-local MR x KC micro-panel of A (<= 12 KB): stays L1D-resident while
   // streaming across all NR panels in packB.
@@ -54,13 +57,12 @@ static void gemm_macro_rows_range(void *context, uint32_t m0, uint32_t m1) {
       uint32_t nr = (nc - j < NR) ? (nc - j) : NR;
       float *c_dst = C->data + (size_t)i * C->row_stride +
                      (size_t)(jc + j) * C->col_stride;
-      const float *d_src = ctx->has_d ? (D->data + (size_t)i * D->row_stride +
-                                         (size_t)(jc + j) * D->col_stride)
-                                      : NULL;
+      const float *d_src =
+          ctx->has_d ? (D->data + (size_t)i * d_rs + (size_t)(jc + j) * d_cs)
+                     : NULL;
       ctx->arch.ukernel(kc, pack_a, pb, c_dst, C->row_stride, C->col_stride,
-                        d_src, ctx->has_d ? D->row_stride : 0,
-                        ctx->has_d ? D->col_stride : 0, mr, nr, ctx->beta,
-                        ctx->has_d, ctx->accumulate);
+                        d_src, d_rs, d_cs, mr, nr, ctx->beta, ctx->has_d,
+                        ctx->accumulate);
       pb += (size_t)kc * NR;
       j += nr;
     }
@@ -97,13 +99,13 @@ static void mat2ScaleApply(void *context, uint32_t m0, uint32_t m1) {
                                 C->row_stride, C->col_stride);
   } else {
     const Mat2 *D = range->D;
+    const uint32_t d_rs = (D->rows == 1u && C->rows > 1u) ? 0u : D->row_stride;
     if (C->col_stride == 1 && D->col_stride == 1)
       mat2EwScaleContiguous(C->data, D->data, range->beta, range->N, m0, m1,
-                            C->row_stride, D->row_stride, range->use_nt);
+                            C->row_stride, d_rs, range->use_nt);
     else
       mat2EwScaleStrided(C->data, D->data, range->beta, range->N, m0, m1,
-                         C->row_stride, C->col_stride, D->row_stride,
-                         D->col_stride);
+                         C->row_stride, C->col_stride, d_rs, D->col_stride);
   }
 }
 
@@ -320,12 +322,108 @@ static void gemv_row_mat2(const Mat2GemmArch *arch, const float *a,
 
 // ============================== GEMM driver =================================
 
+typedef struct {
+  const Mat2 *A;
+  const Mat2 *B;
+  Mat2 *C;
+  const Mat2 *D;
+  uint32_t d_rs;
+  float alpha;
+  float beta;
+  int has_d;
+  Mat2GemmArch arch;
+} SkinnyNParContext;
+
+static void gemm_skinny_panels_range(void *context, uint32_t p0, uint32_t p1) {
+  if (p0 >= p1)
+    return;
+  const SkinnyNParContext *ctx = (const SkinnyNParContext *)context;
+  const Mat2 *A = ctx->A;
+  const Mat2 *B = ctx->B;
+  Mat2 *C = ctx->C;
+  const Mat2 *D = ctx->D;
+  const uint32_t M = C->rows;
+  const uint32_t N = C->cols;
+  const uint32_t K = A->cols;
+  const uint32_t MR = ctx->arch.mr;
+  const uint32_t NR = ctx->arch.nr;
+  const uint32_t a_rs = A->row_stride;
+  const uint32_t a_cs = A->col_stride;
+  const uint32_t b_rs = B->row_stride;
+  const uint32_t b_cs = B->col_stride;
+  const uint32_t c_rs = C->row_stride;
+  const uint32_t c_cs = C->col_stride;
+  const int has_d = ctx->has_d;
+  const uint32_t d_rs = ctx->d_rs;
+  const uint32_t d_cs = has_d ? D->col_stride : 0u;
+  const float alpha = ctx->alpha;
+  const float beta = ctx->beta;
+
+  assert(M >= 2u && M <= 2u * MR);
+  assert(MR <= MAT2_GEMM_MAX_MR && NR <= MAT2_GEMM_MAX_NR);
+
+  // Stack-local packA (<= 16 KB) and packB (<= 16 KB): total 32 KB, 100%
+  // L1D-resident with zero heap allocation and a single barrier over full K.
+  MAT2_ALIGN(64) float pa[2u * MAT2_GEMM_MAX_MR * MATMUL_SKINNY_KC];
+  MAT2_ALIGN(64) float pb[MAT2_GEMM_MAX_NR * MATMUL_SKINNY_KC];
+
+  const uint32_t n_strips = mat2_ceil_div_u32(M, MR);
+
+  for (uint32_t pc = 0; pc < K;) {
+    const uint32_t kc =
+        (K - pc < MATMUL_SKINNY_KC) ? (K - pc) : MATMUL_SKINNY_KC;
+    const int accumulate = (pc > 0u) ? 1 : 0;
+
+    for (uint32_t s = 0; s < n_strips; ++s) {
+      const uint32_t i = s * MR;
+      const uint32_t mr = (M - i < MR) ? (M - i) : MR;
+      const float *a_src = A->data + (size_t)i * a_rs + (size_t)pc * a_cs;
+      ctx->arch.pack_a(a_src, mr, kc, a_rs, a_cs, alpha, MR,
+                       pa + (size_t)s * MR * kc);
+    }
+
+    for (uint32_t p = p0; p < p1; ++p) {
+      const uint32_t j = p * NR;
+      const uint32_t nr = (N - j < NR) ? (N - j) : NR;
+      const float *b_src = B->data + (size_t)pc * b_rs + (size_t)j * b_cs;
+      ctx->arch.pack_b(b_src, kc, nr, b_rs, b_cs, NR, pb);
+
+      for (uint32_t s = 0; s < n_strips; ++s) {
+        const uint32_t i = s * MR;
+        const uint32_t mr = (M - i < MR) ? (M - i) : MR;
+        float *c_dst = C->data + (size_t)i * c_rs + (size_t)j * c_cs;
+        const float *d_src =
+            has_d ? (D->data + (size_t)i * d_rs + (size_t)j * d_cs) : NULL;
+        ctx->arch.ukernel(kc, pa + (size_t)s * MR * kc, pb, c_dst, c_rs, c_cs,
+                          d_src, d_rs, d_cs, mr, nr, beta, has_d, accumulate);
+      }
+    }
+
+    pc += kc;
+  }
+}
+
+// Kept out-of-line for stack-frame isolation from Tiny GEMM / GEMV fast paths.
+static MAT2_NOINLINE void
+gemm_mat2_skinny_npar(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
+                      const Mat2 *D, float beta, int has_d, uint32_t d_rs,
+                      uint32_t n_panels, uint64_t total_work,
+                      Mat2GemmArch arch) {
+  // 4 panels = 192B (NEON) / 256B (AVX2) per chunk avoids cache-line false
+  // sharing when N is large while keeping smaller skinny N parallelizable.
+  const uint32_t min_panel_chunk = (n_panels >= 32u) ? 4u : 1u;
+  SkinnyNParContext s_ctx = {A, B, C, D, d_rs, alpha, beta, has_d, arch};
+  mat2ParallelRowsChunked(n_panels, min_panel_chunk, total_work,
+                          MATMUL_SKINNY_THREAD_MIN_WORK,
+                          gemm_skinny_panels_range, &s_ctx);
+}
+
 // Kept out-of-line so the 16 KB stack_pack_b buffer (and Windows __chkstk
 // probe) is never allocated on the Tiny GEMM or pack-free GEMV fast paths.
 static MAT2_NOINLINE void gemm_mat2_packed(Mat2 *C, const Mat2 *A,
                                            const Mat2 *B, float alpha,
                                            const Mat2 *D, float beta, int has_d,
-                                           Mat2GemmArch arch) {
+                                           uint32_t d_rs, Mat2GemmArch arch) {
   const uint32_t M = C->rows;
   const uint32_t N = C->cols;
   const uint32_t K = A->cols;
@@ -363,7 +461,8 @@ static MAT2_NOINLINE void gemm_mat2_packed(Mat2 *C, const Mat2 *A,
                               mat2GemmPackBPanelsRange, &pb_ctx);
 
       MacroPanelContext m_ctx = {
-          A, C, D, pack_b, jc, pc, nc, kc, alpha, beta, has_d, pc > 0, arch,
+          A,  C,    D,     pack_b, jc,    pc,     nc,
+          kc, d_rs, alpha, beta,   has_d, pc > 0, arch,
       };
       mat2ParallelRowsChunked(M, row_chunk_align, (uint64_t)M * nc * kc,
                               MATMUL_THREAD_MIN_WORK, gemm_macro_rows_range,
@@ -381,7 +480,7 @@ static void gemmMat2Impl(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
   assert(C != NULL && A != NULL && B != NULL);
   assert(A->rows == C->rows && B->cols == C->cols && A->cols == B->rows);
   assert(D == NULL || beta == 0.0f ||
-         (D->rows == C->rows && D->cols == C->cols));
+         ((D->rows == C->rows || D->rows == 1u) && D->cols == C->cols));
 
   const uint32_t M = C->rows;
   const uint32_t N = C->cols;
@@ -398,6 +497,7 @@ static void gemmMat2Impl(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
   }
 
   const int has_d = (D != NULL && beta != 0.0f);
+  const uint32_t d_rs = (has_d && D->rows > 1u) ? D->row_stride : 0u;
   const Mat2GemmArch arch = mat2GemmSelectArch();
 
   // Pack-free Row-GEMV fast path (M == 1).
@@ -413,7 +513,7 @@ static void gemmMat2Impl(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
   if (N == 1u) {
     gemv_row_mat2(&arch, B->data, B->row_stride, A->data, A->col_stride,
                   A->row_stride, C->data, C->row_stride, has_d ? D->data : NULL,
-                  has_d ? D->row_stride : 0u, M, K, alpha, beta, has_d);
+                  d_rs, M, K, alpha, beta, has_d);
     return;
   }
 
@@ -421,13 +521,28 @@ static void gemmMat2Impl(Mat2 *C, const Mat2 *A, const Mat2 *B, float alpha,
   if (mat2GemmIsTiny(M, N, K)) {
     mat2GemmTinyInline(&arch, A->data, A->row_stride, A->col_stride, B->data,
                        B->row_stride, B->col_stride, C->data, C->row_stride,
-                       C->col_stride, has_d ? D->data : NULL,
-                       has_d ? D->row_stride : 0u, has_d ? D->col_stride : 0u,
-                       M, N, K, alpha, beta, has_d);
+                       C->col_stride, has_d ? D->data : NULL, d_rs,
+                       has_d ? D->col_stride : 0u, M, N, K, alpha, beta, has_d);
     return;
   }
 
-  gemm_mat2_packed(C, A, B, alpha, D, beta, has_d, arch);
+  // Skinny GEMM N-parallel fast path (2 <= M <= 2*MR): gemm_mat2_packed aligns
+  // row chunks to 2*MR and cannot parallelize along M, so partition N panels
+  // across the thread pool with a single barrier over the full K.
+  if (M >= 2u && M <= arch.mr * 2u) {
+    const uint32_t n_panels = mat2_ceil_div_u32(N, arch.nr);
+    const uint64_t mn = (uint64_t)M * (uint64_t)N;
+    const uint64_t total_work =
+        ((uint64_t)K > UINT64_MAX / mn) ? UINT64_MAX : mn * (uint64_t)K;
+    if (n_panels >= 4u && total_work >= MATMUL_SKINNY_THREAD_MIN_WORK &&
+        mat2ActiveThreads() > 1u) {
+      gemm_mat2_skinny_npar(C, A, B, alpha, D, beta, has_d, d_rs, n_panels,
+                            total_work, arch);
+      return;
+    }
+  }
+
+  gemm_mat2_packed(C, A, B, alpha, D, beta, has_d, d_rs, arch);
 }
 
 // ============================== public API ==================================

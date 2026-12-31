@@ -26,6 +26,7 @@ A practical guide to building, linking, composing zero-copy views, and using
   - [Recipe 4 — Elementwise Arithmetic & Custom Function Mapping](#recipe-4--elementwise-arithmetic--custom-function-mapping)
   - [Recipe 5 — Neural Network Linear + Sigmoid Layer & Multi-Head Attention](#recipe-5--neural-network-linear--sigmoid-layer--multi-head-attention)
   - [Recipe 6 — Reductions (`reduce.h`) & Mini Backprop Pattern](#recipe-6--reductions-reduceh--mini-backprop-pattern)
+  - [Recipe 7 — Fused Linear + Bias, Broadcasting & Block-Level Vectorized Activations (`mapBlock[2]`)](#recipe-7--fused-linear--bias-broadcasting--block-level-vectorized-activations-mapblock2)
 - [Runtime Thread Control & Compile-Time Tuning](#runtime-thread-control--compile-time-tuning)
   - [Thread Configuration & Precedence](#thread-configuration--precedence)
   - [Reentrancy & Concurrent Callers](#reentrancy--concurrent-callers)
@@ -49,8 +50,9 @@ cc -std=c11 -O3 -Imat/include app.c -Llib -lmat -pthread -o app
 - **Minimal dependencies:** `lib/libmat.a` requires only libc and platform
   threads (`-pthread` on POSIX, standard Win32 threads on Windows).
 - **Math library (`-lm`):** `libmat.a` does not call `<math.h>` functions
-  itself. Add `-lm` when your application calls math functions (for example,
-  `expf` or `sqrtf` inside a `MatMapFn` callback).
+  itself. Add `-lm` only when your application calls math functions (for
+  example, `expf` or `sqrtf` inside a `MatMapFn`, `MatBlockFn`, or
+  `MatBlock2Fn` callback).
 - **Optional vendor helpers:** `vendor/rng` (reentrant SplitMix64 RNG) and
   `vendor/timer` (header-only `timer_now_ms()`) are kept out of `libmat.a`. Link
   them only when used:
@@ -328,8 +330,9 @@ function accepts composed views directly.
 `sliceMat3`, `subMat3`, `transposeMat3`, `permuteMat3`) and pass it straight
 into `mulMat2`, `gemmMat2`, `addMat2`, `addMat2InPlace`, `subtractMat2`,
 `mulElemMat2`, `axpyMat2`, `sumMat2`, `reduceSumMat2`, `mapMat2`,
-`mapMat2Parallel`, `fillMat2`, `initMat2`, `initMat2Parallel`, `copyMat2`, or
-their `Mat3` counterparts. Memory outside the view is never touched.
+`mapMat2Parallel`, `mapBlockMat2`, `mapBlock2Mat2`, `fillMat2`, `initMat2`,
+`initMat2Parallel`, `copyMat2`, or their `Mat3` counterparts. Memory outside
+the view is never touched.
 
 ### Complete View Composition Example
 
@@ -564,8 +567,12 @@ int main(void) {
 
 `mulMat2` computes `C = A * B`, and `gemmMat2` computes
 `C = alpha * A * B + beta * D` with the epilogue fused directly into the
-microkernel write-back. `mulMat3` and `gemmMat3` extend this to rank-3 batches
-where any input (`A`, `B`, `D`) with `batch == 1` broadcasts across `C->batch`.
+microkernel write-back. `D` may have shape `[M, N]` or `[1, N]` (row-bias
+broadcast across all `M` rows of `C`, zero bias replication). `mulMat3` and
+`gemmMat3` extend this to rank-3 batches where any input (`A`, `B`, `D`) with
+`batch == 1` broadcasts across `C->batch`, and `D` independently supports
+`D->rows == 1` (covering `[B, M, N]`, `[1, M, N]`, `[B, 1, N]`, and
+`[1, 1, N]`).
 
 Important contract rules (see [mat/include/mul.h](../mat/include/mul.h)):
 
@@ -574,11 +581,11 @@ Important contract rules (see [mat/include/mul.h](../mat/include/mul.h)):
 - **`beta == 0.0f` or `D == NULL`:** drops the `D` term without reading `D`
   (NaN-safe — never computes `0.0f * NAN`), and zero-initializes `C` when
   `alpha == 0.0f` or `K == 0`.
-- **In-place accumulation (`D == C`):** permitted when `D` is the exact same
-  view as `C` (and `D->batch == C->batch` for `Mat3`). Partial overlap between
-  `C` and `D`, or a broadcast `D` (`batch == 1`) aliasing any slice of `C`
-  (`batch > 1`), is undefined behavior. `C` and `D` must never overlap `A` or
-  `B`.
+- **In-place accumulation (`D == C`):** permitted ONLY when `D` is the exact
+  same non-broadcast view as `C` (`D->rows == C->rows`, and
+  `D->batch == C->batch` for `Mat3`). Partial overlap between `C` and `D`, or
+  any broadcast `D` aliasing `C`, is undefined behavior. `C` and `D` must never
+  overlap `A` or `B`.
 - **Zero-copy transposes:** `A`, `B`, `D`, and even output `C` can be
   `transposeMat2` / `transposeMat3` views.
 - **Rounding caveat:** FMA, cache blocking, and multithreading can change the
@@ -595,11 +602,13 @@ int main(void) {
   float a_buf[6] = {1, 2, 3, 4, 5, 6}; // 2x3
   float b_buf[6] = {1, 0, 2, 1, 3, 2}; // 3x2
   float c_buf[4], d_buf[4] = {10, 20, 30, 40};
+  float bias_buf[2] = {0.5f, -0.5f};
 
   Mat2 A = {2, 3, 3, 1, a_buf};
   Mat2 B = {3, 2, 2, 1, b_buf};
   Mat2 C = {2, 2, 2, 1, c_buf};
   Mat2 D = {2, 2, 2, 1, d_buf};
+  Mat2 Bias = {1, 2, 2, 1, bias_buf}; // [1, N] row-bias broadcast
 
   // 1) Plain C = A * B
   mulMat2(&C, &A, &B);
@@ -607,29 +616,32 @@ int main(void) {
   // 2) Fused epilogue: C = 2.0 * A * B + 0.5 * D
   gemmMat2(&C, &A, &B, 2.0f, &D, 0.5f);
 
-  // 3) In-place accumulate: C = 1.0 * A * B + 0.5 * C (D is exact same view as C)
+  // 3) Fused [1, N] row-bias broadcast: C = A * B + Bias (zero replication)
+  gemmMat2(&C, &A, &B, 1.0f, &Bias, 1.0f);
+
+  // 4) In-place accumulate: C = 1.0 * A * B + 0.5 * C (non-broadcast D == C)
   gemmMat2(&C, &A, &B, 1.0f, &C, 0.5f);
 
-  // 4) NaN-safe beta == 0 / D == NULL: D is never read even if it holds NaN
+  // 5) NaN-safe beta == 0 / D == NULL: D is never read even if it holds NaN
   d_buf[0] = NAN;
   gemmMat2(&C, &A, &B, 1.0f, &D, 0.0f);   // beta == 0 drops D safely
   gemmMat2(&C, &A, &B, 1.0f, NULL, 1.0f); // D == NULL drops D safely
 
-  // 5) alpha == 0 skips reading A and B (scales D into C)
+  // 6) alpha == 0 skips reading A and B (scales D into C)
   d_buf[0] = 10.0f;
   gemmMat2(&C, &A, &B, 0.0f, &D, 2.0f); // C = 2.0 * D
 
-  // 6) Zero-copy transposed inputs and transposed output
+  // 7) Zero-copy transposed inputs and transposed output
   //    C^T = A * A^T (2x2 written in column-major order via transposed view of C)
   Mat2 AT = transposeMat2(&A);
   Mat2 CT = transposeMat2(&C);
   mulMat2(&CT, &A, &AT);
 
-  // 7) Batched Mat3 GEMM with batch == 1 broadcast on B and D
-  float ba_buf[3 * 2 * 3], bb_buf[1 * 3 * 2], bd_buf[1 * 2 * 2], bc_buf[3 * 2 * 2];
+  // 8) Batched Mat3 GEMM with batch == 1 and row == 1 broadcast on B and D
+  float ba_buf[3 * 2 * 3], bb_buf[1 * 3 * 2], bd_buf[1 * 1 * 2], bc_buf[3 * 2 * 2];
   Mat3 BA = {3, 2, 3, 6, 3, 1, ba_buf};
   Mat3 BB = {1, 3, 2, 6, 2, 1, bb_buf}; // shared weight matrix across all 3 batches
-  Mat3 BD = {1, 2, 2, 4, 2, 1, bd_buf}; // shared bias slice across all 3 batches
+  Mat3 BD = {1, 1, 2, 2, 2, 1, bd_buf}; // shared 1-D bias broadcast over batch & rows
   Mat3 BC = {3, 2, 2, 4, 2, 1, bc_buf};
   fillMat3(&BA, 1.0f);
   fillMat3(&BB, 2.0f);
@@ -646,7 +658,8 @@ int main(void) {
 Built-in elementwise arithmetic (`addMat{2,3}[InPlace]`,
 `subtractMat{2,3}[InPlace]`, `mulElemMat{2,3}[InPlace]`, and `axpyMat{2,3}`)
 uses hand-written NEON/AVX2 kernels on `col_stride == 1` views and supports
-`batch == 1` broadcast on `Mat3` inputs.
+full NumPy-style broadcasting on every axis (`rows in {dst->rows, 1}`,
+`cols in {dst->cols, 1}`, and `batch in {dst->batch, 1}` on `Mat3`).
 
 - **Naming distinction:** `subtractMat{2,3}[InPlace]` computes elementwise
   subtraction (`C = A - B` / `A -= B`), whereas `subMat{2,3}` in `utils.h`
@@ -655,17 +668,21 @@ uses hand-written NEON/AVX2 kernels on `col_stride == 1` views and supports
   multiplication (`C = A * B` / `A *= B`), distinct from matrix multiplication
   (`mulMat{2,3}`).
 
-Custom unary transforms use `mapMat{2,3}` (sequential, safe for stateful `ctx`)
-and `mapMat{2,3}Parallel` (parallel above `MAT2_MAP_THREAD_MIN_WORK` = 64K
-elements, requires thread-safe `fn` and `ctx`):
+Custom scalar transforms use `mapMat{2,3}` (sequential, safe for stateful
+`ctx`) and `mapMat{2,3}Parallel` (parallel above `MAT2_MAP_THREAD_MIN_WORK` =
+64K elements, requires thread-safe `fn` and `ctx`); for vectorized slice
+callbacks without per-element call overhead, see `mapBlock[2]Mat{2,3}[Parallel]`
+in [Recipe 7](#recipe-7--fused-linear--bias-broadcasting--block-level-vectorized-activations-mapblock2):
 
 - **Non-destructive by default:** `mapMat2(&z0, &a0, sigmoid_fn, NULL)` leaves
   `a0` untouched.
-- **Exact in-place allowed:** `mapMat2(&a, &a, ...)` is supported (for `Mat3`,
-  only when `src->batch == dst->batch`). Partial overlap is undefined behavior.
-- **`Mat3` broadcast:** `mapMat3` and `mapMat3Parallel` support
-  `src->batch == 1` broadcasting into `dst->batch == B` (when `dst` and `src`
-  are disjoint).
+- **Exact in-place allowed:** `mapMat2(&a, &a, ...)` is supported ONLY when
+  `src` is the exact same non-broadcast view as `dst` (`src->rows == dst->rows`,
+  `src->cols == dst->cols`, and `src->batch == dst->batch` for `Mat3`). Partial
+  overlap or a broadcast input aliasing `dst` is undefined behavior.
+- **Axis broadcasting:** `mapMat{2,3}` and `mapMat{2,3}Parallel` support
+  row/col (and `batch == 1` on `Mat3`) broadcasting whenever `dst` and `src`
+  are disjoint.
 
 ```c
 #include <assert.h>
@@ -762,16 +779,9 @@ static float sigmoid_fn(float x, void *ctx) {
   return 1.0f / (1.0f + expf(-x));
 }
 
-static float broadcast_bias_init(uint32_t batch, uint32_t row, uint32_t col,
-                                 void *ctx) {
-  (void)batch;
-  (void)row;
-  const float *bias_vec = (const float *)ctx;
-  return bias_vec[col];
-}
-
 // Pattern A: Batched linear layer Y = sigmoid(X * W + bias)
-//   X: [B, S, Din], W: [1, Din, Dout] (broadcast), Bias: [1, S, Dout] (broadcast)
+//   X: [B, S, Din], W: [1, Din, Dout] (batch broadcast),
+//   Bias: [1, 1, Dout] (batch + row broadcast fused into GEMM epilogue)
 static void linear_sigmoid_layer(Mat3 *Y, const Mat3 *X, const Mat3 *W_shared,
                                  const Mat3 *Bias_shared) {
   gemmMat3(Y, X, W_shared, 1.0f, Bias_shared, 1.0f);
@@ -811,16 +821,13 @@ int main(void) {
   float *x_buf = (float *)calloc((size_t)B * S * Din, sizeof(float));
   float *w_buf = (float *)calloc((size_t)Din * Dout, sizeof(float));
   float *bias_row = (float *)calloc((size_t)Dout, sizeof(float));
-  float *bias_buf = (float *)calloc((size_t)S * Dout, sizeof(float));
   float *y_buf = (float *)calloc((size_t)B * S * Dout, sizeof(float));
 
   Mat3 X = {B, S, Din, S * Din, Din, 1, x_buf};
   Mat3 W = {1, Din, Dout, Din * Dout, Dout, 1, w_buf};
-  Mat3 Bias = {1, S, Dout, S * Dout, Dout, 1, bias_buf};
+  Mat3 Bias = {1, 1, Dout, Dout, Dout, 1, bias_row}; // zero bias replication
   Mat3 Y = {B, S, Dout, S * Dout, Dout, 1, y_buf};
 
-  // Replicate 1-D bias vector across S rows with positive strides.
-  initMat3(&Bias, broadcast_bias_init, bias_row);
   linear_sigmoid_layer(&Y, &X, &W, &Bias);
 
   // Multi-head attention buffers: [S, H, Dh] and [H, S, S]
@@ -841,7 +848,6 @@ int main(void) {
   free(x_buf);
   free(w_buf);
   free(bias_row);
-  free(bias_buf);
   free(y_buf);
   free(q_buf);
   free(k_buf);
@@ -932,12 +938,8 @@ int main(void) {
   Mat2 dW = {3, 2, 2, 1, dw_buf};
   Mat2 dBias = {1, 2, 2, 1, dbias_buf};    // keepdim for axis == 0
 
-  // 1) Forward pass: Z = X * W + bias (per-row zero-copy view), Pred = sigmoid(Z)
-  mulMat2(&Z, &X, &W);
-  for (uint32_t i = 0; i < Z.rows; ++i) {
-    Mat2 z_row = subMat2(&Z, i, 0, 1, Z.cols);
-    addMat2InPlace(&z_row, &Bias);
-  }
+  // 1) Forward pass: Z = X * W + bias (fused [1, N] row-bias broadcast), Pred = sigmoid(Z)
+  gemmMat2(&Z, &X, &W, 1.0f, &Bias, 1.0f);
   mapMat2(&Pred, &Z, sigmoid_fn, NULL);
 
   // 2) Classification inference along axis == 1 (top confidence & class per sample)
@@ -967,6 +969,121 @@ int main(void) {
   assert(row_max_buf[0] == pred_buf[pred_class[0]]);
   printf("MSE = %.4f, sample 0: class=%u (prob=%.3f)\n", (double)mse,
          pred_class[0], (double)row_max_buf[0]);
+  return 0;
+}
+```
+
+### Recipe 7 — Fused Linear + Bias, Broadcasting & Block-Level Vectorized Activations (`mapBlock[2]`)
+
+Three P1 capabilities compose directly for high-throughput neural network and
+scientific workloads with **zero `<math.h>` dependency** inside `libmat.a`:
+
+1. **Fused Linear + `[1, N]` Row-Bias Broadcast (`gemmMat2`):** passing a
+   `[1, N]` bias view as `D` fuses `+ bias` straight into the GEMM microkernel
+   write-back (and automatically takes the N-parallel Skinny GEMM path when
+   `2 <= M <= 2 * MR` on large `N`).
+2. **NumPy-Style Broadcasting (`addMat2`, `subtractMat2`, `mulElemMat2`,
+   `axpyMat2`):** `[1, N]` row, `[M, 1]` column (such as `keepdim` outputs of
+   `reduceMaxMat2` / `reduceSumMat2`), and `[1, 1]` scalar views broadcast via
+   dedicated SIMD kernels without copying or reshaping.
+3. **Block-Level Vectorized Callbacks (`mapBlockMat2Parallel` /
+   `mapBlock2Mat2Parallel`):** instead of one indirect call per float
+   (`MatMapFn`), `MatBlockFn` and `MatBlock2Fn` operate on contiguous `n`-float
+   slices so the compiler auto-vectorizes (or you can drop in explicit NEON/AVX2
+   intrinsics). Both support broadcasting, arbitrary strides, disjoint-pointer
+   guarantees on disjoint views, and exact non-broadcast in-place updates
+   (`dst == input`).
+
+```c
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "elementwise.h"
+#include "mul.h"
+#include "reduce.h"
+#include "utils.h"
+
+// Unary MatBlockFn: ReLU forward over a contiguous n-float slice.
+// Auto-vectorizes cleanly; tolerates exact in-place dst == src.
+static void relu_block_fn(float *dst, const float *src, uint32_t n, void *ctx) {
+  (void)ctx;
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = src[i] > 0.0f ? src[i] : 0.0f;
+}
+
+// Binary MatBlock2Fn: fused ReLU backward dZ = dA * (Z > 0).
+static void relu_bwd_block_fn(float *dst, const float *da, const float *z,
+                              uint32_t n, void *ctx) {
+  (void)ctx;
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = z[i] > 0.0f ? da[i] : 0.0f;
+}
+
+// Binary MatBlock2Fn: fused (a - b) * scale (demonstrates [M, 1] broadcast on b).
+static void sub_scale_block_fn(float *dst, const float *a, const float *b,
+                               uint32_t n, void *ctx) {
+  const float scale = *(const float *)ctx;
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = (a[i] - b[i]) * scale;
+}
+
+int main(void) {
+  // Inputs X (3 x 2), weights W (2 x 3), and 1-D row bias (1 x 3)
+  float x_buf[3 * 2] = {1.0f, -2.0f, -1.0f, 3.0f, 2.0f, 1.0f};
+  float w_buf[2 * 3] = {1.0f, -1.0f, 0.5f, 0.5f, 1.0f, 2.0f};
+  float bias_buf[1 * 3] = {0.5f, -0.5f, 1.0f};
+
+  float z_buf[3 * 3], act_buf[3 * 3], da_buf[3 * 3], dz_buf[3 * 3];
+  float row_max_buf[3 * 1], centered_buf[3 * 3], shifted_buf[3 * 3],
+      scaled_buf[3 * 3];
+
+  Mat2 X = {3, 2, 2, 1, x_buf};
+  Mat2 W = {2, 3, 3, 1, w_buf};
+  Mat2 Bias = {1, 3, 3, 1, bias_buf};
+  Mat2 Z = {3, 3, 3, 1, z_buf};
+  Mat2 A = {3, 3, 3, 1, act_buf};
+  Mat2 dA = {3, 3, 3, 1, da_buf};
+  Mat2 dZ = {3, 3, 3, 1, dz_buf};
+  Mat2 RowMax = {3, 1, 1, 1, row_max_buf}; // keepdim [M, 1]
+  Mat2 Centered = {3, 3, 3, 1, centered_buf};
+  Mat2 Shifted = {3, 3, 3, 1, shifted_buf};
+  Mat2 Scaled = {3, 3, 3, 1, scaled_buf};
+
+  // 1) Fused Linear + [1, N] row-bias broadcast: Z = X @ W + Bias
+  //    Z = [[0.5, -3.5, -2.5], [1.0, 3.5, 6.5], [3.0, -1.5, 4.0]]
+  gemmMat2(&Z, &X, &W, 1.0f, &Bias, 1.0f);
+  assert(z_buf[0] == 0.5f && z_buf[1] == -3.5f && z_buf[5] == 6.5f);
+
+  // 2) Vectorized unary activation: A = ReLU(Z) via mapBlockMat2Parallel
+  mapBlockMat2Parallel(&A, &Z, relu_block_fn, NULL);
+  assert(act_buf[0] == 0.5f && act_buf[1] == 0.0f && act_buf[5] == 6.5f);
+
+  // 3) Fused binary ReLU backward: dZ = dA * (Z > 0) via mapBlock2Mat2Parallel
+  fillMat2(&dA, 2.0f);
+  mapBlock2Mat2Parallel(&dZ, &dA, &Z, relu_bwd_block_fn, NULL);
+  assert(dz_buf[0] == 2.0f && dz_buf[1] == 0.0f && dz_buf[7] == 0.0f &&
+         dz_buf[8] == 2.0f);
+
+  // 4) Column & row broadcasting:
+  //    - subtractMat2 with [M, 1] reduceMaxMat2 (numerically stable centering)
+  //    - addMat2 with [1, N] row broadcast
+  reduceMaxMat2(&RowMax, &Z, 1); // RowMax = [0.5, 6.5, 4.0]^T
+  subtractMat2(&Centered, &Z, &RowMax);
+  addMat2(&Shifted, &Centered, &Bias);
+  assert(centered_buf[0] == 0.0f && centered_buf[1] == -4.0f &&
+         centered_buf[5] == 0.0f);
+  assert(shifted_buf[0] == 0.5f && shifted_buf[1] == -4.5f);
+
+  // 5) Binary block-map with [M, 1] broadcast: Scaled = (Z - RowMax) * 0.5
+  float inv_temp = 0.5f;
+  mapBlock2Mat2Parallel(&Scaled, &Z, &RowMax, sub_scale_block_fn, &inv_temp);
+  assert(scaled_buf[0] == 0.0f && scaled_buf[1] == -2.0f &&
+         scaled_buf[2] == -1.5f);
+
+  printf("Recipe 7 ok: A[1,2]=%.1f, dZ[0,0]=%.1f, Scaled[0,1]=%.1f\n",
+         (double)act_buf[5], (double)dz_buf[0], (double)scaled_buf[1]);
   return 0;
 }
 ```
@@ -1040,10 +1157,13 @@ overridden with `-D` flags when building `libmat.a`:
 | `MATMUL_PACKB_THREAD_MIN_WORK` | `1u << 16` (65,536 elems) | `mat/src/kernels/gemm_kernel.h` | Minimum `kc * nc` elements to parallelize `packB`. |
 | `MATMUL_TINY_MAX_WORK` | `4096u` | `mat/src/kernels/gemm_kernel.h` | Maximum `M * N * K` work routed to the pack-free Tiny GEMM fast path (`M > 1 && N > 1`). |
 | `MATMUL_GEMV_THREAD_MIN_WORK` | `1u << 19` (524,288 MACs) | `mat/src/kernels/gemm_kernel.h` | Minimum work to parallelize pack-free Row-GEMV (`M == 1`), Col-GEMV (`N == 1`), and batched `Mat3` GEMV paths. |
+| `MATMUL_SKINNY_THREAD_MIN_WORK` | `1u << 19` (524,288 MACs) | `mat/src/kernels/gemm_kernel.h` | Minimum `M * N * K` work to route skinny `Mat2` GEMMs (`2 <= M <= 2*MR`, `n_panels >= 4`) to the N-parallel path. |
+| `MATMUL_SKINNY_KC` | `256u` | `mat/src/kernels/gemm_kernel.h` | K-dimension cache block in Skinny GEMM N-parallel (keeps stack `pa` + `pb` <= 32 KB L1D-resident). |
 | `MAT3_INTRA_SLICE_MIN_WORK` | `1ULL << 27` (~134M MACs) | `mat/src/mat3/mul.c` | Per-slice work threshold to switch `mulMat3`/`gemmMat3` to intra-slice threading. |
 | `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `1u << 19` (524,288 elems) | `mat/src/kernels/ew_kernel.h` | Minimum elements to parallelize `add*`, `subtract*`, `mulElem*`, `axpy*`, `fill*`, disjoint `copy*`, and reductions. |
 | `MAT2_INIT_THREAD_MIN_WORK` | `1u << 16` (65,536 elems) | `mat/src/kernels/ew_kernel.h` | Minimum elements to parallelize `initMat2Parallel` / `initMat3Parallel`. |
 | `MAT2_MAP_THREAD_MIN_WORK` | `1u << 16` (65,536 elems) | `mat/src/kernels/ew_kernel.h` | Minimum elements to parallelize `mapMat2Parallel` / `mapMat3Parallel`. |
+| `MAT2_MAP_BLOCK_THREAD_MIN_WORK` | `1u << 16` (65,536 elems) | `mat/src/kernels/ew_kernel.h` | Minimum elements to parallelize `mapBlockMat{2,3}Parallel` and `mapBlock2Mat{2,3}Parallel`. |
 | `MAT2_MAX_THREADS` | `16` | `mat/src/runtime/parallel.c` | Hard upper bound on thread pool size. |
 | `MAT2_POOL_SPIN_ITERS` | `4096` | `mat/src/runtime/parallel.c` | Spin iterations before worker/caller sleeps on the condition variable. |
 | `MAT2_CACHELINE` | `128` (ARM64) / `64` (other) | `mat/src/runtime/parallel.c` | Cache-line alignment for pool atomics to avoid false sharing. |

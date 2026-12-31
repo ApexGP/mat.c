@@ -26,6 +26,23 @@
 #define MAT2_MAP_THREAD_MIN_WORK (1u << 16)
 #endif
 
+// Block-level SIMD mapping callbacks typically perform non-trivial math over
+// contiguous vectors (e.g. exp, GELU, SiLU), so threading pays off around 64K
+// elements.
+#ifndef MAT2_MAP_BLOCK_THREAD_MIN_WORK
+#define MAT2_MAP_BLOCK_THREAD_MIN_WORK (1u << 16)
+#endif
+
+// Staging tile length (in floats) for strided / col-broadcast block maps.
+#define MAT2_MAP_BLOCK_STAGE_LEN 256u
+
+// Maximum `n` passed in a single MatBlockFn / MatBlock2Fn invocation.
+#define MAT2_MAP_BLOCK_MAX_CALL (1u << 28)
+
+// Cache-line-safe alignment unit (64 floats = 256 B) for parallel 1-D packed
+// block-map partitioning (2x 128B Apple Silicon / 4x 64B x86-64 cache lines).
+#define MAT2_MAP_BLOCK_PAR_ALIGN 64u
+
 // Contiguous 1D SIMD row kernels shared across Mat2, Mat3, and MatN.
 // When `use_nt` is non-zero, aligned stretches bypass cache write-allocation
 // (RFO) via non-temporal stores (`stnp` on AArch64, `vmovntps` + `sfence` on
@@ -78,6 +95,46 @@ void mat2EwFillContiguous(float *c, float value, uint32_t N, uint32_t m0,
 void mat2EwCopyNtContiguous(float *restrict dst, const float *restrict src,
                             uint32_t N, uint32_t m0, uint32_t m1,
                             uint32_t dst_row_stride, uint32_t src_row_stride);
+
+// Contiguous 1-D SIMD row kernels for column (`[M, 1]`) and scalar (`[1, 1]`,
+// `s_rs == 0`) broadcasting shared across Mat2 and Mat3.
+void mat2EwAddColContiguous(float *restrict c, const float *restrict v,
+                            const float *restrict s, uint32_t N, uint32_t m0,
+                            uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                            uint32_t s_rs, int use_nt);
+
+void mat2EwSubColContiguous(float *restrict c, const float *restrict v,
+                            const float *restrict s, uint32_t N, uint32_t m0,
+                            uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                            uint32_t s_rs, int reverse, int use_nt);
+
+void mat2EwMulColContiguous(float *restrict c, const float *restrict v,
+                            const float *restrict s, uint32_t N, uint32_t m0,
+                            uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                            uint32_t s_rs, int use_nt);
+
+void mat2EwAddInPlaceColContiguous(float *restrict a, const float *restrict s,
+                                   uint32_t N, uint32_t m0, uint32_t m1,
+                                   uint32_t a_rs, uint32_t s_rs);
+
+void mat2EwSubInPlaceColContiguous(float *restrict a, const float *restrict s,
+                                   uint32_t N, uint32_t m0, uint32_t m1,
+                                   uint32_t a_rs, uint32_t s_rs);
+
+void mat2EwMulInPlaceColContiguous(float *restrict a, const float *restrict s,
+                                   uint32_t N, uint32_t m0, uint32_t m1,
+                                   uint32_t a_rs, uint32_t s_rs);
+
+void mat2EwAxpyColContiguous(float *restrict y, const float *restrict x,
+                             float alpha, uint32_t N, uint32_t m0, uint32_t m1,
+                             uint32_t y_rs, uint32_t x_rs);
+
+// op: 0 = add, 1 = sub, 2 = mul.
+void mat2EwBinaryColColContiguous(float *restrict c, const float *restrict a,
+                                  const float *restrict b, uint32_t N,
+                                  uint32_t m0, uint32_t m1, uint32_t c_rs,
+                                  uint32_t a_rs, uint32_t b_rs, int op,
+                                  int use_nt);
 
 // Contiguous 1-D and row-streaming 2-D SIMD reduction kernels shared across
 // Mat2 and Mat3.
@@ -228,6 +285,34 @@ void mat2EwFillAvx2(float *c, float value, uint32_t N, uint32_t m0, uint32_t m1,
 void mat2EwCopyNtAvx2(float *restrict dst, const float *restrict src,
                       uint32_t N, uint32_t m0, uint32_t m1,
                       uint32_t dst_row_stride, uint32_t src_row_stride);
+void mat2EwAddColAvx2(float *restrict c, const float *restrict v,
+                      const float *restrict s, uint32_t N, uint32_t m0,
+                      uint32_t m1, uint32_t c_rs, uint32_t v_rs, uint32_t s_rs,
+                      int use_nt);
+void mat2EwSubColAvx2(float *restrict c, const float *restrict v,
+                      const float *restrict s, uint32_t N, uint32_t m0,
+                      uint32_t m1, uint32_t c_rs, uint32_t v_rs, uint32_t s_rs,
+                      int reverse, int use_nt);
+void mat2EwMulColAvx2(float *restrict c, const float *restrict v,
+                      const float *restrict s, uint32_t N, uint32_t m0,
+                      uint32_t m1, uint32_t c_rs, uint32_t v_rs, uint32_t s_rs,
+                      int use_nt);
+void mat2EwAddInPlaceColAvx2(float *restrict a, const float *restrict s,
+                             uint32_t N, uint32_t m0, uint32_t m1,
+                             uint32_t a_rs, uint32_t s_rs);
+void mat2EwSubInPlaceColAvx2(float *restrict a, const float *restrict s,
+                             uint32_t N, uint32_t m0, uint32_t m1,
+                             uint32_t a_rs, uint32_t s_rs);
+void mat2EwMulInPlaceColAvx2(float *restrict a, const float *restrict s,
+                             uint32_t N, uint32_t m0, uint32_t m1,
+                             uint32_t a_rs, uint32_t s_rs);
+void mat2EwAxpyColAvx2(float *restrict y, const float *restrict x, float alpha,
+                       uint32_t N, uint32_t m0, uint32_t m1, uint32_t y_rs,
+                       uint32_t x_rs);
+void mat2EwBinaryColColAvx2(float *restrict c, const float *restrict a,
+                            const float *restrict b, uint32_t N, uint32_t m0,
+                            uint32_t m1, uint32_t c_rs, uint32_t a_rs,
+                            uint32_t b_rs, int op, int use_nt);
 void mat2EwCopyTransposedAvx2(float *restrict dst, const float *restrict src,
                               uint32_t N, uint32_t m0, uint32_t m1,
                               uint32_t dst_row_stride, uint32_t dst_col_stride,
@@ -725,6 +810,291 @@ static inline void mat2EwReduceColsArgmaxRange(uint32_t *dst_indices,
     }
     memcpy(dst_indices + j0, idx, (size_t)w * sizeof(uint32_t));
     j0 += w;
+  }
+}
+
+// =============================== Block Mapping ==============================
+
+// Shared chunked and staged block-mapping helpers for Mat2 and Mat3.
+static inline void
+mat2EwCallBlockChunked(void (*fn)(float *, const float *, uint32_t, void *),
+                       float *dst, const float *src, size_t len, void *ctx) {
+  size_t off = 0u;
+  while (off < len) {
+    size_t rem = len - off;
+    uint32_t chunk = rem > (size_t)MAT2_MAP_BLOCK_MAX_CALL
+                         ? MAT2_MAP_BLOCK_MAX_CALL
+                         : (uint32_t)rem;
+    fn(dst + off, src + off, chunk, ctx);
+    off += (size_t)chunk;
+  }
+}
+
+static inline void
+mat2EwCallBlockScalar1D(void (*fn)(float *, const float *, uint32_t, void *),
+                        float *dst, float val, size_t len, void *ctx) {
+  if (len == 0u)
+    return;
+  MAT2_ALIGN(64) float tmp_src[MAT2_MAP_BLOCK_STAGE_LEN];
+  const uint32_t fill_n = len < (size_t)MAT2_MAP_BLOCK_STAGE_LEN
+                              ? (uint32_t)len
+                              : MAT2_MAP_BLOCK_STAGE_LEN;
+  for (uint32_t t = 0u; t < fill_n; ++t)
+    tmp_src[t] = val;
+  size_t off = 0u;
+  while (off < len) {
+    size_t rem = len - off;
+    uint32_t w = rem < (size_t)MAT2_MAP_BLOCK_STAGE_LEN
+                     ? (uint32_t)rem
+                     : MAT2_MAP_BLOCK_STAGE_LEN;
+    fn(dst + off, tmp_src, w, ctx);
+    off += (size_t)w;
+  }
+}
+
+static inline void
+mat2EwMapBlockRows(float *dst, const float *src,
+                   void (*fn)(float *, const float *, uint32_t, void *),
+                   void *ctx, uint32_t N, uint32_t m0, uint32_t m1,
+                   uint32_t dst_rs, uint32_t dst_cs, uint32_t src_rs,
+                   uint32_t src_cs) {
+  if (m0 >= m1 || N == 0u)
+    return;
+  if (dst_cs == 1u && src_cs == 1u) {
+    if (dst_rs == N && src_rs == N) {
+      const size_t off = (size_t)m0 * (size_t)N;
+      const size_t count = (size_t)(m1 - m0) * (size_t)N;
+      mat2EwCallBlockChunked(fn, dst + off, src + off, count, ctx);
+      return;
+    }
+    for (uint32_t i = m0; i < m1; ++i) {
+      mat2EwCallBlockChunked(fn, dst + (size_t)i * dst_rs,
+                             src + (size_t)i * src_rs, (size_t)N, ctx);
+    }
+    return;
+  }
+  if (dst_cs == 1u && src_cs == 0u && src_rs == 0u && dst_rs == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    mat2EwCallBlockScalar1D(fn, dst + off, src[0], count, ctx);
+    return;
+  }
+
+  MAT2_ALIGN(64) float tmp_dst[MAT2_MAP_BLOCK_STAGE_LEN];
+  MAT2_ALIGN(64) float tmp_src[MAT2_MAP_BLOCK_STAGE_LEN];
+  const uint32_t tile_n =
+      N < MAT2_MAP_BLOCK_STAGE_LEN ? N : MAT2_MAP_BLOCK_STAGE_LEN;
+  if (src_cs == 0u && src_rs == 0u) {
+    const float sv = src[0];
+    for (uint32_t t = 0u; t < tile_n; ++t)
+      tmp_src[t] = sv;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *dr = dst + (size_t)i * dst_rs;
+    const float *sr = src + (size_t)i * src_rs;
+    if (src_cs == 0u && src_rs != 0u) {
+      const float sv = sr[0];
+      for (uint32_t t = 0u; t < tile_n; ++t)
+        tmp_src[t] = sv;
+    }
+    for (uint32_t j = 0u; j < N;) {
+      const uint32_t w = (N - j) < MAT2_MAP_BLOCK_STAGE_LEN
+                             ? (N - j)
+                             : MAT2_MAP_BLOCK_STAGE_LEN;
+      const float *sp;
+      if (src_cs == 1u) {
+        sp = sr + j;
+      } else if (src_cs == 0u) {
+        sp = tmp_src;
+      } else {
+        for (uint32_t t = 0u; t < w; ++t)
+          tmp_src[t] = sr[(size_t)(j + t) * src_cs];
+        sp = tmp_src;
+      }
+      float *dp = (dst_cs == 1u) ? (dr + j) : tmp_dst;
+      fn(dp, sp, w, ctx);
+      if (dst_cs != 1u) {
+        for (uint32_t t = 0u; t < w; ++t)
+          dr[(size_t)(j + t) * dst_cs] = tmp_dst[t];
+      }
+      j += w;
+    }
+  }
+}
+
+static inline void mat2EwCallBlock2Chunked(
+    void (*fn)(float *, const float *, const float *, uint32_t, void *),
+    float *dst, const float *a, const float *b, size_t len, void *ctx) {
+  size_t off = 0u;
+  while (off < len) {
+    size_t rem = len - off;
+    uint32_t chunk = rem > (size_t)MAT2_MAP_BLOCK_MAX_CALL
+                         ? MAT2_MAP_BLOCK_MAX_CALL
+                         : (uint32_t)rem;
+    fn(dst + off, a + off, b + off, chunk, ctx);
+    off += (size_t)chunk;
+  }
+}
+
+static inline void mat2EwCallBlock2Scalar1D(
+    void (*fn)(float *, const float *, const float *, uint32_t, void *),
+    float *dst, const float *vec, float sval, int scalar_is_a, size_t len,
+    void *ctx) {
+  if (len == 0u)
+    return;
+  MAT2_ALIGN(64) float tmp_s[MAT2_MAP_BLOCK_STAGE_LEN];
+  const uint32_t fill_n = len < (size_t)MAT2_MAP_BLOCK_STAGE_LEN
+                              ? (uint32_t)len
+                              : MAT2_MAP_BLOCK_STAGE_LEN;
+  for (uint32_t t = 0u; t < fill_n; ++t)
+    tmp_s[t] = sval;
+  size_t off = 0u;
+  if (!scalar_is_a) {
+    while (off < len) {
+      size_t rem = len - off;
+      uint32_t w = rem < (size_t)MAT2_MAP_BLOCK_STAGE_LEN
+                       ? (uint32_t)rem
+                       : MAT2_MAP_BLOCK_STAGE_LEN;
+      fn(dst + off, vec + off, tmp_s, w, ctx);
+      off += (size_t)w;
+    }
+  } else {
+    while (off < len) {
+      size_t rem = len - off;
+      uint32_t w = rem < (size_t)MAT2_MAP_BLOCK_STAGE_LEN
+                       ? (uint32_t)rem
+                       : MAT2_MAP_BLOCK_STAGE_LEN;
+      fn(dst + off, tmp_s, vec + off, w, ctx);
+      off += (size_t)w;
+    }
+  }
+}
+
+static inline void mat2EwCallBlock2ScalarScalar1D(
+    void (*fn)(float *, const float *, const float *, uint32_t, void *),
+    float *dst, float aval, float bval, size_t len, void *ctx) {
+  if (len == 0u)
+    return;
+  MAT2_ALIGN(64) float tmp_a[MAT2_MAP_BLOCK_STAGE_LEN];
+  MAT2_ALIGN(64) float tmp_b[MAT2_MAP_BLOCK_STAGE_LEN];
+  const uint32_t fill_n = len < (size_t)MAT2_MAP_BLOCK_STAGE_LEN
+                              ? (uint32_t)len
+                              : MAT2_MAP_BLOCK_STAGE_LEN;
+  for (uint32_t t = 0u; t < fill_n; ++t) {
+    tmp_a[t] = aval;
+    tmp_b[t] = bval;
+  }
+  size_t off = 0u;
+  while (off < len) {
+    size_t rem = len - off;
+    uint32_t w = rem < (size_t)MAT2_MAP_BLOCK_STAGE_LEN
+                     ? (uint32_t)rem
+                     : MAT2_MAP_BLOCK_STAGE_LEN;
+    fn(dst + off, tmp_a, tmp_b, w, ctx);
+    off += (size_t)w;
+  }
+}
+
+static inline void mat2EwMapBlock2Rows(
+    float *dst, const float *a, const float *b,
+    void (*fn)(float *, const float *, const float *, uint32_t, void *),
+    void *ctx, uint32_t N, uint32_t m0, uint32_t m1, uint32_t dst_rs,
+    uint32_t dst_cs, uint32_t a_rs, uint32_t a_cs, uint32_t b_rs,
+    uint32_t b_cs) {
+  if (m0 >= m1 || N == 0u)
+    return;
+  if (dst_cs == 1u && a_cs == 1u && b_cs == 1u) {
+    if (dst_rs == N && a_rs == N && b_rs == N) {
+      const size_t off = (size_t)m0 * (size_t)N;
+      const size_t count = (size_t)(m1 - m0) * (size_t)N;
+      mat2EwCallBlock2Chunked(fn, dst + off, a + off, b + off, count, ctx);
+      return;
+    }
+    for (uint32_t i = m0; i < m1; ++i) {
+      mat2EwCallBlock2Chunked(fn, dst + (size_t)i * dst_rs,
+                              a + (size_t)i * a_rs, b + (size_t)i * b_rs,
+                              (size_t)N, ctx);
+    }
+    return;
+  }
+  if (dst_cs == 1u && dst_rs == N) {
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    if (a_cs == 1u && a_rs == N && b_cs == 0u && b_rs == 0u) {
+      mat2EwCallBlock2Scalar1D(fn, dst + off, a + off, b[0], 0, count, ctx);
+      return;
+    }
+    if (a_cs == 0u && a_rs == 0u && b_cs == 1u && b_rs == N) {
+      mat2EwCallBlock2Scalar1D(fn, dst + off, b + off, a[0], 1, count, ctx);
+      return;
+    }
+    if (a_cs == 0u && a_rs == 0u && b_cs == 0u && b_rs == 0u) {
+      mat2EwCallBlock2ScalarScalar1D(fn, dst + off, a[0], b[0], count, ctx);
+      return;
+    }
+  }
+
+  MAT2_ALIGN(64) float tmp_dst[MAT2_MAP_BLOCK_STAGE_LEN];
+  MAT2_ALIGN(64) float tmp_a[MAT2_MAP_BLOCK_STAGE_LEN];
+  MAT2_ALIGN(64) float tmp_b[MAT2_MAP_BLOCK_STAGE_LEN];
+  const uint32_t tile_n =
+      N < MAT2_MAP_BLOCK_STAGE_LEN ? N : MAT2_MAP_BLOCK_STAGE_LEN;
+  if (a_cs == 0u && a_rs == 0u) {
+    const float av = a[0];
+    for (uint32_t t = 0u; t < tile_n; ++t)
+      tmp_a[t] = av;
+  }
+  if (b_cs == 0u && b_rs == 0u) {
+    const float bv = b[0];
+    for (uint32_t t = 0u; t < tile_n; ++t)
+      tmp_b[t] = bv;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *dr = dst + (size_t)i * dst_rs;
+    const float *ar = a + (size_t)i * a_rs;
+    const float *br = b + (size_t)i * b_rs;
+    if (a_cs == 0u && a_rs != 0u) {
+      const float av = ar[0];
+      for (uint32_t t = 0u; t < tile_n; ++t)
+        tmp_a[t] = av;
+    }
+    if (b_cs == 0u && b_rs != 0u) {
+      const float bv = br[0];
+      for (uint32_t t = 0u; t < tile_n; ++t)
+        tmp_b[t] = bv;
+    }
+    for (uint32_t j = 0u; j < N;) {
+      const uint32_t w = (N - j) < MAT2_MAP_BLOCK_STAGE_LEN
+                             ? (N - j)
+                             : MAT2_MAP_BLOCK_STAGE_LEN;
+      const float *ap;
+      if (a_cs == 1u) {
+        ap = ar + j;
+      } else if (a_cs == 0u) {
+        ap = tmp_a;
+      } else {
+        for (uint32_t t = 0u; t < w; ++t)
+          tmp_a[t] = ar[(size_t)(j + t) * a_cs];
+        ap = tmp_a;
+      }
+      const float *bp;
+      if (b_cs == 1u) {
+        bp = br + j;
+      } else if (b_cs == 0u) {
+        bp = tmp_b;
+      } else {
+        for (uint32_t t = 0u; t < w; ++t)
+          tmp_b[t] = br[(size_t)(j + t) * b_cs];
+        bp = tmp_b;
+      }
+      float *dp = (dst_cs == 1u) ? (dr + j) : tmp_dst;
+      fn(dp, ap, bp, w, ctx);
+      if (dst_cs != 1u) {
+        for (uint32_t t = 0u; t < w; ++t)
+          dr[(size_t)(j + t) * dst_cs] = tmp_dst[t];
+      }
+      j += w;
+    }
   }
 }
 

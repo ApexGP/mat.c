@@ -47,8 +47,8 @@ methodology, see [Benchmarks.md](Benchmarks.md).
 mat/
 ├── include/                          # Public API headers (C11, extern "C" guarded)
 │   ├── utils.h                       # Mat2/Mat3 structs, view ops, copy, fill, init, thread config
-│   ├── mul.h                         # mulMat2/gemmMat2, mulMat3/gemmMat3
-│   ├── elementwise.h                 # add, subtract, mulElem (out-of-place & in-place), axpy, map/mapParallel (Mat2 & Mat3)
+│   ├── mul.h                         # mulMat2/gemmMat2, mulMat3/gemmMat3 (with [1,N] / [B|1,1,N] row-bias fusion)
+│   ├── elementwise.h                 # add, subtract, mulElem, axpy (broadcast), map & mapBlock[2] (seq & parallel, Mat2 & Mat3)
 │   └── reduce.h                      # sum, mean, max, reduceSum/Mean/Max, argmax (Mat2 & Mat3)
 └── src/                              # Private implementation (never included by mat/include/)
     ├── internal.h                    # ISA feature macros, runtime AVX2 probe, aligned alloc, safe math
@@ -57,24 +57,24 @@ mat/
     │   ├── parallel.h                # Shared pool interface (mat2ParallelRows*, mat2ActiveThreads)
     │   └── parallel.c                # Dynamic-chunking thread pool & lifecycle management
     ├── kernels/
-    │   ├── gemm_kernel.h             # GEMM/GEMV/Tiny tuning macros, Mat2GemmArch, packB scratch & pack-free dispatch API
+    │   ├── gemm_kernel.h             # GEMM/GEMV/Tiny/Skinny tuning macros, Mat2GemmArch, packB scratch & pack-free dispatch API
     │   ├── gemm_neon.c               # ARM64 NEON 8x12 microkernel, 4x4 transpose packers, Row-GEMV & pack-free Tiny GEMM
     │   ├── gemm_avx2.c               # x86-64 AVX2+FMA 6x16 microkernel (compiler-split K-loop), mat2GemmPack{A,B}Avx2_*, Row-GEMV & Tiny GEMM
     │   ├── gemm_scalar.c             # Portable 4x8 fallback, Row-GEMV & Tiny GEMM fallbacks, generic packers, packB scratch, arch select
-    │   ├── ew_kernel.h               # Elementwise/reduction/NT/transpose thresholds & gate, byte-span overlap, strided/copy/col-reduce helpers
-    │   ├── ew_neon.c                 # ARM64 NEON 16-float/iter 1D ops (add/sub/mul/axpy/scale/fill, NT stnp), 4x4 transpose & 1D/col reductions
-    │   ├── ew_avx2.c                 # x86-64 AVX2+FMA 32-float/iter 1D ops (add/sub/mul/axpy/scale/fill, NT stream), 8x8 transpose & 1D/col reductions
-    │   └── ew_scalar.c               # Portable scalar 1D ops, 32x33 transpose & reductions + runtime AVX2 dispatch / GCC ELF target_clones
+    │   ├── ew_kernel.h               # Elementwise/broadcast/block-map/reduction/NT/transpose thresholds & gate, byte-span overlap, strided/staging helpers
+    │   ├── ew_neon.c                 # ARM64 NEON 16-float/iter 1D + col/scalar broadcast ops (NT stnp), 4x4 transpose & 1D/col reductions
+    │   ├── ew_avx2.c                 # x86-64 AVX2+FMA 32-float/iter 1D + col/scalar broadcast ops (NT stream), 8x8 transpose & 1D/col reductions
+    │   └── ew_scalar.c               # Portable scalar 1D + broadcast ops, 32x33 transpose & reductions + runtime AVX2 dispatch / GCC ELF target_clones
     ├── mat2/
     │   ├── mul_internal.h            # Internal mat2Clear / mat2Scale shared with mat3/ (and future matn/)
     │   ├── utils.c                   # print, transpose, sub, overlap-safe copy, fill, init
-    │   ├── mul.c                     # BLIS 5-loop GEMM, pack-free Tiny GEMM & bidirectional GEMV, standalone epilogue drivers
-    │   ├── elementwise.c             # 2-D add, subtract, mulElem (out-of-place & in-place), axpy, map/mapParallel drivers
+    │   ├── mul.c                     # BLIS 5-loop GEMM, Skinny N-parallel, pack-free Tiny GEMM & GEMV, row-bias fusion, standalone epilogues
+    │   ├── elementwise.c             # 2-D broadcast add/sub/mulElem/axpy, map & 3-tier mapBlock[2] (seq & parallel) drivers
     │   └── reduce.c                  # Deterministic 2-D full & axis (sum/mean/max/argmax) reduction drivers
     └── mat3/
         ├── utils.c                   # print, slice, transpose, permute, sub, overlap-safe copy, fill, init
-        ├── mul.c                     # Three-mode adaptive batched GEMM (Mode 2 direct/packed split) & 3-D epilogue drivers
-        ├── elementwise.c             # Flattened 3-D elementwise (add/sub/mulElem/axpy) & map drivers with batch==1 broadcast
+        ├── mul.c                     # Three-mode adaptive batched GEMM (with row/batch-bias fusion) & 3-D epilogue drivers
+        ├── elementwise.c             # Flattened 3-D broadcast elementwise, map & 3-tier mapBlock[2] drivers (with [1,1,1] scalar flattening)
         └── reduce.c                  # Deterministic 3-D full & axis (0/1/2) reduction drivers with 2-D flatten fast paths
 
 benchmark/                            # Outside libmat.a (linked against lib/libmat.a + vendor/ + -lm)
@@ -161,7 +161,9 @@ data[(size_t)b * batch_stride + (size_t)i * row_stride + (size_t)j * col_stride]
 **Injectivity invariant for output views:** Output views must never map two
 distinct logical indices to the same memory address (e.g., stride `0` on a
 dimension of size `> 1`, or `row_stride < cols` when `col_stride == 1`). Input
-views are read-only and may broadcast along `batch == 1` in `Mat3` operations.
+views are read-only and may broadcast along size-`1` axes (`rows == 1`,
+`cols == 1`, and `batch == 1` in `Mat3` elementwise/map operations; `D->rows ==
+1` and `Mat3` `batch == 1` in GEMM operations).
 
 ### Memory Layout & Zero-Copy View Transforms
 
@@ -266,8 +268,10 @@ mulMat2 / gemmMat2 -> gemmMat2Impl (M x K * K x N -> M x N)
  │                                                            : mat2Scale(C, D, beta)
  ├── arch = mat2GemmSelectArch()            // MR, NR, pack_{a,b}, ukernel, row_gemv_{rm,cm}, tiny_gemm
  ├── M == 1 ────────────────────────────────► gemv_row_mat2 (Pack-free Row-GEMV: G1 / G2 / strided)
- ├── N == 1 ────────────────────────────────► gemv_row_mat2 via (AB)^T = B^T A^T (Pack-free Col-GEMV)
+ ├── N == 1 ────────────────────────────────► gemv_row_mat2 via (AB)^T = B^T A^T (Pack-free Col-GEMV; d_rs -> d_col_stride)
  ├── mat2GemmIsTiny(M, N, K) ───────────────► mat2GemmTinyInline (Pack-free Tiny GEMM: T1 / T2 / T3)
+ ├── 2 <= M <= 2*MR && n_panels >= 4 &&
+ │   work >= 2^19 && threads > 1 ───────────► MAT2_NOINLINE gemm_mat2_skinny_npar (N-parallel, 32 KB L1D stack, 1 barrier)
  └── MAT2_NOINLINE gemm_mat2_packed (isolates 16 KB stack_pack_b frame):
        pb_scratch = mat2GemmAcquirePackB(...) // stack <= 16 KB, heap <= 4 MB, or OOM stack clamp
        │
@@ -523,16 +527,18 @@ entering the packed 5-loop driver:
       ukernel, row_gemv_rm, row_gemv_cm, tiny_gemm}` once per call.
    4. `M == 1u` -> `gemv_row_mat2(...)` (pack-free Row-GEMV).
    5. `N == 1u` -> `gemv_row_mat2(...)` on logically transposed operands
-      (pack-free Col-GEMV).
+      (pack-free Col-GEMV, passing `d_rs` as `d_col_stride`).
    6. `mat2GemmIsTiny(M, N, K)` -> `mat2GemmTinyInline(&arch, ...)` (pack-free
       Tiny GEMM, `M > 1 && N > 1`).
-   7. `MAT2_NOINLINE gemm_mat2_packed(...)` -> BLIS 5-loop packed GEMM.
+   7. `2 <= M <= 2 * MR && n_panels >= 4 && total_work >=
+      MATMUL_SKINNY_THREAD_MIN_WORK && mat2ActiveThreads() > 1` ->
+      `MAT2_NOINLINE gemm_mat2_skinny_npar(...)` (N-parallel Skinny GEMM).
+   8. `MAT2_NOINLINE gemm_mat2_packed(...)` -> BLIS 5-loop packed GEMM.
 
-   Marking `gemm_mat2_packed` `MAT2_NOINLINE` keeps its 16 KB
-   `MAT2_ALIGN(64) float stack_pack_b[MATMUL_STACK_PACKB_FLOATS]` buffer out of
-   `gemmMat2Impl`'s prologue, preventing stack-frame growth, stack-canary setup,
-   and Windows x64 `__chkstk` guard-page probes from penalizing tiny GEMMs and
-   small GEMVs.
+   Marking `gemm_mat2_skinny_npar` and `gemm_mat2_packed` `MAT2_NOINLINE` keeps
+   their stack buffers out of `gemmMat2Impl`'s prologue, preventing stack-frame
+   growth, stack-canary setup, and Windows x64 `__chkstk` guard-page probes
+   from penalizing tiny GEMMs and small GEMVs.
 
 2. **Row-GEMV (`M == 1`, `C[0, N] = alpha * A[0, K] @ B[K, N] + beta * D[0, N]`):**
    Dispatches on `B`'s unit-stride axis (`g2_ok = (K > 1 && b_row_stride == 1)`,
@@ -637,19 +643,93 @@ entering the packed 5-loop driver:
      - **T3 (general strided fallback):** Calls `mat2GemmTinyGeneric` (after
        `MAT2_AVX2_EXIT()` on AVX2).
 
+### GEMM Row-Bias Broadcast Fusion & Skinny GEMM N-Parallel (`P1-3`)
+
+1. **Zero-microkernel-intrusion row-bias fusion (`d_rs = 0`):**
+   `gemmMat2` accepts `D` of shape `[M, N]` or `[1, N]`, and `gemmMat3` accepts
+   `D` of shape `[B|1, M|1, N]` (`[B, M, N]`, `[1, M, N]`, `[B, 1, N]`,
+   `[1, 1, N]`). Rather than duplicating microkernels or adding runtime
+   branches inside the hot write-back loops, the drivers normalize `D`'s
+   effective row stride once:
+
+   ```c
+   const uint32_t d_rs = (has_d && D->rows > 1u) ? D->row_stride : 0u;
+   ```
+
+   and thread `d_rs` cleanly through **every** `Mat2` and `Mat3` execution path
+   with zero modifications to NEON/AVX2/Scalar microkernels:
+   - **`alpha == 0 || K == 0` standalone epilogue (`mat2Scale` / `scaleMat3`):**
+     Computes `d_rs = (D->rows == 1u && C->rows > 1u) ? 0u : D->row_stride`
+     into `mat2EwScaleContiguous` / `mat2EwScaleStrided`. In `scaleMat3`,
+     `mat3IsPacked(D, batch, M, N)` strictly requires `D->batch == batch &&
+     D->rows == M`, preventing broadcast `D` from flattening; `mat2SameView` /
+     `mat3SameView` require exact `rows`/`batch` equality so broadcast `D`
+     never enters the in-place path.
+   - **Row-GEMV (`M == 1`):** `D` already has 1 row; passes `D->col_stride`
+     directly.
+   - **Col-GEMV (`N == 1`):** Transposes `(A B)^T = B^T A^T` and passes `d_rs`
+     directly as `d_col_stride` to `gemv_row_mat2` (and `Mat3` Mode 2
+     `batch_gemm_direct_range`). When `D` is `[1, 1]` broadcast across `M > 1`
+     rows, `d_col_stride == 0u` causes `row_gemv_{rm,cm}` and
+     `mat2GemmRowGemvStrided` to skip unit-stride vector loads of `D` and read
+     `d[(size_t)j * 0] == d[0]` cleanly for every output row.
+   - **Pack-free Tiny GEMM (`mat2GemmTinyInline`):** Passes `d_rs = 0u` so
+     every row pointer `d + (size_t)i * d_rs` addresses row 0 while preserving
+     unit-stride vector loads along `j` when `d_col_stride == 1`.
+   - **Skinny N-parallel (`gemm_mat2_skinny_npar`), Packed BLIS
+     (`gemm_mat2_packed`), and `Mat3` Mode 1 (`gemm_mat3_broadcast_b`), Mode 2
+     (`batch_gemm_packed_range` / `batch_gemm_direct_range`), and Mode 3
+     (per-slice `gemmMat2`):** Every caller computes
+     `d_src = d_base + (size_t)i * d_rs + (size_t)(jc + j) * d_cs` and passes
+     `d_rs` into `arch.ukernel`. Inside NEON `8×12`, AVX2 `6×16`, Scalar `4×8`,
+     and `mat2GemmStoreTileGeneric`, every row offset `d + r * d_row_stride`
+     resolves to row 0 with zero extra instructions or cache misses.
+
+2. **Skinny GEMM N-parallel (`MAT2_NOINLINE gemm_mat2_skinny_npar`):**
+   In `gemm_mat2_packed`, `gemm_macro_rows_range` aligns row chunks to
+   `row_chunk_align = 2 * MR` (`16` NEON / `12` AVX2 / `8` Scalar). On skinny
+   matrices with `2 <= M <= 2 * MR` and large `N, K` (such as small-batch LLM
+   decode projections `M = 2..16`), `M`-parallelism collapses to a single chunk,
+   leaving worker threads idle while still paying `packB` barriers on every
+   `pc` block. `gemmMat2Impl` therefore intercepts skinny shapes:
+   - **Activation predicate:** `M >= 2u && M <= arch.mr * 2u`,
+     `n_panels = ceil(N / NR) >= 4u`, overflow-checked
+     `total_work = M * N * K >= MATMUL_SKINNY_THREAD_MIN_WORK` (`2^19` MACs),
+     and `mat2ActiveThreads() > 1u`.
+   - **Out-of-line N-panel dispatch (`gemm_mat2_skinny_npar`):** Kept
+     `MAT2_NOINLINE` for stack-frame isolation from Tiny GEMM and GEMV.
+     Partitions `[0, n_panels)` across the shared pool with
+     `min_panel_chunk = (n_panels >= 32u) ? 4u : 1u` (`4` panels = `192B` NEON /
+     `256B` AVX2, preventing cache-line false sharing on wide `N` while keeping
+     moderate `N` parallelizable).
+   - **32 KB L1D-resident stack buffers & single barrier over full `K`:**
+     Inside `gemm_skinny_panels_range`, each worker allocates 64B-aligned
+     stack-local `pa[2 * MAT2_GEMM_MAX_MR * MATMUL_SKINNY_KC]` (`<= 16 KB`) and
+     `pb[MAT2_GEMM_MAX_NR * MATMUL_SKINNY_KC]` (`<= 16 KB`, **32 KB total**,
+     **zero heap allocation**) with `MATMUL_SKINNY_KC = 256u`. Each worker
+     loops independently over the entire `K` dimension (`pc = 0 .. K`,
+     `kc <= 256`): packing `A`'s `n_strips = ceil(M / MR) <= 2` panels once per
+     `pc`, then streaming its assigned `B` panels `p in [p0, p1)` through `pb`
+     and `arch.ukernel` (`accumulate = pc > 0`). Because `pa` and `pb` stay
+     100% L1D-resident and workers own disjoint `N` columns of `C`, the entire
+     GEMM completes with **zero heap allocation and a single thread-pool
+     barrier across full `K`**.
+
 ---
 
 ## 4. `Mat3` Three-Mode Adaptive Batched GEMM
 
 `gemmMat3` (`mat/src/mat3/mul.c`) computes `C[b] = alpha * A[b] * B[b] + beta *
-D[b]` with optional `batch == 1` broadcasting on `A`, `B`, and `D`. Rather than
+D[b]` with optional `batch == 1` broadcasting on `A`, `B`, and `D` plus
+`D->rows == 1` row-bias fusion (`d_rs = 0` threaded identically through
+`scaleMat3`, Mode 1, Mode 2 direct/packed, and Mode 3). Rather than
 forcing one parallelism strategy onto shapes as diverse as Multi-Head Attention
 (`[64, 128, 64]`), batched linear projections (`[32, 64, 1024] x [1, 1024,
 1024]`), and small batches of large matrices (`[3, 1024, 1024]`), it routes
 automatically across three regimes:
 
 ```text
-gemmMat3(C[B,M,N], A[Ba,M,K], B[Bb,K,N], alpha, D[Bd,M,N], beta)
+gemmMat3(C[B,M,N], A[Ba,M,K], B[Bb,K,N], alpha, D[Bd,Md,N], beta)
  │
  ├── B == 0 || M == 0 || N == 0 ──────────► return
  ├── alpha == 0 || K == 0 ────────────────► clearMat3 / scaleMat3
@@ -863,6 +943,14 @@ shared identically across `Mat2`, `Mat3`, and future `MatN`:
 | `mulElem` (`C = A * B`, Hadamard) | `mat2EwMulContiguous` (`use_nt`) | `mat2EwMulStrided` |
 | `mulElemInPlace` (`A *= B`, Hadamard) | `mat2EwMulInPlaceContiguous` | `mat2EwMulInPlaceStrided` |
 | `axpy` (`Y += alpha * X`) | `mat2EwAxpyContiguous` (FMA) | `mat2EwAxpyStrided` |
+| `addCol` (`C = V + S`, `[M,1]`/`[1,1]`) | `mat2EwAddColContiguous` (`use_nt`) | `mat2EwAddStrided` |
+| `subCol` (`C = V - S` or `S - V`) | `mat2EwSubColContiguous` (`reverse`, `use_nt`) | `mat2EwSubStrided` |
+| `mulCol` (`C = V * S`) | `mat2EwMulColContiguous` (`use_nt`) | `mat2EwMulStrided` |
+| `addInPlaceCol` (`A += S`) | `mat2EwAddInPlaceColContiguous` | `mat2EwAddInPlaceStrided` |
+| `subInPlaceCol` (`A -= S`) | `mat2EwSubInPlaceColContiguous` | `mat2EwSubInPlaceStrided` |
+| `mulInPlaceCol` (`A *= S`) | `mat2EwMulInPlaceColContiguous` | `mat2EwMulInPlaceStrided` |
+| `axpyCol` (`Y += alpha * X`) | `mat2EwAxpyColContiguous` (single-rounding FMA) | `mat2EwAxpyStrided` |
+| `binaryColCol` (`C = A op B`, both `cs == 0`) | `mat2EwBinaryColColContiguous` (`op` 0/1/2, `use_nt`) | `mat2Ew{Add,Sub,Mul}Strided` |
 | `scale` (`C = beta * D`) | `mat2EwScaleContiguous` (`use_nt`) | `mat2EwScaleStrided` |
 | `scaleInPlace` (`C *= beta`) | `mat2EwScaleInPlaceContiguous` | `mat2EwScaleInPlaceStrided` |
 | `fill` (`C = value`) | `mat2EwFillContiguous` (`use_nt`) | `mat2EwFillStrided` |
@@ -872,15 +960,18 @@ shared identically across `Mat2`, `Mat3`, and future `MatN`:
 - **`ew_neon.c`:** 4× unrolled `float32x4_t` main loop processing **16
   floats/iter** (with optional 64B `stnp` NT streaming on pure-write kernels),
   followed by a 4-float vector tail and scalar cleanup; collapses packed
-  (`row_stride == N`) ranges into a single 1-D sweep.
+  (`row_stride == N`, plus `s_rs == 0` for scalar broadcasts) ranges into a
+  single 1-D sweep.
 - **`ew_avx2.c`:** 4× unrolled `__m256` main loop processing **32 floats/iter**
-  (with optional 64B-aligned `_mm256_stream_ps` + `_mm_sfence()` on pure-write
-  kernels), followed by an 8-float vector tail, scalar cleanup, and
+  (with optional 64B-aligned `_mm256_stream_ps` + single `_mm_sfence()` on
+  pure-write kernels), followed by an 8-float vector tail, scalar cleanup, and
   `MAT2_AVX2_EXIT()` (`_mm256_zeroupper` in MSVC runtime-dispatch mode);
-  collapses packed (`row_stride == N`) ranges into a single 1-D sweep.
+  collapses packed (`row_stride == N`, plus `s_rs == 0` for scalar broadcasts)
+  ranges into a single 1-D sweep.
 - **`ew_scalar.c`:** Dispatches at runtime to `mat2Ew*Avx2` when
   `MAT2_HAVE_AVX2_RUNTIME && mat2_cpu_has_avx2_fma()` (covering `add`/`sub`/
-  `mul`/`axpy`/`scale`/`fill`, `mat2EwCopyNtAvx2`, `mat2EwCopyTransposedAvx2`,
+  `mul`/`axpy`/`scale`/`fill`, all 7 `*ColAvx2` kernels +
+  `mat2EwBinaryColColAvx2`, `mat2EwCopyNtAvx2`, `mat2EwCopyTransposedAvx2`,
   `mat2EwTransposeSquareInPlaceBlockRowAvx2`, `mat2Ew{Sum,Max,Argmax}1DAvx2`,
   and `mat2EwCol{Sum,Max,Argmax}Avx2`), otherwise executes `MAT2_SIMD`-annotated
   scalar loops (`target_clones("arch=x86-64-v3", "default")` on GCC ELF without
@@ -896,6 +987,70 @@ with vector stores (or NT stores when `use_nt == 1`, also reused by
 `mat2EwClearContiguous` for NT zero-fills), saturating memory bandwidth while
 preserving exact IEEE-754 bit patterns (`-0.0f`, `NAN` payloads, arbitrary
 floats) and never overwriting row padding.
+
+### NumPy-Style Elementwise Broadcasting (`Mat2` / `Mat3`) (`P1-1`)
+
+All `Mat2` (`add`, `subtract`, `mulElem`, `axpy`, `map`, `mapBlock`,
+`mapBlock2`) and `Mat3` elementwise operators independently support size-`1`
+broadcasting on every axis (`rows in {M, 1}`, `cols in {N, 1}`, and
+`batch in {B, 1}` on `Mat3`), covering `[M, N]`, `[1, N]`, `[M, 1]`, `[1, 1]`,
+and outer combinations such as `[M, 1] op [1, N]`:
+
+1. **Effective stride normalization (`mat{2,3}Eff{Row,Col}Stride`):**
+   - `eff_rs = (x->rows == 1u && M > 1u) ? 0u : x->row_stride`
+   - `eff_cs = (x->cols == 1u && (N > 1u || (x->rows == 1u && M > 1u))) ? 0u : x->col_stride`
+   Normalizing `eff_cs = 0` also when `x` is `[1, 1]` broadcast to `[M, 1]`
+   (`N == 1, M > 1`) ensures scalar inputs always carry `(rs = 0, cs = 0)`
+   instead of exposing an arbitrary unused `col_stride`.
+
+2. **3-way SIMD dispatch (when destination `c_cs == 1`):**
+   - **Path A (`a_cs == 1 && b_cs == 1`, or `rhs_cs == 1` for in-place/axpy) —
+     zero-new-kernel row broadcast:** Row-broadcast `[1, N]` views normalize to
+     `(rs = 0, cs = 1)` and route straight into the existing contiguous kernels
+     (`mat2Ew{Add,Sub,Mul,Axpy}*Contiguous`). Every row `i` reads
+     `src + (size_t)i * 0 = src`, keeping row 0 hot in L1D with zero extra
+     kernel code.
+   - **Path B (one operand `cs == 1`, one `cs == 0`; or `rhs_cs == 0` for
+     in-place/axpy) — 7 `*ColContiguous` SIMD kernels:** Dispatches to
+     `mat2Ew{Add,Sub,Mul}ColContiguous`, `mat2Ew{Add,Sub,Mul}InPlaceColContiguous`,
+     and `mat2EwAxpyColContiguous`:
+     - *Non-commutative `SubCol`:* Accepts `int reverse` (`0` = `v - s`, `1` =
+       `s - v`) so `[M, 1] - [M, N]` swaps `(v, s)` and sets `reverse = 1`
+       without multiplying kernel count.
+     - *Single-rounding FMA `AxpyCol`:* Broadcasts `va = alpha` and
+       `vx = x[i * x_rs]` separately and executes `vfmaq_f32(y, va, vx)` /
+       `_mm256_fmadd_ps(va, vx, y)` instead of pre-multiplying `alpha * xv` in
+       `float`, matching `mat2EwAxpyContiguous` rounding behavior.
+     - *`[1, 1]` scalar 1-D flattening:* When `s_rs == 0` and vector/output
+       strides are packed (`rs == N`), every `*ColContiguous` kernel flattens
+       `[m0, m1) x N` into a single 1-D SIMD sweep with one scalar broadcast
+       load `s[0]` (and `MulCol` / `MulInPlaceCol` directly reuse
+       `*_ew_scale[_in_place]_1d`).
+   - **Path C (`a_cs == 0 && b_cs == 0`) — `mat2EwBinaryColColContiguous`:**
+     Handles `[M, 1]`/`[1, 1]` × `[M, 1]`/`[1, 1]` (`op` = `0: add`, `1: sub`,
+     `2: mul`). Computes one scalar `val = a[i * a_rs] op b[i * b_rs]` per row
+     and streams a SIMD fill (`neon_ew_fill_1d` / `avx2_ew_fill_1d`, collapsing
+     to one 1-D fill when `a_rs == 0 && b_rs == 0 && c_rs == N`), emitting a
+     **single `_mm_sfence()`** per kernel call on AVX2 when NT stores fire.
+
+3. **Strided fallback covering all 16 / 64 broadcast combinations:**
+   Whenever `c_cs != 1` or any input has arbitrary `cs > 1` (transposed or
+   permuted views), the drivers pass normalized `rs`/`cs` (with `0` on
+   broadcast axes) to `mat2Ew*Strided`, transparently handling all `2^4 = 16`
+   `Mat2` and `2^6 = 64` `Mat3` broadcast combinations with zero combinatorial
+   code paths.
+
+4. **`Mat3` strict `mat3IsPacked` & cross-batch `[1, 1, 1]` scalar flattening:**
+   `mat3IsPacked(x, B, M, N)` strictly checks `x->batch == B && x->rows == M &&
+   x->cols == N && x->col_stride == 1 && (M == 1 || x->row_stride == N) &&
+   (B == 1 || x->batch_stride == (uint64_t)M * N)` so broadcast inputs are
+   never misclassified as packed. In parallel, `mat3BinFlatMode`
+   (`MAT3_BIN_FLAT_{ALL, A_SCALAR_B, SCALAR_A_B, SCALAR_AB}`) and
+   `mat3IpFlatMode` (`MAT3_IP_FLAT_{ALL, SCALAR_RHS}`) recognize packed outputs
+   paired with cross-batch `[1, 1, 1]` scalar views (`mat3IsScalar`), flattening
+   all `B * M * N` elements into a single 1-D `*ColContiguous` /
+   `BinaryColColContiguous` call (`s_rs = 0`) and bypassing the
+   `MAT2_EW_SLICE_NT_MIN_ELEMS` per-slice NT guard.
 
 ### Architecture-Aware Non-Temporal (NT) Streaming Stores
 
@@ -960,9 +1115,68 @@ traversal** (`row -> col` / `batch -> row -> col`), separated from explicit
   like `sigmoid`/`relu`, or read-only parameter structs).
 - **Lower threading threshold (`2^16` vs. `2^19`):** Because per-element
   indirect function calls (`fn(...)`) and nonlinear math cost far more cycles
-  per element than bandwidth-bound `add`/`axpy`, `MAT2_INIT_THREAD_MIN_WORK`
-  and `MAT2_MAP_THREAD_MIN_WORK` default to 64K elements (8× lower than
-  `MAT2_ELEMENTWISE_THREAD_MIN_WORK`).
+  per element than bandwidth-bound `add`/`axpy`, `MAT2_INIT_THREAD_MIN_WORK`,
+  `MAT2_MAP_THREAD_MIN_WORK`, and `MAT2_MAP_BLOCK_THREAD_MIN_WORK` default to
+  64K elements (8× lower than `MAT2_ELEMENTWISE_THREAD_MIN_WORK`).
+
+### Block-Level SIMD Mapping (`mapBlock[2]Mat{2,3}[Parallel]`) (`P1-2`)
+
+Per-element `MatMapFn` callbacks incur an indirect call on every float,
+preventing SIMD vectorization of activations and transcendental kernels (`exp`,
+`tanh`, `GELU`, `SiLU`, fused ReLU backward). `mapBlockMat{2,3}[Parallel]`
+(`MatBlockFn(dst, src, n, ctx)`) and `mapBlock2Mat{2,3}[Parallel]`
+(`MatBlock2Fn(dst, a, b, n, ctx)`) invert control so callers run auto-vectorized
+or hand-written SIMD loops over contiguous `n`-float slices while keeping
+**`libmat.a` strictly free of `<math.h>` / `-lm`**.
+
+Both `mat2/elementwise.c` and `mat3/elementwise.c` share a 3-tier execution
+engine backed by `mat/src/kernels/ew_kernel.h`:
+
+1. **Tier 1 — 1-D Packed Flat Path (packed `dst` + packed or `[1, 1]` /
+   `[1, 1, 1]` scalar inputs):**
+   - *Sequential:* Invokes `mat2EwCallBlock[2]Chunked` across all `total_elems`
+     in chunks bounded by `MAT2_MAP_BLOCK_MAX_CALL = 2^28` (`uint32_t`-safe
+     call length), or `mat2EwCallBlock[2]Scalar[Scalar]1D` (pre-filling a
+     64B-aligned 256-float stack buffer once for scalar operands).
+   - *Parallel (`*Parallel`):* Runs inline below
+     `MAT2_MAP_BLOCK_THREAD_MIN_WORK` (`2^16`). Above threshold, partitions
+     `total_elems` into `num_units = ceil(total_elems / MAT2_MAP_BLOCK_PAR_ALIGN)`
+     units of **`MAT2_MAP_BLOCK_PAR_ALIGN = 64` floats (256 B)** — aligning
+     every worker boundary to `2× 128B` Apple Silicon / `4× 64B` x86-64 cache
+     lines to prevent false sharing — and dispatches via
+     `mat2ParallelRowsChunked(num_units, 16u, ...)` (`min_chunk = 16` units =
+     `1024` floats = 4 KB; guards `num_units <= UINT32_MAX`). Partitioning in
+     1-D elements unlocks full multi-core scaling even on **wide single-row
+     `[1, N]` vectors** (or `[1, 1, N]` `Mat3` tensors) where row splitting
+     would collapse to a single row.
+2. **Tier 2 — Row-Contiguous Direct Slice Path (`dst_cs == 1` & all input
+   `cs == 1`, inside `mat2EwMapBlock[2]Rows`):**
+   - When an assigned row range `[m0, m1)` is intra-slice packed (`dst_rs == N`
+     and input `rs == N`), merges all `(m1 - m0) * N` elements into a single
+     `mat2EwCallBlock[2]Chunked` call (even when `Mat3` slices have batch
+     padding or batch broadcast).
+   - Otherwise calls `mat2EwCallBlock[2]Chunked` directly per row with **zero
+     copying** (including `[1, N]` row-broadcast inputs where `rs == 0` reads
+     row 0 directly). Packed slices paired with `[1, 1]` scalars similarly take
+     a fast 1-D scalar-staged sweep.
+3. **Tier 3 — Stack-Staged Fallback (col-broadcast `cs == 0` or strided
+   `cs > 1` on `dst` or any input):**
+   - Tiles each row in `MAT2_MAP_BLOCK_STAGE_LEN = 256`-float chunks using
+     **strictly separate 64B-aligned stack staging buffers** — `tmp_dst[256]` +
+     `tmp_src[256]` (unary, 2 KB) or `tmp_dst[256]` + `tmp_a[256]` +
+     `tmp_b[256]` (binary, 3 KB) — with **zero heap allocation**.
+   - Contiguous (`cs == 1`) operands pass direct row pointers without copying;
+     scalar (`cs == 0, rs == 0`) buffers fill once outside the row loop;
+     col-broadcast (`cs == 0, rs != 0`) buffers fill once per row; strided
+     (`cs > 1`) operands gather into their own `tmp_*` buffer and scatter from
+     `tmp_dst` when `dst_cs != 1`.
+   - **Contract preservation:** Because every staging buffer is distinct,
+     disjoint user views are **strictly guaranteed disjoint pointers** inside
+     `fn` regardless of strides or broadcasting, while exact non-broadcast
+     in-place calls (`dst == src`, or `dst == a` / `dst == b`) pass matching
+     direct pointers (Tiers 1–2) or stage into disjoint stack tiles before
+     scattering back (Tier 3), safely preserving `fn`'s exact same-view
+     in-place contract.
 
 ### Packed 1-D Flattening, Wide-Short Chunking & Overflow-Free `Mat3` Stepping
 
@@ -978,9 +1192,11 @@ traversal** (`row -> col` / `batch -> row -> col`), separated from explicit
    - In `Mat3` (`addMat3`, `addMat3InPlace`, `subtractMat3`,
      `subtractMat3InPlace`, `mulElemMat3`, `mulElemMat3InPlace`, `axpyMat3`,
      `clearMat3`, `scaleMat3`, `fillMat3`, and `COPY_MAT3_PACKED`),
-     `mat3IsPacked` checks that all operands are non-broadcast (`batch == B`),
-     unit-col-stride, row-packed (`M == 1 || row_stride == N`), and
-     batch-packed (`B == 1 || batch_stride == (uint64_t)M * N`). When packed,
+     `mat3IsPacked` checks that all operands are non-broadcast (`batch == B`,
+     `rows == M`, `cols == N`), unit-col-stride, row-packed
+     (`M == 1 || row_stride == N`), and batch-packed
+     (`B == 1 || batch_stride == (uint64_t)M * N`). When packed (or paired with
+     `[1, 1, 1]` scalars via `mat3{Bin,Ip}FlatMode`),
      flat-row callbacks invoke the 2-D contiguous kernel **once** over `[r0,
      r1)` with `row_stride = N`, which in turn flattens across batch boundaries
      into one 1-D sweep—crucially eliminating per-slice alignment peels and
@@ -991,9 +1207,10 @@ traversal** (`row -> col` / `batch -> row -> col`), separated from explicit
    `subtract`, `subtractInPlace`, `mulElem`, `mulElemInPlace`, `axpy`, `clear`,
    `scale`, `fill`, `copy` (row-major and strided paths, plus `Mat2` col-major
    using `M >= 128 ? 1 : 16`), `Mat2` `axis == 1` / `Mat3` `axis == 2`
-   reductions, `initMat{2,3}Parallel`, and `mapMat{2,3}Parallel` (only
-   cache-blocked `32×32` transpose and `Mat3` col-major keep `min_chunk = 32`,
-   while batch/pair/slot dispatches use `1`).
+   reductions, `initMat{2,3}Parallel`, `mapMat{2,3}Parallel`, and Tier 2/3
+   `mapBlock[2]Mat{2,3}Parallel` (only cache-blocked `32×32` transpose and
+   `Mat3` col-major keep `min_chunk = 32`, Tier 1 1-D `mapBlock[2]` uses `16`
+   64-float units, while batch/pair/slot dispatches use `1`).
    On wide-short views (e.g., `8 x 131072`), a fixed `min_chunk = 16` would
    round the chunk size above `M = 8` and force single-threaded execution.
    Dropping `min_chunk` to `1` once `cols >= 128` (`>= 512` bytes/row, multiple
@@ -1011,8 +1228,8 @@ traversal** (`row -> col` / `batch -> row -> col`), separated from explicit
      `initMat3Parallel` so `fn(b, i, j, ctx)` still receives the true batch
      index `b`).
    - Inside flat-row callbacks (`fillMat3FlatRows`, `initMat3FlatRows`,
-     `copyMat3FlatRows`, `mapMat3FlatRows`), row ranges `[r0, r1)` advance
-     across slice boundaries using:
+     `copyMat3FlatRows`, `mapMat3FlatRows`, `mapBlock[2]Mat3FlatRows`), row
+     ranges `[r0, r1)` advance across slice boundaries using:
      ```c
      uint32_t b = r / M, i0 = r % M;
      uint32_t rem = r1 - r;
@@ -1268,11 +1485,14 @@ build time via `-D<NAME>=<VAL>`.
 | `MATMUL_PACKB_MAX_BYTES` | `4 MB` | `kernels/gemm_kernel.h` | Yes | Adaptive `packB` memory ceiling (`nc_block` up to 2724 NEON / 2720 AVX2 / 2728 scalar) |
 | `MATMUL_STACK_PACKB_FLOATS` | `4096` | `kernels/gemm_kernel.h` | No | 16 KB stack fast path & OOM fallback buffer size for `packB` |
 | `MAT2_GEMM_MAX_MR` | `8` | `kernels/gemm_kernel.h` | No | Upper bound on `MR` across ISAs (sizes stack-local `packA`) |
+| `MAT2_GEMM_MAX_NR` | `16` | `kernels/gemm_kernel.h` | No | Upper bound on `NR` across ISAs (sizes stack-local `pb` in Skinny N-parallel) |
 | `MATMUL_THREAD_MIN_WORK` | `2^19` (524,288) | `kernels/gemm_kernel.h` | Yes | Multiply-adds per panel/batch before dispatching GEMM to the thread pool |
 | `MATMUL_PACKB_THREAD_MIN_WORK` | `2^16` (65,536) | `kernels/gemm_kernel.h` | Yes | `kc * nc` elements before parallelizing `packB` across `n_panels` |
 | `MATMUL_EPILOGUE_THREAD_MIN_WORK` | `2^19` (524,288) | `kernels/gemm_kernel.h` | Yes | Elements before threading standalone `clear`/`scale` GEMM epilogues |
 | `MATMUL_TINY_MAX_WORK` | `4096` | `kernels/gemm_kernel.h` | Yes | Max `M * N * K` MACs routed to pack-free Tiny GEMM (`mat2GemmIsTiny`) |
 | `MATMUL_GEMV_THREAD_MIN_WORK` | `2^19` (524,288) | `kernels/gemm_kernel.h` | Yes | `K * N` weights (2 MB) before threading Row/Col-GEMV & `Mat3` Mode 2 GEMV batches |
+| `MATMUL_SKINNY_THREAD_MIN_WORK` | `2^19` (524,288) | `kernels/gemm_kernel.h` | Yes | Min `M * N * K` MACs before routing skinny `Mat2` GEMMs (`2 <= M <= 2*MR`, `n_panels >= 4`) to `gemm_mat2_skinny_npar` |
+| `MATMUL_SKINNY_KC` | `256` | `kernels/gemm_kernel.h` | Yes | K-blocking depth in Skinny GEMM N-parallel (`pa` + `pb` <= 32 KB L1D-resident stack) |
 | `MATMUL_GEMV_ROWMAJOR_STRIP` | `1024` | `kernels/gemm_kernel.h` | Yes | L1D-resident stack strip length (`4 KB` `acc[1024]`) for row-major Row-GEMV (G1) |
 | `MATMUL_GEMV_AX_BLOCK` | `4096` | `kernels/gemm_kernel.h` | Yes | Stack K-block length (`16 KB` `ax_stack[4096]`) for scaled/strided col-major Row-GEMV (G2) |
 | `MAT3_BATCH_KC` | `256` | `mat3/mul.c` | No | Per-worker K-block in `Mat3` Mode 2 batch-parallel GEMM (`packA <= 8 KB`) |
@@ -1281,6 +1501,10 @@ build time via `-D<NAME>=<VAL>`.
 | `MAT2_ELEMENTWISE_THREAD_MIN_WORK` | `2^19` (524,288) | `kernels/ew_kernel.h` | Yes | Elements before threading `add`/`subtract`/`mulElem`/`axpy`, `fillMat*`, disjoint `copyMat*`, parallel in-place square transpose, and reductions |
 | `MAT2_INIT_THREAD_MIN_WORK` | `2^16` (65,536) | `kernels/ew_kernel.h` | Yes | Elements before threading `initMat{2,3}Parallel` |
 | `MAT2_MAP_THREAD_MIN_WORK` | `2^16` (65,536) | `kernels/ew_kernel.h` | Yes | Elements before threading `mapMat{2,3}Parallel` |
+| `MAT2_MAP_BLOCK_THREAD_MIN_WORK` | `2^16` (65,536) | `kernels/ew_kernel.h` | Yes | Elements before threading `mapBlock[2]Mat{2,3}Parallel` |
+| `MAT2_MAP_BLOCK_STAGE_LEN` | `256` | `kernels/ew_kernel.h` | No | 64B-aligned stack staging tile length (in floats) for strided / col-broadcast `mapBlock[2]` |
+| `MAT2_MAP_BLOCK_MAX_CALL` | `2^28` (268,435,456) | `kernels/ew_kernel.h` | No | Maximum `n` passed in a single `MatBlockFn` / `MatBlock2Fn` invocation |
+| `MAT2_MAP_BLOCK_PAR_ALIGN` | `64` | `kernels/ew_kernel.h` | No | Cache-line-safe alignment unit (`64` floats = `256 B`) for parallel 1-D packed `mapBlock[2]` partitioning |
 | `MAT2_REDUCE_COL_TILE` | `1024` | `kernels/ew_kernel.h` | No | Stack column-strip width (`8 KB` `double` / `4 KB` `float` + `uint32_t`) for zero-alloc row-streaming `axis == 0` reductions |
 | `MAT2_REDUCE_MAX_SLOTS` | `256` | `kernels/ew_kernel.h` | No | Max fixed ordered slots (`partials[256]`) for deterministic multi-threaded full reductions |
 | `MAT2_REDUCE_TALL_MAX_COLS` | `64` | `mat2/reduce.c` | No | Column-width ceiling below which tall `Mat2` `axis == 0` reductions switch to row-slotted parallelism |
@@ -1309,10 +1533,12 @@ build time via `-D<NAME>=<VAL>`.
   and `Mat3` guards `batch * rows > UINT32_MAX`).
 - **Aliasing discipline:** Output views must never self-overlap. `mul`/`add`/
   `subtract`/`mulElem`/`axpy` and `reduce*`/`argmax*` require outputs disjoint
-  from inputs; `gemmMat*` allows exact `D == C` (not partial overlap or
-  broadcast `D` aliasing `C`); `mapMat*` allows exact `dst == src` (not partial
-  overlap or broadcast `src` aliasing `dst`); only `copyMat*` supports
-  arbitrary `dst`/`src` overlap.
+  from inputs; broadcast inputs must never alias outputs; `gemmMat*` allows
+  exact `D == C` only when non-broadcast (`D->rows == C->rows` and, for `Mat3`,
+  `D->batch == C->batch`); `mapMat*` and `mapBlock[2]Mat*` allow exact
+  `dst == input` only when non-broadcast (disjoint views receive guaranteed
+  disjoint pointers in `mapBlock[2]`); only `copyMat*` supports arbitrary
+  `dst`/`src` overlap.
 - **Pool reconfiguration & concurrency:** `mat2SetNumThreads` must not be
   called concurrently with in-flight matrix operations. When multiple external
   application threads call `mat.c` concurrently, one thread uses the shared

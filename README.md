@@ -30,18 +30,27 @@ This project was inspired by the video below.
   `initMat2Parallel`/`initMat3Parallel` initialize any view without touching
   surrounding memory.
 - **Optimized GEMM & Batched GEMM.** `mulMat2`/`gemmMat2` and
-  `mulMat3`/`gemmMat3` (`C = alpha*A*B + beta*D`, with `batch=1` broadcast) use
+  `mulMat3`/`gemmMat3` (`C = alpha*A*B + beta*D`, with `[1,N]` and `[B|1,M|1,N]`
+  batch+row-bias broadcast fused into the microkernel epilogue) combine
   BLIS-style cache blocking, hand-written SIMD microkernels (ARM64 NEON 8x12,
-  x86-64 AVX2+FMA 6x16, portable 4x8 fallback), fused epilogues, and a
-  cross-platform shared thread pool with dynamic chunking.
-- **Elementwise ops & custom mapping.** `addMat2`/`addMat3`,
-  `addMat2InPlace`/`addMat3InPlace`, and `axpyMat2`/`axpyMat3` (with `batch=1`
-  broadcast) use hand-written NEON and AVX2 fast paths; `mapMat2`/`mapMat3` and
-  `mapMat2Parallel`/`mapMat3Parallel` apply arbitrary user callbacks out-of-place
-  or in-place.
-- **Small dependencies.** `lib/libmat.a` needs only libc and platform threads
-  (POSIX pthreads or Windows Win32 threads). The SplitMix64 RNG in `vendor/rng`
-  is separate.
+  x86-64 AVX2+FMA 6x16, portable 4x8 fallback), pack-free bidirectional GEMV
+  (`M == 1` / `N == 1`) & Tiny GEMM fast paths, Skinny N-parallel GEMM
+  (`2 <= M <= 2*MR`), and a cross-platform shared thread pool with dynamic
+  chunking.
+- **Elementwise ops, broadcasting & block SIMD mapping.** `add`, `subtract`,
+  `mulElem` (out-of-place and in-place), and `axpy` across `Mat2`/`Mat3`
+  support row (`[1,N]`), column (`[M,1]`), scalar (`[1,1]`), and `Mat3`
+  `batch=1` broadcasting with hand-written NEON and AVX2 fast paths.
+  `mapMat{2,3}[Parallel]` run per-element callbacks, while unary and binary
+  block callbacks (`mapBlockMat{2,3}[Parallel]`, `mapBlock2Mat{2,3}[Parallel]`)
+  feed contiguous slices to caller-supplied SIMD kernels (e.g. exp, GELU, SiLU).
+- **Reductions (`reduce.h`).** Full-view (`sum`, `mean`, `max`) and
+  strict-`keepdim` axis (`reduceSum`, `reduceMean`, `reduceMax`, `argmax`)
+  reductions for `Mat2`/`Mat3` with `double`-precision accumulation,
+  deterministic fixed-slot threading, and IEEE-754 `NaN`/`-Inf` semantics.
+- **Small dependencies.** `lib/libmat.a` has zero `<math.h>` (`-lm`)
+  dependency and needs only libc and platform threads (POSIX pthreads or
+  Windows Win32 threads). The SplitMix64 RNG in `vendor/rng` is separate.
 
 ## Build
 
@@ -86,11 +95,11 @@ examples and design notes.
 ## Layout
 
 ``` bash
-mat/include/          # public headers: utils.h, mul.h, elementwise.h
+mat/include/          # public headers: utils.h, mul.h, elementwise.h, reduce.h
 mat/src/runtime/      # cross-platform OS primitives & shared thread pool
 mat/src/kernels/      # reusable GEMM & 1D elementwise SIMD kernels (NEON/AVX2/scalar)
-mat/src/mat2/         # Mat2 view helpers, GEMM driver, elementwise driver
-mat/src/mat3/         # Mat3 view helpers, batched GEMM driver, elementwise driver
+mat/src/mat2/         # Mat2 view helpers, GEMM, elementwise & reduction drivers
+mat/src/mat3/         # Mat3 view helpers, batched GEMM, elementwise & reduction drivers
 vendor/rng/           # SplitMix64 RNG (not part of libmat)
 vendor/timer/         # cross-platform monotonic timer header (not part of libmat)
 tests/                # correctness and concurrency test suite (`make test`)
@@ -126,14 +135,6 @@ main.c                # small benchmark / smoke test
 numerical primitives; neural-network semantics (owning tensors, autograd,
 activations, losses, optimizers) live in the companion `nn.c` layer.
 
-- **P1 — Broadcasting, block-level SIMD map & epilogue bias fusion**
-  - [ ] Support row/column broadcasting (`[M, N] ⊕ [1, N]` / `[M, 1]`) across
-        `Mat2` and `Mat3` elementwise ops.
-  - [ ] Add block-level map callbacks (`mapBlockMat{2,3}[Parallel]`) so callers
-        can plug in vectorized activation kernels while keeping `libmat.a` free
-        of `<math.h>`.
-  - [ ] Support `[1, N]` row-bias broadcast directly in `gemmMat{2,3}` epilogue
-        write-back.
 - **P2 — Inference reuse, arbitrary-rank tensors & next-gen CPU kernels**
   - [ ] Add reusable pre-packed weights (`Mat2PackedB`) for repeated inference.
   - [ ] Add arbitrary-rank `MatN` support under `mat/src/matn/`, reusing

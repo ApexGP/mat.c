@@ -31,7 +31,7 @@ static int mat3SameView(const Mat3 *x, const Mat3 *y) {
 
 static inline int mat3IsPacked(const Mat3 *x, uint32_t B, uint32_t M,
                                uint32_t N) {
-  return x->batch == B && x->col_stride == 1u &&
+  return x->batch == B && x->rows == M && x->cols == N && x->col_stride == 1u &&
          (M == 1u || x->row_stride == N) &&
          (B == 1u || x->batch_stride == (uint64_t)M * (uint64_t)N);
 }
@@ -146,12 +146,13 @@ static void scale3FlatRows(void *context, uint32_t r0, uint32_t r1) {
     } else {
       const float *d_base =
           D->data + (D->batch == 1 ? 0 : (size_t)b * D->batch_stride);
+      const uint32_t d_rs = (D->rows == 1u && M > 1u) ? 0u : D->row_stride;
       if (C->col_stride == 1 && D->col_stride == 1)
         mat2EwScaleContiguous(c_base, d_base, ctx->beta, N, i0, i1,
-                              C->row_stride, D->row_stride, ctx->use_nt);
+                              C->row_stride, d_rs, ctx->use_nt);
       else
         mat2EwScaleStrided(c_base, d_base, ctx->beta, N, i0, i1, C->row_stride,
-                           C->col_stride, D->row_stride, D->col_stride);
+                           C->col_stride, d_rs, D->col_stride);
     }
     r += (i1 - i0);
   }
@@ -212,6 +213,7 @@ typedef struct {
   uint32_t pc;
   uint32_t nc;
   uint32_t kc;
+  uint32_t d_rs;
   float alpha;
   float beta;
   int has_d;
@@ -232,6 +234,8 @@ static void broadcast_b_strips_range(void *context, uint32_t s0, uint32_t s1) {
   const Mat3 *A = ctx->A;
   Mat3 *C = ctx->C;
   const Mat3 *D = ctx->D;
+  const uint32_t d_rs = ctx->d_rs;
+  const uint32_t d_cs = ctx->has_d ? D->col_stride : 0u;
 
   MAT2_ALIGN(64) float pack_a[MAT2_GEMM_MAX_MR * MATMUL_KC];
 
@@ -258,13 +262,12 @@ static void broadcast_b_strips_range(void *context, uint32_t s0, uint32_t s1) {
       uint32_t nr = (nc - j < NR) ? (nc - j) : NR;
       float *c_dst =
           c_base + (size_t)i * C->row_stride + (size_t)(jc + j) * C->col_stride;
-      const float *d_src = ctx->has_d ? (d_base + (size_t)i * D->row_stride +
-                                         (size_t)(jc + j) * D->col_stride)
-                                      : NULL;
+      const float *d_src =
+          ctx->has_d ? (d_base + (size_t)i * d_rs + (size_t)(jc + j) * d_cs)
+                     : NULL;
       ctx->arch.ukernel(kc, pack_a, pb, c_dst, C->row_stride, C->col_stride,
-                        d_src, ctx->has_d ? D->row_stride : 0,
-                        ctx->has_d ? D->col_stride : 0, mr, nr, ctx->beta,
-                        ctx->has_d, ctx->accumulate);
+                        d_src, d_rs, d_cs, mr, nr, ctx->beta, ctx->has_d,
+                        ctx->accumulate);
       pb += (size_t)kc * NR;
       j += nr;
     }
@@ -273,7 +276,8 @@ static void broadcast_b_strips_range(void *context, uint32_t s0, uint32_t s1) {
 
 static void gemm_mat3_broadcast_b(Mat3 *C, const Mat3 *A, const Mat3 *B,
                                   float alpha, const Mat3 *D, float beta,
-                                  int has_d, const Mat2GemmArch *arch) {
+                                  int has_d, uint32_t d_rs,
+                                  const Mat2GemmArch *arch) {
   const uint32_t batch = C->batch;
   const uint32_t M = C->rows;
   const uint32_t N = C->cols;
@@ -323,8 +327,8 @@ static void gemm_mat3_broadcast_b(Mat3 *C, const Mat3 *A, const Mat3 *B,
                               mat2GemmPackBPanelsRange, &pb_ctx);
 
       BroadcastBCtx b_ctx = {
-          A,  C,  D,     pack_b, M,     m_strips, jc,    pc,
-          nc, kc, alpha, beta,   has_d, pc > 0,   *arch,
+          A,  C,  D,    pack_b, M,    m_strips, jc,     pc,
+          nc, kc, d_rs, alpha,  beta, has_d,    pc > 0, *arch,
       };
       mat2ParallelRowsChunked(
           (uint32_t)total_strips, 2, (uint64_t)batch * M * nc * kc,
@@ -347,6 +351,7 @@ typedef struct {
   const Mat3 *A;
   const Mat3 *B;
   const Mat3 *D;
+  uint32_t d_rs;
   float alpha;
   float beta;
   int has_d;
@@ -362,6 +367,8 @@ static MAT2_NOINLINE void batch_gemm_direct_range(const BatchGemmCtx *ctx,
   const uint32_t M = C->rows;
   const uint32_t N = C->cols;
   const uint32_t K = A->cols;
+  const uint32_t d_rs = ctx->d_rs;
+  const uint32_t d_cs = ctx->has_d ? D->col_stride : 0u;
 
   for (uint32_t b = b0; b < b1; ++b) {
     const float *a_base =
@@ -377,20 +384,18 @@ static MAT2_NOINLINE void batch_gemm_direct_range(const BatchGemmCtx *ctx,
     if (M == 1u) {
       mat2GemmRowGemvInline(&ctx->arch, a_base, A->col_stride, b_base,
                             B->row_stride, B->col_stride, c_base, C->col_stride,
-                            d_base, ctx->has_d ? D->col_stride : 0u, N, K,
-                            ctx->alpha, ctx->beta, ctx->has_d);
+                            d_base, d_cs, N, K, ctx->alpha, ctx->beta,
+                            ctx->has_d);
     } else if (N == 1u) {
       mat2GemmRowGemvInline(&ctx->arch, b_base, B->row_stride, a_base,
                             A->col_stride, A->row_stride, c_base, C->row_stride,
-                            d_base, ctx->has_d ? D->row_stride : 0u, M, K,
-                            ctx->alpha, ctx->beta, ctx->has_d);
+                            d_base, d_rs, M, K, ctx->alpha, ctx->beta,
+                            ctx->has_d);
     } else {
       mat2GemmTinyInline(&ctx->arch, a_base, A->row_stride, A->col_stride,
                          b_base, B->row_stride, B->col_stride, c_base,
-                         C->row_stride, C->col_stride, d_base,
-                         ctx->has_d ? D->row_stride : 0u,
-                         ctx->has_d ? D->col_stride : 0u, M, N, K, ctx->alpha,
-                         ctx->beta, ctx->has_d);
+                         C->row_stride, C->col_stride, d_base, d_rs, d_cs, M, N,
+                         K, ctx->alpha, ctx->beta, ctx->has_d);
     }
   }
 }
@@ -406,6 +411,8 @@ static MAT2_NOINLINE void batch_gemm_packed_range(const BatchGemmCtx *ctx,
   const uint32_t K = A->cols;
   const uint32_t MR = ctx->arch.mr;
   const uint32_t NR = ctx->arch.nr;
+  const uint32_t d_rs = ctx->d_rs;
+  const uint32_t d_cs = ctx->has_d ? D->col_stride : 0u;
 
   MAT2_ALIGN(64) float stack_pack_b[MATMUL_STACK_PACKB_FLOATS];
   MAT2_ALIGN(64) float pack_a[MAT2_GEMM_MAX_MR * MAT3_BATCH_KC];
@@ -455,14 +462,13 @@ static MAT2_NOINLINE void batch_gemm_packed_range(const BatchGemmCtx *ctx,
             uint32_t nr = (nc - j < NR) ? (nc - j) : NR;
             float *c_dst = c_base + (size_t)i * C->row_stride +
                            (size_t)(jc + j) * C->col_stride;
-            const float *d_src = ctx->has_d
-                                     ? (d_base + (size_t)i * D->row_stride +
-                                        (size_t)(jc + j) * D->col_stride)
-                                     : NULL;
-            ctx->arch.ukernel(
-                kc, pack_a, pb, c_dst, C->row_stride, C->col_stride, d_src,
-                ctx->has_d ? D->row_stride : 0, ctx->has_d ? D->col_stride : 0,
-                mr, nr, ctx->beta, ctx->has_d, pc > 0);
+            const float *d_src =
+                ctx->has_d
+                    ? (d_base + (size_t)i * d_rs + (size_t)(jc + j) * d_cs)
+                    : NULL;
+            ctx->arch.ukernel(kc, pack_a, pb, c_dst, C->row_stride,
+                              C->col_stride, d_src, d_rs, d_cs, mr, nr,
+                              ctx->beta, ctx->has_d, pc > 0);
             pb += (size_t)kc * NR;
             j += nr;
           }
@@ -499,8 +505,8 @@ void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha, const Mat3 *D,
   assert(A->batch == C->batch || A->batch == 1u);
   assert(B->batch == C->batch || B->batch == 1u);
   assert(D == NULL || beta == 0.0f ||
-         (D->rows == C->rows && D->cols == C->cols &&
-          (D->batch == C->batch || D->batch == 1u)));
+         ((D->batch == C->batch || D->batch == 1u) &&
+          (D->rows == C->rows || D->rows == 1u) && D->cols == C->cols));
 
   const uint32_t batch = C->batch;
   const uint32_t M = C->rows;
@@ -518,6 +524,7 @@ void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha, const Mat3 *D,
   }
 
   const int has_d = (D != NULL && beta != 0.0f);
+  const uint32_t d_rs = (has_d && D->rows > 1u) ? D->row_stride : 0u;
 
   // Single-batch fast path: delegate straight to Mat2 GEMM.
   if (batch == 1) {
@@ -534,7 +541,7 @@ void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha, const Mat3 *D,
   // Mode 1: B broadcasts across batches -> pack B once and share across all
   // (batch, row_strip) tasks.
   if (B->batch == 1) {
-    gemm_mat3_broadcast_b(C, A, B, alpha, D, beta, has_d, &arch);
+    gemm_mat3_broadcast_b(C, A, B, alpha, D, beta, has_d, d_rs, &arch);
     return;
   }
 
@@ -563,7 +570,7 @@ void gemmMat3(Mat3 *C, const Mat3 *A, const Mat3 *B, float alpha, const Mat3 *D,
 
   // Mode 2: Smaller slices with multiple batches -> parallelize across batches
   // with zero intra-slice synchronization.
-  BatchGemmCtx ctx = {C, A, B, D, alpha, beta, has_d, arch};
+  BatchGemmCtx ctx = {C, A, B, D, d_rs, alpha, beta, has_d, arch};
   const uint64_t batch_min_work = (M == 1u || N == 1u)
                                       ? (uint64_t)MATMUL_GEMV_THREAD_MIN_WORK
                                       : (uint64_t)MATMUL_THREAD_MIN_WORK;

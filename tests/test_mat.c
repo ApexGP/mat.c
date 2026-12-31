@@ -6476,6 +6476,1483 @@ static void test_env_num_threads_parsing(Rng *rng) {
   mat2SetNumThreads(0);
 }
 
+// ============================================================================
+// P1: Mat2 Broadcast Elementwise, Block Map, and GEMM Bias / Skinny Tests
+// ============================================================================
+
+static int ptr_ranges_disjoint2(const void *p, size_t pn, const void *q,
+                                size_t qn) {
+  uintptr_t a0 = (uintptr_t)p;
+  uintptr_t a1 = a0 + pn * sizeof(float);
+  uintptr_t b0 = (uintptr_t)q;
+  uintptr_t b1 = b0 + qn * sizeof(float);
+  return (a1 <= b0) || (b1 <= a0);
+}
+
+static float get_bcast2(const Mat2 *m, uint32_t i, uint32_t j) {
+  uint32_t ri = (m->rows == 1u) ? 0u : i;
+  uint32_t cj = (m->cols == 1u) ? 0u : j;
+  return get_elem(m, ri, cj);
+}
+
+static int float_ieee_eq2(float got, float exp) {
+  if (isnan(exp))
+    return isnan(got);
+  return float_bits_eq(got, exp);
+}
+
+// Allocates a guarded Mat2 view of logical shape (rows, cols) with optional
+// padding and optional transposition (trans==1 allocates [cols, rows] with
+// row_stride = rows + pad and returns transposeMat2).
+typedef struct {
+  float *raw;
+  float *base;
+  size_t span;
+  size_t guard;
+  uint32_t store_rows;
+  uint32_t store_cols;
+  uint32_t store_rs;
+  Mat2 view;
+} GuardedMat2;
+
+static GuardedMat2 alloc_guarded_mat2(uint32_t rows, uint32_t cols,
+                                      uint32_t pad, int trans, float sentinel) {
+  GuardedMat2 g;
+  g.guard = 16u;
+  g.store_rows = trans ? cols : rows;
+  g.store_cols = trans ? rows : cols;
+  g.store_rs = g.store_cols + pad;
+  if (g.store_rs == 0u)
+    g.store_rs = 1u;
+  g.span = (size_t)g.store_rows * g.store_rs;
+  size_t total = g.guard + g.span + g.guard + 4u;
+  g.raw = (float *)malloc(total * sizeof(float));
+  for (size_t k = 0; k < total; ++k)
+    g.raw[k] = sentinel;
+  g.base = g.raw + g.guard;
+  Mat2 base_v = {g.store_rows, g.store_cols, g.store_rs, 1u, g.base};
+  g.view = trans ? transposeMat2(&base_v) : base_v;
+  return g;
+}
+
+static void check_guarded_mat2(const char *tag, const GuardedMat2 *g,
+                               float sentinel) {
+  nt2_check_guards(tag, g->base, g->span, g->guard, sentinel);
+  if (g->store_rs > g->store_cols && g->store_rows > 0u) {
+    nt2_check_row_pad(tag, g->base, g->store_rows, g->store_cols, g->store_rs,
+                      sentinel);
+  }
+}
+
+static void free_guarded_mat2(GuardedMat2 *g) {
+  free(g->raw);
+  g->raw = NULL;
+  g->base = NULL;
+}
+
+typedef struct {
+  uint64_t pos;
+  const float *exp_src;
+  int errors;
+} Map2BcastSeqCtx;
+
+static float map2_bcast_seq_cb(float x, void *ctx) {
+  Map2BcastSeqCtx *c = (Map2BcastSeqCtx *)ctx;
+  if (!float_bits_eq(x, c->exp_src[c->pos]))
+    ++c->errors;
+  float out = x * 1.5f + (float)((c->pos % 61u) + 1u) * 0.125f;
+  ++c->pos;
+  return out;
+}
+
+static float map2_bcast_pure_cb(float x, void *ctx) {
+  const float *k = (const float *)ctx;
+  return x * (*k) - 0.375f;
+}
+
+static void check_ew2_bcast_matrix(const char *tag, uint32_t M, uint32_t N,
+                                   uint32_t pad, int trans_a, int trans_b,
+                                   int trans_c, Rng *rng) {
+  const float SENT = 12345.625f;
+  const uint32_t r_opts[4] = {M, 1u, M, 1u};
+  const uint32_t c_opts[4] = {N, N, 1u, 1u};
+
+  GuardedMat2 C = alloc_guarded_mat2(M, N, pad, trans_c, SENT);
+  GuardedMat2 A_views[4];
+  GuardedMat2 B_views[4];
+  for (int s = 0; s < 4; ++s) {
+    A_views[s] = alloc_guarded_mat2(r_opts[s], c_opts[s], pad, trans_a, SENT);
+    B_views[s] = alloc_guarded_mat2(r_opts[s], c_opts[s], pad, trans_b, SENT);
+    // Offset A and B into different ranges to catch any accidental
+    // commutativity bug in subtractMat2.
+    for (uint32_t i = 0; i < r_opts[s]; ++i) {
+      for (uint32_t j = 0; j < c_opts[s]; ++j) {
+        A_views[s].view.data[(size_t)i * A_views[s].view.row_stride +
+                             (size_t)j * A_views[s].view.col_stride] =
+            rng_f(rng) * 2.0f + 1.5f;
+        B_views[s].view.data[(size_t)i * B_views[s].view.row_stride +
+                             (size_t)j * B_views[s].view.col_stride] =
+            rng_f(rng) * 2.0f - 3.25f;
+      }
+    }
+  }
+
+  // All 16 (A shape x B shape) combinations for add, subtract, mulElem.
+  for (int sa = 0; sa < 4; ++sa) {
+    for (int sb = 0; sb < 4; ++sb) {
+      const Mat2 *A = &A_views[sa].view;
+      const Mat2 *B = &B_views[sb].view;
+
+      addMat2(&C.view, A, B);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_bcast2(A, i, j) + get_bcast2(B, i, j);
+          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+            check_fail(tag, get_elem(&C.view, i, j), exp, i, j);
+            goto fail_early;
+          }
+        }
+      }
+
+      subtractMat2(&C.view, A, B);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_bcast2(A, i, j) - get_bcast2(B, i, j);
+          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+            check_fail(tag, get_elem(&C.view, i, j), exp, i, j);
+            goto fail_early;
+          }
+        }
+      }
+
+      mulElemMat2(&C.view, A, B);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_bcast2(A, i, j) * get_bcast2(B, i, j);
+          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-5f) {
+            check_fail(tag, get_elem(&C.view, i, j), exp, i, j);
+            goto fail_early;
+          }
+        }
+      }
+    }
+  }
+
+  // All 4 RHS shapes for InPlace ops, axpy (alpha=0, 1, -1.75), and mapMat2.
+  {
+    const float alphas[3] = {0.0f, 1.0f, -1.75f};
+    float *snap = (float *)malloc(((size_t)M * N + 1u) * sizeof(float));
+    float *exp_src = (float *)malloc(((size_t)M * N + 1u) * sizeof(float));
+    for (int sb = 0; sb < 4; ++sb) {
+      const Mat2 *B = &B_views[sb].view;
+
+      copyMat2(&C.view, &A_views[0].view);
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j)
+          snap[(size_t)i * N + j] = get_elem(&C.view, i, j);
+      addMat2InPlace(&C.view, B);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = snap[(size_t)i * N + j] + get_bcast2(B, i, j);
+          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+            check_fail("ew2_bcast_add_ip", get_elem(&C.view, i, j), exp, i, j);
+            break;
+          }
+        }
+      }
+
+      copyMat2(&C.view, &A_views[0].view);
+      subtractMat2InPlace(&C.view, B);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = snap[(size_t)i * N + j] - get_bcast2(B, i, j);
+          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+            check_fail("ew2_bcast_sub_ip", get_elem(&C.view, i, j), exp, i, j);
+            break;
+          }
+        }
+      }
+
+      copyMat2(&C.view, &A_views[0].view);
+      mulElemMat2InPlace(&C.view, B);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = snap[(size_t)i * N + j] * get_bcast2(B, i, j);
+          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-5f) {
+            check_fail("ew2_bcast_mul_ip", get_elem(&C.view, i, j), exp, i, j);
+            break;
+          }
+        }
+      }
+
+      for (int ai = 0; ai < 3; ++ai) {
+        copyMat2(&C.view, &A_views[0].view);
+        axpyMat2(&C.view, alphas[ai], B);
+        for (uint32_t i = 0; i < M; ++i) {
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp =
+                snap[(size_t)i * N + j] + alphas[ai] * get_bcast2(B, i, j);
+            if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-5f) {
+              check_fail("ew2_bcast_axpy", get_elem(&C.view, i, j), exp, i, j);
+              break;
+            }
+          }
+        }
+      }
+
+      // Stateful serial mapMat2 order + call count check.
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j)
+          exp_src[(size_t)i * N + j] = get_bcast2(B, i, j);
+      Map2BcastSeqCtx sctx = {0u, exp_src, 0};
+      mapMat2(&C.view, B, map2_bcast_seq_cb, &sctx);
+      if (sctx.errors != 0 || sctx.pos != (uint64_t)M * N) {
+        fprintf(stderr, "FAIL [%s mapMat2 seq]: errs=%d pos=%llu exp=%llu\n",
+                tag, sctx.errors, (unsigned long long)sctx.pos,
+                (unsigned long long)((uint64_t)M * N));
+        ++g_failures;
+      } else {
+        for (uint32_t i = 0; i < M; ++i) {
+          for (uint32_t j = 0; j < N; ++j) {
+            uint64_t idx = (uint64_t)i * N + j;
+            float exp =
+                exp_src[idx] * 1.5f + (float)((idx % 61u) + 1u) * 0.125f;
+            if (!float_bits_eq(get_elem(&C.view, i, j), exp)) {
+              check_fail("ew2_bcast_map_seq", get_elem(&C.view, i, j), exp, i,
+                         j);
+              break;
+            }
+          }
+        }
+      }
+
+      float scale = -2.25f;
+      mapMat2Parallel(&C.view, B, map2_bcast_pure_cb, &scale);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_bcast2(B, i, j) * scale - 0.375f;
+          if (!float_bits_eq(get_elem(&C.view, i, j), exp)) {
+            check_fail("ew2_bcast_map_par", get_elem(&C.view, i, j), exp, i, j);
+            break;
+          }
+        }
+      }
+    }
+    free(snap);
+    free(exp_src);
+  }
+
+fail_early:
+  check_guarded_mat2(tag, &C, SENT);
+  for (int s = 0; s < 4; ++s) {
+    check_guarded_mat2(tag, &A_views[s], SENT);
+    check_guarded_mat2(tag, &B_views[s], SENT);
+    free_guarded_mat2(&A_views[s]);
+    free_guarded_mat2(&B_views[s]);
+  }
+  free_guarded_mat2(&C);
+}
+
+static void test_ew2_broadcast(Rng *rng) {
+  const float SENT = 12345.625f;
+
+  // 1) All 16 broadcast combos across packed, padded, transposed/strided, and
+  //    edge geometries ([1,1], [1,17], [17,1], odd 13x37).
+  check_ew2_bcast_matrix("ew2_bcast_13x37_pack", 13u, 37u, 0u, 0, 0, 0, rng);
+  check_ew2_bcast_matrix("ew2_bcast_13x37_pad", 13u, 37u, 5u, 0, 0, 0, rng);
+  check_ew2_bcast_matrix("ew2_bcast_13x37_strided", 13u, 37u, 3u, 1, 1, 0, rng);
+  check_ew2_bcast_matrix("ew2_bcast_13x37_transC", 13u, 37u, 3u, 0, 1, 1, rng);
+  check_ew2_bcast_matrix("ew2_bcast_1x1", 1u, 1u, 3u, 0, 0, 0, rng);
+  check_ew2_bcast_matrix("ew2_bcast_1x17", 1u, 17u, 3u, 0, 1, 0, rng);
+  check_ew2_bcast_matrix("ew2_bcast_17x1", 17u, 1u, 3u, 1, 0, 0, rng);
+
+  // Explicit strided [1, N] via transposeMat2([N, 1]) and strided [M, 1] via
+  // transposeMat2([1, M]) with non-unit col_stride.
+  {
+    const uint32_t M = 13u, N = 37u;
+    float *c_raw =
+        (float *)malloc((size_t)(M * (N + 4u) + 32u) * sizeof(float));
+    float *r_raw = (float *)malloc((size_t)(N * 5u + 32u) * sizeof(float));
+    float *col_raw = (float *)malloc((size_t)(M * 4u + 32u) * sizeof(float));
+    for (size_t k = 0; k < (size_t)(M * (N + 4u) + 32u); ++k)
+      c_raw[k] = SENT;
+    for (size_t k = 0; k < (size_t)(N * 5u + 32u); ++k)
+      r_raw[k] = SENT;
+    for (size_t k = 0; k < (size_t)(M * 4u + 32u); ++k)
+      col_raw[k] = SENT;
+    Mat2 C = {M, N, N + 4u, 1u, c_raw + 16u};
+    Mat2 R_base = {N, 1u, 5u, 1u, r_raw + 16u};
+    Mat2 Col_base = {1u, M, M * 4u, 4u, col_raw + 16u};
+    fill_rand(&R_base, rng);
+    fill_rand(&Col_base, rng);
+    Mat2 RowStrided = transposeMat2(&R_base);   // [1, N], col_stride=5
+    Mat2 ColStrided = transposeMat2(&Col_base); // [M, 1], row_stride=4
+    subtractMat2(&C, &RowStrided, &ColStrided);
+    for (uint32_t i = 0; i < M; ++i)
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = get_elem(&RowStrided, 0u, j) - get_elem(&ColStrided, i, 0u);
+        if (fabsf(get_elem(&C, i, j) - exp) > 1e-6f)
+          check_fail("ew2_bcast_trans_1N_M1", get_elem(&C, i, j), exp, i, j);
+      }
+    nt2_check_guards("ew2_bcast_trans_guard", c_raw + 16u, (size_t)M * (N + 4u),
+                     16u, SENT);
+    nt2_check_row_pad("ew2_bcast_trans_rpad", c_raw + 16u, M, N, N + 4u, SENT);
+    free(c_raw);
+    free(r_raw);
+    free(col_raw);
+  }
+
+  // 2) Zero-dim edge cases: [0,4] with [1,4], [4,0] with [4,1], [0,0] with
+  // [1,1]
+  {
+    float guard_buf[32];
+    for (size_t k = 0; k < 32u; ++k)
+      guard_buf[k] = SENT;
+    float one_row[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float one_col[4] = {5.0f, 6.0f, 7.0f, 8.0f};
+    float one_sc[1] = {9.0f};
+    Mat2 C04 = {0u, 4u, 4u, 1u, guard_buf + 8u};
+    Mat2 R14 = {1u, 4u, 4u, 1u, one_row};
+    Mat2 C40 = {4u, 0u, 1u, 1u, guard_buf + 8u};
+    Mat2 K41 = {4u, 1u, 1u, 1u, one_col};
+    Mat2 C00 = {0u, 0u, 1u, 1u, guard_buf + 8u};
+    Mat2 S11 = {1u, 1u, 1u, 1u, one_sc};
+    float k = 2.0f;
+
+    addMat2(&C04, &R14, &S11);
+    subtractMat2(&C04, &S11, &R14);
+    mulElemMat2(&C04, &R14, &R14);
+    addMat2InPlace(&C04, &R14);
+    subtractMat2InPlace(&C04, &S11);
+    mulElemMat2InPlace(&C04, &R14);
+    axpyMat2(&C04, 2.0f, &R14);
+    mapMat2(&C04, &R14, map2_bcast_pure_cb, &k);
+    mapMat2Parallel(&C04, &S11, map2_bcast_pure_cb, &k);
+
+    addMat2(&C40, &K41, &S11);
+    subtractMat2(&C40, &S11, &K41);
+    mulElemMat2(&C40, &K41, &K41);
+    addMat2InPlace(&C40, &K41);
+    subtractMat2InPlace(&C40, &S11);
+    mulElemMat2InPlace(&C40, &K41);
+    axpyMat2(&C40, 2.0f, &K41);
+    mapMat2(&C40, &K41, map2_bcast_pure_cb, &k);
+    mapMat2Parallel(&C40, &S11, map2_bcast_pure_cb, &k);
+
+    addMat2(&C00, &S11, &S11);
+    subtractMat2(&C00, &S11, &S11);
+    mulElemMat2(&C00, &S11, &S11);
+    addMat2InPlace(&C00, &S11);
+    subtractMat2InPlace(&C00, &S11);
+    mulElemMat2InPlace(&C00, &S11);
+    axpyMat2(&C00, 2.0f, &S11);
+    mapMat2(&C00, &S11, map2_bcast_pure_cb, &k);
+    mapMat2Parallel(&C00, &S11, map2_bcast_pure_cb, &k);
+
+    for (size_t i = 0; i < 32u; ++i) {
+      if (!float_bits_eq(guard_buf[i], SENT)) {
+        check_fail("ew2_bcast_zero_guard", guard_buf[i], SENT, (uint32_t)i, 0u);
+        break;
+      }
+    }
+  }
+
+  // 3) Parallel mapMat2Parallel broadcast (> 64K: 263 x 269 = 70,747).
+  {
+    const uint32_t M = 263u, N = 269u, pad = 3u;
+    GuardedMat2 C = alloc_guarded_mat2(M, N, pad, 0, SENT);
+    GuardedMat2 R = alloc_guarded_mat2(1u, N, pad, 0, SENT);
+    GuardedMat2 K = alloc_guarded_mat2(M, 1u, pad, 0, SENT);
+    GuardedMat2 S = alloc_guarded_mat2(1u, 1u, pad, 0, SENT);
+    fill_rand(&R.view, rng);
+    fill_rand(&K.view, rng);
+    fill_rand(&S.view, rng);
+    const Mat2 *srcs[3] = {&R.view, &K.view, &S.view};
+    float scale = 1.75f;
+    for (int si = 0; si < 3; ++si) {
+      mapMat2Parallel(&C.view, srcs[si], map2_bcast_pure_cb, &scale);
+      for (uint32_t i = 0; i < M; ++i) {
+        for (uint32_t j = 0; j < N; ++j) {
+          float exp = get_bcast2(srcs[si], i, j) * scale - 0.375f;
+          if (!float_bits_eq(get_elem(&C.view, i, j), exp)) {
+            check_fail("ew2_bcast_map_par_mt", get_elem(&C.view, i, j), exp, i,
+                       j);
+            goto map_mt_done;
+          }
+        }
+      }
+    }
+  map_mt_done:
+    check_guarded_mat2("ew2_bcast_map_par_mt", &C, SENT);
+    free_guarded_mat2(&C);
+    free_guarded_mat2(&R);
+    free_guarded_mat2(&K);
+    free_guarded_mat2(&S);
+  }
+
+  // 4) IEEE-754 special values (NAN, -0.0f, +0.0f, +/-INF) across broadcast
+  //    SIMD + tail paths (17 x 35).
+  {
+    const uint32_t M = 17u, N = 35u;
+    const float vals[7] = {
+        0.0f,
+        special_float_from_bits(0x80000000u), // -0.0f
+        1.5f,
+        -2.25f,
+        (float)INFINITY,
+        -(float)INFINITY,
+        special_float_from_bits(0x7FC01234u), // qNaN
+    };
+    GuardedMat2 A = alloc_guarded_mat2(M, N, 3u, 0, SENT);
+    GuardedMat2 Row = alloc_guarded_mat2(1u, N, 3u, 0, SENT);
+    GuardedMat2 Col = alloc_guarded_mat2(M, 1u, 3u, 0, SENT);
+    GuardedMat2 Sc = alloc_guarded_mat2(1u, 1u, 3u, 0, SENT);
+    GuardedMat2 C = alloc_guarded_mat2(M, N, 3u, 0, SENT);
+    for (uint32_t i = 0; i < M; ++i)
+      for (uint32_t j = 0; j < N; ++j)
+        A.view.data[(size_t)i * A.view.row_stride + j] =
+            vals[(i * 3u + j) % 7u];
+    for (uint32_t j = 0; j < N; ++j)
+      Row.view.data[j] = vals[(j * 5u + 1u) % 7u];
+    for (uint32_t i = 0; i < M; ++i)
+      Col.view.data[(size_t)i * Col.view.row_stride] = vals[(i * 2u + 1u) % 7u];
+
+    const Mat2 *pairs[6][2] = {
+        {&A.view, &Row.view},   {&A.view, &Col.view}, {&Col.view, &A.view},
+        {&Col.view, &Row.view}, {&A.view, &Sc.view},  {&Sc.view, &A.view},
+    };
+    // Test Sc with -0.0f, +INF, and qNaN.
+    const float sc_vals[3] = {special_float_from_bits(0x80000000u),
+                              (float)INFINITY,
+                              special_float_from_bits(0x7FC01234u)};
+    for (int sv = 0; sv < 3; ++sv) {
+      Sc.view.data[0] = sc_vals[sv];
+      int p_start = (sv == 0) ? 0 : 4;
+      for (int p = p_start; p < 6; ++p) {
+        const Mat2 *L = pairs[p][0];
+        const Mat2 *R = pairs[p][1];
+        for (int op = 0; op < 3; ++op) {
+          if (op == 0)
+            addMat2(&C.view, L, R);
+          else if (op == 1)
+            subtractMat2(&C.view, L, R);
+          else
+            mulElemMat2(&C.view, L, R);
+          for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t j = 0; j < N; ++j) {
+              float lv = get_bcast2(L, i, j);
+              float rv = get_bcast2(R, i, j);
+              float exp =
+                  (op == 0) ? (lv + rv) : ((op == 1) ? (lv - rv) : (lv * rv));
+              float got = get_elem(&C.view, i, j);
+              if (!float_ieee_eq2(got, exp)) {
+                check_fail("ew2_bcast_ieee", got, exp, i, j);
+                goto ieee_done;
+              }
+            }
+          }
+        }
+      }
+    }
+  ieee_done:
+    check_guarded_mat2("ew2_bcast_ieee", &C, SENT);
+    free_guarded_mat2(&A);
+    free_guarded_mat2(&Row);
+    free_guarded_mat2(&Col);
+    free_guarded_mat2(&Sc);
+    free_guarded_mat2(&C);
+  }
+
+  // 5) Large NT-threshold broadcast (> 8M elements: 2049 x 4101 = 8,402,949),
+  //    reusing one aligned+1 float unaligned buffer with row padding + guards.
+  {
+    const uint32_t M = 2049u, N = 4101u, PAD = 5u;
+    const uint32_t RS = N + PAD;
+    const size_t PAD_SPAN = (size_t)M * RS;
+    const size_t COMPACT_SPAN = (size_t)M * N;
+    const size_t GUARD = 32u;
+    const size_t RAW_CAP = GUARD + 16u + 4u + PAD_SPAN + GUARD;
+
+    float *raw_a = (float *)malloc(RAW_CAP * sizeof(float));
+    float *raw_c = (float *)malloc(RAW_CAP * sizeof(float));
+    float *row_b = (float *)malloc((size_t)N * sizeof(float));
+    float *col_a = (float *)malloc((size_t)M * sizeof(float));
+    float *col_b = (float *)malloc((size_t)M * sizeof(float));
+    float sc_a_buf[1] = {3.25f};
+    float sc_b_buf[1] = {-1.5f};
+    if (!raw_a || !raw_c || !row_b || !col_a || !col_b) {
+      fprintf(stderr, "FAIL [test_ew2_broadcast NT]: allocation failed\n");
+      ++g_failures;
+      free(raw_a);
+      free(raw_c);
+      free(row_b);
+      free(col_a);
+      free(col_b);
+      return;
+    }
+
+    float *a_ptr = nt2_align64_guard_base(raw_a, GUARD) + 1u; // +4B unaligned
+    float *c_ptr = nt2_align64_guard_base(raw_c, GUARD) + 1u; // +4B unaligned
+
+    // Exact dyadic values so add/sub/mul are bit-exact.
+    for (uint32_t j = 0; j < N; ++j)
+      row_b[j] = (float)((int32_t)(j % 31u) - 15) * 0.5f;
+    for (uint32_t i = 0; i < M; ++i) {
+      col_a[i] = (float)((int32_t)(i % 29u) - 14) * 0.25f;
+      col_b[i] = (float)((int32_t)(i % 23u) - 11) * 0.5f;
+    }
+    for (uint32_t i = 0; i < M; ++i) {
+      float *rp = a_ptr + (size_t)i * RS;
+      float base_i = (float)((int32_t)(i % 17u) - 8) * 0.125f;
+      for (uint32_t j = 0; j < N; ++j)
+        rp[j] = base_i + (float)((int32_t)(j % 19u) - 9) * 0.25f;
+    }
+
+    Mat2 A_pad = {M, N, RS, 1u, a_ptr};
+    Mat2 C_pad = {M, N, RS, 1u, c_ptr};
+    Mat2 RowB = {1u, N, N, 1u, row_b};
+    Mat2 ColA = {M, 1u, 1u, 1u, col_a};
+    Mat2 ColB = {M, 1u, 1u, 1u, col_b};
+    Mat2 ScA = {1u, 1u, 1u, 1u, sc_a_buf};
+    Mat2 ScB = {1u, 1u, 1u, 1u, sc_b_buf};
+
+    nt2_set_guards(c_ptr, PAD_SPAN, GUARD, SENT);
+    nt2_set_row_pad(c_ptr, M, N, RS, SENT);
+
+    // 6 NT broadcast checks on padded +1 unaligned view.
+    for (int tc = 0; tc < 6; ++tc) {
+      if (tc == 0)
+        addMat2(&C_pad, &A_pad, &RowB);
+      else if (tc == 1)
+        subtractMat2(&C_pad, &A_pad, &ColB);
+      else if (tc == 2)
+        subtractMat2(&C_pad, &ColA, &A_pad);
+      else if (tc == 3)
+        mulElemMat2(&C_pad, &A_pad, &ScB);
+      else if (tc == 4)
+        addMat2(&C_pad, &ColA, &ColB);
+      else
+        addMat2(&C_pad, &ScA, &ScB);
+
+      // Verify dense strided grid + all corners/edges.
+      const uint32_t r_edges[6] = {0u, 1u, 2u, M / 2u, M - 2u, M - 1u};
+      const uint32_t c_edges[8] = {0u,  1u,     7u,     15u,
+                                   16u, N / 2u, N - 2u, N - 1u};
+      int errs = 0;
+      for (uint32_t ri = 0; ri < M && errs < 3; ri += 97u) {
+        for (uint32_t cj = 0; cj < N && errs < 3; cj += 131u) {
+          float av = get_elem(&A_pad, ri, cj);
+          float exp;
+          if (tc == 0)
+            exp = av + row_b[cj];
+          else if (tc == 1)
+            exp = av - col_b[ri];
+          else if (tc == 2)
+            exp = col_a[ri] - av;
+          else if (tc == 3)
+            exp = av * sc_b_buf[0];
+          else if (tc == 4)
+            exp = col_a[ri] + col_b[ri];
+          else
+            exp = sc_a_buf[0] + sc_b_buf[0];
+          float got = get_elem(&C_pad, ri, cj);
+          if (!float_bits_eq(got, exp)) {
+            check_fail("ew2_bcast_nt_pad", got, exp, ri, cj);
+            ++errs;
+          }
+        }
+      }
+      for (size_t ei = 0; ei < 6u && errs < 3; ++ei) {
+        for (size_t ej = 0; ej < 8u && errs < 3; ++ej) {
+          uint32_t ri = r_edges[ei], cj = c_edges[ej];
+          float av = get_elem(&A_pad, ri, cj);
+          float exp;
+          if (tc == 0)
+            exp = av + row_b[cj];
+          else if (tc == 1)
+            exp = av - col_b[ri];
+          else if (tc == 2)
+            exp = col_a[ri] - av;
+          else if (tc == 3)
+            exp = av * sc_b_buf[0];
+          else if (tc == 4)
+            exp = col_a[ri] + col_b[ri];
+          else
+            exp = sc_a_buf[0] + sc_b_buf[0];
+          float got = get_elem(&C_pad, ri, cj);
+          if (!float_bits_eq(got, exp)) {
+            check_fail("ew2_bcast_nt_pad_edge", got, exp, ri, cj);
+            ++errs;
+          }
+        }
+      }
+    }
+    nt2_check_guards("ew2_bcast_nt_pad_guard", c_ptr, PAD_SPAN, GUARD, SENT);
+    nt2_check_row_pad("ew2_bcast_nt_pad_rpad", c_ptr, M, N, RS, SENT);
+
+    // Compact packed +1 unaligned NT check reusing the same buffer.
+    Mat2 A_cmp = {M, N, N, 1u, a_ptr};
+    Mat2 C_cmp = {M, N, N, 1u, c_ptr};
+    nt2_set_guards(c_ptr, COMPACT_SPAN, GUARD, SENT);
+    mulElemMat2(&C_cmp, &A_cmp, &ScB);
+    for (uint32_t ri = 0; ri < M; ri += 137u) {
+      for (uint32_t cj = 0; cj < N; cj += 173u) {
+        float exp = get_elem(&A_cmp, ri, cj) * sc_b_buf[0];
+        if (!float_bits_eq(get_elem(&C_cmp, ri, cj), exp)) {
+          check_fail("ew2_bcast_nt_compact", get_elem(&C_cmp, ri, cj), exp, ri,
+                     cj);
+          break;
+        }
+      }
+    }
+    nt2_check_guards("ew2_bcast_nt_compact_guard", c_ptr, COMPACT_SPAN, GUARD,
+                     SENT);
+
+    free(raw_a);
+    free(raw_c);
+    free(row_b);
+    free(col_a);
+    free(col_b);
+  }
+}
+
+typedef struct {
+  uint64_t pos;
+  const float *exp_a;
+  const float *exp_b;
+  int check_disjoint;
+  int errors;
+} MapBlock2SeqCtx;
+
+static void mb2_unary_seq_cb(float *dst, const float *src, uint32_t n,
+                             void *ctx) {
+  MapBlock2SeqCtx *c = (MapBlock2SeqCtx *)ctx;
+  if (n == 0u) {
+    ++c->errors;
+    return;
+  }
+  if (c->check_disjoint && !ptr_ranges_disjoint2(dst, n, src, n))
+    ++c->errors;
+  for (uint32_t k = 0; k < n; ++k) {
+    if (!float_bits_eq(src[k], c->exp_a[c->pos]))
+      ++c->errors;
+    dst[k] = src[k] * 2.0f + (float)((c->pos % 97u) + 1u) * 0.25f;
+    ++c->pos;
+  }
+}
+
+static void mb2_binary_seq_cb(float *dst, const float *a, const float *b,
+                              uint32_t n, void *ctx) {
+  MapBlock2SeqCtx *c = (MapBlock2SeqCtx *)ctx;
+  if (n == 0u) {
+    ++c->errors;
+    return;
+  }
+  if (c->check_disjoint && (!ptr_ranges_disjoint2(dst, n, a, n) ||
+                            !ptr_ranges_disjoint2(dst, n, b, n)))
+    ++c->errors;
+  for (uint32_t k = 0; k < n; ++k) {
+    if (!float_bits_eq(a[k], c->exp_a[c->pos]) ||
+        !float_bits_eq(b[k], c->exp_b[c->pos]))
+      ++c->errors;
+    dst[k] = (a[k] - b[k]) + (float)((c->pos % 89u) + 1u) * 0.125f;
+    ++c->pos;
+  }
+}
+
+typedef struct {
+  int check_disjoint;
+  int mode; // 0: affine/sub, 1: softmax-style expf(a-b), 2: relu_bwd (b>0?a:0)
+  float scale;
+} MapBlock2ParCtx;
+
+static void mb2_unary_par_cb(float *dst, const float *src, uint32_t n,
+                             void *ctx) {
+  const MapBlock2ParCtx *c = (const MapBlock2ParCtx *)ctx;
+  if (n == 0u)
+    return;
+  if (c->check_disjoint && !ptr_ranges_disjoint2(dst, n, src, n)) {
+    dst[0] = NAN;
+    return;
+  }
+  for (uint32_t k = 0; k < n; ++k)
+    dst[k] = src[k] * c->scale + 0.5f;
+}
+
+static void mb2_binary_par_cb(float *dst, const float *a, const float *b,
+                              uint32_t n, void *ctx) {
+  const MapBlock2ParCtx *c = (const MapBlock2ParCtx *)ctx;
+  if (n == 0u)
+    return;
+  if (c->check_disjoint && (!ptr_ranges_disjoint2(dst, n, a, n) ||
+                            !ptr_ranges_disjoint2(dst, n, b, n))) {
+    dst[0] = NAN;
+    return;
+  }
+  if (c->mode == 1) {
+    for (uint32_t k = 0; k < n; ++k)
+      dst[k] = expf(a[k] - b[k]);
+  } else if (c->mode == 2) {
+    for (uint32_t k = 0; k < n; ++k)
+      dst[k] = (b[k] > 0.0f) ? a[k] : 0.0f;
+  } else {
+    for (uint32_t k = 0; k < n; ++k)
+      dst[k] = a[k] - c->scale * b[k];
+  }
+}
+
+static void test_map_block2(Rng *rng) {
+  const float SENT = 12345.625f;
+
+  // 1) Serial row-major ordering + disjoint-pointer guarantee across packed,
+  //    row-padded, strided/transposed, and broadcast [1,N], [M,1], [1,1].
+  {
+    const uint32_t M = 7u, N = 263u; // > MAT2_MAP_BLOCK_STAGE_LEN (256)
+    const uint32_t r_opts[4] = {M, 1u, M, 1u};
+    const uint32_t c_opts[4] = {N, N, 1u, 1u};
+    float *exp_a = (float *)malloc((size_t)M * N * sizeof(float));
+    float *exp_b = (float *)malloc((size_t)M * N * sizeof(float));
+
+    const uint32_t pads[3] = {0u, 5u, 3u};
+    const int trans_flags[3] = {0, 0, 1};
+    for (int lay = 0; lay < 3; ++lay) {
+      GuardedMat2 C =
+          alloc_guarded_mat2(M, N, pads[lay], trans_flags[lay], SENT);
+      for (int s = 0; s < 4; ++s) {
+        GuardedMat2 S = alloc_guarded_mat2(r_opts[s], c_opts[s], pads[lay],
+                                           trans_flags[lay], SENT);
+        fill_rand(&S.view, rng);
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j)
+            exp_a[(size_t)i * N + j] = get_bcast2(&S.view, i, j);
+
+        MapBlock2SeqCtx sctx = {0u, exp_a, NULL, 1, 0};
+        mapBlockMat2(&C.view, &S.view, mb2_unary_seq_cb, &sctx);
+        if (sctx.errors != 0 || sctx.pos != (uint64_t)M * N) {
+          fprintf(stderr,
+                  "FAIL [mapBlockMat2 seq lay=%d s=%d]: errs=%d pos=%llu\n",
+                  lay, s, sctx.errors, (unsigned long long)sctx.pos);
+          ++g_failures;
+        } else {
+          for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t j = 0; j < N; ++j) {
+              uint64_t idx = (uint64_t)i * N + j;
+              float exp = exp_a[idx] * 2.0f + (float)((idx % 97u) + 1u) * 0.25f;
+              if (!float_bits_eq(get_elem(&C.view, i, j), exp)) {
+                check_fail("mapBlockMat2_seq", get_elem(&C.view, i, j), exp, i,
+                           j);
+                goto unary_lay_next;
+              }
+            }
+          }
+        }
+      unary_lay_next:
+        // Also verify parallel disjoint-pointer guarantee on same views.
+        {
+          MapBlock2ParCtx pctx = {1, 0, -1.5f};
+          mapBlockMat2Parallel(&C.view, &S.view, mb2_unary_par_cb, &pctx);
+          for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t j = 0; j < N; ++j) {
+              float exp = exp_a[(size_t)i * N + j] * (-1.5f) + 0.5f;
+              if (!float_bits_eq(get_elem(&C.view, i, j), exp)) {
+                check_fail("mapBlockMat2Parallel_disjoint",
+                           get_elem(&C.view, i, j), exp, i, j);
+                goto unary_free_s;
+              }
+            }
+          }
+        }
+      unary_free_s:
+        free_guarded_mat2(&S);
+      }
+
+      // Binary serial ordering + disjoint check across key broadcast combos.
+      const int bin_pairs[5][2] = {{0, 0}, {0, 1}, {2, 0}, {2, 1}, {3, 3}};
+      for (int bp = 0; bp < 5; ++bp) {
+        int sa = bin_pairs[bp][0], sb = bin_pairs[bp][1];
+        GuardedMat2 A = alloc_guarded_mat2(r_opts[sa], c_opts[sa], pads[lay],
+                                           trans_flags[lay], SENT);
+        GuardedMat2 B = alloc_guarded_mat2(r_opts[sb], c_opts[sb], pads[lay],
+                                           trans_flags[lay], SENT);
+        fill_rand(&A.view, rng);
+        fill_rand(&B.view, rng);
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            exp_a[(size_t)i * N + j] = get_bcast2(&A.view, i, j);
+            exp_b[(size_t)i * N + j] = get_bcast2(&B.view, i, j);
+          }
+        MapBlock2SeqCtx sctx = {0u, exp_a, exp_b, 1, 0};
+        mapBlock2Mat2(&C.view, &A.view, &B.view, mb2_binary_seq_cb, &sctx);
+        if (sctx.errors != 0 || sctx.pos != (uint64_t)M * N) {
+          fprintf(stderr,
+                  "FAIL [mapBlock2Mat2 seq lay=%d bp=%d]: errs=%d pos=%llu\n",
+                  lay, bp, sctx.errors, (unsigned long long)sctx.pos);
+          ++g_failures;
+        } else {
+          for (uint32_t i = 0; i < M; ++i) {
+            for (uint32_t j = 0; j < N; ++j) {
+              uint64_t idx = (uint64_t)i * N + j;
+              float exp = (exp_a[idx] - exp_b[idx]) +
+                          (float)((idx % 89u) + 1u) * 0.125f;
+              if (!float_bits_eq(get_elem(&C.view, i, j), exp)) {
+                check_fail("mapBlock2Mat2_seq", get_elem(&C.view, i, j), exp, i,
+                           j);
+                goto bin_free;
+              }
+            }
+          }
+        }
+      bin_free:
+        free_guarded_mat2(&A);
+        free_guarded_mat2(&B);
+      }
+      check_guarded_mat2("mapBlock2_lay_guard", &C, SENT);
+      free_guarded_mat2(&C);
+    }
+    free(exp_a);
+    free(exp_b);
+  }
+
+  // 2) Exact same-view in-place (dst==src, dst==a, dst==b, dst==a==b) on
+  //    packed, row-padded, and strided views (serial & parallel, small & >64K).
+  {
+    const uint32_t dims[2][2] = {{13u, 261u}, {263u, 269u}};
+    const uint32_t pads[3] = {0u, 5u, 3u};
+    const int trans[3] = {0, 0, 1};
+    for (int di = 0; di < 2; ++di) {
+      uint32_t M = dims[di][0], N = dims[di][1];
+      float *orig_a = (float *)malloc((size_t)M * N * sizeof(float));
+      float *orig_b = (float *)malloc((size_t)M * N * sizeof(float));
+      for (int lay = 0; lay < 3; ++lay) {
+        GuardedMat2 A = alloc_guarded_mat2(M, N, pads[lay], trans[lay], SENT);
+        GuardedMat2 B = alloc_guarded_mat2(M, N, pads[lay], trans[lay], SENT);
+        GuardedMat2 Row =
+            alloc_guarded_mat2(1u, N, pads[lay], trans[lay], SENT);
+        fill_rand(&A.view, rng);
+        fill_rand(&B.view, rng);
+        fill_rand(&Row.view, rng);
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            orig_a[(size_t)i * N + j] = get_elem(&A.view, i, j);
+            orig_b[(size_t)i * N + j] = get_elem(&B.view, i, j);
+          }
+
+        MapBlock2ParCtx pctx = {0, 0, 2.0f};
+        // Unary in-place: dst == src
+        if (di == 0)
+          mapBlockMat2(&A.view, &A.view, mb2_unary_par_cb, &pctx);
+        else
+          mapBlockMat2Parallel(&A.view, &A.view, mb2_unary_par_cb, &pctx);
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp = orig_a[(size_t)i * N + j] * 2.0f + 0.5f;
+            if (!float_bits_eq(get_elem(&A.view, i, j), exp)) {
+              check_fail("mb2_ip_unary", get_elem(&A.view, i, j), exp, i, j);
+              goto ip_next_lay;
+            }
+          }
+
+        // Binary in-place: dst == a (with non-broadcast B), dst == b (with
+        // broadcast Row), and dst == a == b.
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j)
+            A.view.data[(size_t)i * A.view.row_stride +
+                        (size_t)j * A.view.col_stride] =
+                orig_a[(size_t)i * N + j];
+        if (di == 0)
+          mapBlock2Mat2(&A.view, &A.view, &B.view, mb2_binary_par_cb, &pctx);
+        else
+          mapBlock2Mat2Parallel(&A.view, &A.view, &B.view, mb2_binary_par_cb,
+                                &pctx);
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp =
+                orig_a[(size_t)i * N + j] - 2.0f * orig_b[(size_t)i * N + j];
+            if (!float_bits_eq(get_elem(&A.view, i, j), exp)) {
+              check_fail("mb2_ip_dst_eq_a", get_elem(&A.view, i, j), exp, i, j);
+              goto ip_next_lay;
+            }
+          }
+
+        // dst == b with broadcast Row as `a`.
+        if (di == 0)
+          mapBlock2Mat2(&B.view, &Row.view, &B.view, mb2_binary_par_cb, &pctx);
+        else
+          mapBlock2Mat2Parallel(&B.view, &Row.view, &B.view, mb2_binary_par_cb,
+                                &pctx);
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float exp =
+                get_elem(&Row.view, 0u, j) - 2.0f * orig_b[(size_t)i * N + j];
+            if (!float_bits_eq(get_elem(&B.view, i, j), exp)) {
+              check_fail("mb2_ip_dst_eq_b", get_elem(&B.view, i, j), exp, i, j);
+              goto ip_next_lay;
+            }
+          }
+
+        // dst == a == b.
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j)
+            A.view.data[(size_t)i * A.view.row_stride +
+                        (size_t)j * A.view.col_stride] =
+                orig_a[(size_t)i * N + j];
+        if (di == 0)
+          mapBlock2Mat2(&A.view, &A.view, &A.view, mb2_binary_par_cb, &pctx);
+        else
+          mapBlock2Mat2Parallel(&A.view, &A.view, &A.view, mb2_binary_par_cb,
+                                &pctx);
+        for (uint32_t i = 0; i < M; ++i)
+          for (uint32_t j = 0; j < N; ++j) {
+            float v = orig_a[(size_t)i * N + j];
+            float exp = v - 2.0f * v;
+            if (!float_bits_eq(get_elem(&A.view, i, j), exp)) {
+              check_fail("mb2_ip_dst_eq_ab", get_elem(&A.view, i, j), exp, i,
+                         j);
+              goto ip_next_lay;
+            }
+          }
+
+      ip_next_lay:
+        check_guarded_mat2("mb2_ip_A", &A, SENT);
+        check_guarded_mat2("mb2_ip_B", &B, SENT);
+        free_guarded_mat2(&A);
+        free_guarded_mat2(&B);
+        free_guarded_mat2(&Row);
+      }
+      free(orig_a);
+      free(orig_b);
+    }
+  }
+
+  // 3) All 16 broadcast combos on mapBlock2Mat2[Parallel] (Softmax-style
+  //    expf(x - row_max) and ReLU backward dA * (z > 0)) + odd sizes around
+  //    stage length 256 ({0, 1, 255, 256, 257, 513}).
+  {
+    const uint32_t odd_cols[6] = {0u, 1u, 255u, 256u, 257u, 513u};
+    for (size_t ci = 0; ci < 6u; ++ci) {
+      uint32_t M = (ci == 0u) ? 5u : ((ci == 1u) ? 1u : 5u);
+      uint32_t N = odd_cols[ci];
+      GuardedMat2 C = alloc_guarded_mat2(M, N, 3u, 0, SENT);
+      if (N == 0u) {
+        GuardedMat2 Z = alloc_guarded_mat2(1u, 1u, 0u, 0, SENT);
+        Z.view.data[0] = 1.0f;
+        MapBlock2ParCtx pctx = {1, 2, 1.0f};
+        mapBlockMat2(&C.view, &Z.view, mb2_unary_par_cb, &pctx);
+        mapBlockMat2Parallel(&C.view, &Z.view, mb2_unary_par_cb, &pctx);
+        mapBlock2Mat2(&C.view, &Z.view, &Z.view, mb2_binary_par_cb, &pctx);
+        mapBlock2Mat2Parallel(&C.view, &Z.view, &Z.view, mb2_binary_par_cb,
+                              &pctx);
+        check_guarded_mat2("mb2_zero_N", &C, SENT);
+        free_guarded_mat2(&Z);
+        free_guarded_mat2(&C);
+        continue;
+      }
+      const uint32_t r_opts[4] = {M, 1u, M, 1u};
+      const uint32_t c_opts[4] = {N, N, 1u, 1u};
+      GuardedMat2 A[4], B[4];
+      for (int s = 0; s < 4; ++s) {
+        A[s] = alloc_guarded_mat2(r_opts[s], c_opts[s], 3u, 0, SENT);
+        B[s] = alloc_guarded_mat2(r_opts[s], c_opts[s], 3u, 0, SENT);
+        fill_rand(&A[s].view, rng);
+        fill_rand(&B[s].view, rng);
+      }
+      for (int sa = 0; sa < 4; ++sa) {
+        for (int sb = 0; sb < 4; ++sb) {
+          // Softmax-style expf(a - b) via serial, ReLU-bwd via parallel.
+          MapBlock2ParCtx sm_ctx = {1, 1, 1.0f};
+          mapBlock2Mat2(&C.view, &A[sa].view, &B[sb].view, mb2_binary_par_cb,
+                        &sm_ctx);
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float exp = expf(get_bcast2(&A[sa].view, i, j) -
+                               get_bcast2(&B[sb].view, i, j));
+              if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+                check_fail("mb2_bcast16_softmax", get_elem(&C.view, i, j), exp,
+                           i, j);
+                goto odd_done;
+              }
+            }
+
+          MapBlock2ParCtx rb_ctx = {1, 2, 1.0f};
+          mapBlock2Mat2Parallel(&C.view, &A[sa].view, &B[sb].view,
+                                mb2_binary_par_cb, &rb_ctx);
+          for (uint32_t i = 0; i < M; ++i)
+            for (uint32_t j = 0; j < N; ++j) {
+              float av = get_bcast2(&A[sa].view, i, j);
+              float bv = get_bcast2(&B[sb].view, i, j);
+              float exp = (bv > 0.0f) ? av : 0.0f;
+              if (!float_bits_eq(get_elem(&C.view, i, j), exp)) {
+                check_fail("mb2_bcast16_relubwd", get_elem(&C.view, i, j), exp,
+                           i, j);
+                goto odd_done;
+              }
+            }
+        }
+      }
+    odd_done:
+      check_guarded_mat2("mb2_odd_guard", &C, SENT);
+      for (int s = 0; s < 4; ++s) {
+        free_guarded_mat2(&A[s]);
+        free_guarded_mat2(&B[s]);
+      }
+      free_guarded_mat2(&C);
+    }
+
+    // Zero rows check too.
+    GuardedMat2 C0 = alloc_guarded_mat2(0u, 17u, 0u, 0, SENT);
+    GuardedMat2 R1 = alloc_guarded_mat2(1u, 17u, 0u, 0, SENT);
+    fill_rand(&R1.view, rng);
+    MapBlock2ParCtx pctx = {1, 0, 1.0f};
+    mapBlockMat2(&C0.view, &R1.view, mb2_unary_par_cb, &pctx);
+    mapBlock2Mat2Parallel(&C0.view, &R1.view, &R1.view, mb2_binary_par_cb,
+                          &pctx);
+    check_guarded_mat2("mb2_zero_M", &C0, SENT);
+    free_guarded_mat2(&C0);
+    free_guarded_mat2(&R1);
+  }
+
+  // 3b) Multi-row parallel (> 64K: 263 x 269 = 70,747) disjoint broadcast
+  //     paths across unary & binary ([1,N], [M,1], [1,1]).
+  {
+    mat2SetNumThreads(4u);
+    const uint32_t M = 263u, N = 269u;
+    GuardedMat2 C = alloc_guarded_mat2(M, N, 3u, 0, SENT);
+    GuardedMat2 A = alloc_guarded_mat2(M, N, 3u, 0, SENT);
+    GuardedMat2 R = alloc_guarded_mat2(1u, N, 3u, 0, SENT);
+    GuardedMat2 K = alloc_guarded_mat2(M, 1u, 3u, 0, SENT);
+    GuardedMat2 S = alloc_guarded_mat2(1u, 1u, 0u, 0, SENT);
+    HashInitCtx ha = {0x33330001ULL, -2.0f, 2.0f};
+    HashInitCtx hr = {0x33330002ULL, -2.0f, 2.0f};
+    HashInitCtx hk = {0x33330003ULL, -2.0f, 2.0f};
+    initMat2Parallel(&A.view, hash_coord_init, &ha);
+    initMat2(&R.view, hash_coord_init, &hr);
+    initMat2(&K.view, hash_coord_init, &hk);
+    S.view.data[0] = 0.75f;
+
+    MapBlock2ParCtx u_ctx = {1, 0, -1.25f};
+    const Mat2 *usrcs[3] = {&R.view, &K.view, &S.view};
+    for (int ui = 0; ui < 3; ++ui) {
+      mapBlockMat2Parallel(&C.view, usrcs[ui], mb2_unary_par_cb, &u_ctx);
+      for (uint32_t i = 0; i < M; i += 17u)
+        for (uint32_t j = 0; j < N; j += 19u) {
+          float exp = get_bcast2(usrcs[ui], i, j) * (-1.25f) + 0.5f;
+          if (!float_bits_eq(get_elem(&C.view, i, j), exp))
+            check_fail("mb2_par_multirow_u", get_elem(&C.view, i, j), exp, i,
+                       j);
+        }
+    }
+    MapBlock2ParCtx b_ctx = {1, 0, 1.5f};
+    const Mat2 *bpairs[4][2] = {
+        {&A.view, &R.view},
+        {&K.view, &A.view},
+        {&K.view, &R.view},
+        {&A.view, &S.view},
+    };
+    for (int bi = 0; bi < 4; ++bi) {
+      mapBlock2Mat2Parallel(&C.view, bpairs[bi][0], bpairs[bi][1],
+                            mb2_binary_par_cb, &b_ctx);
+      for (uint32_t i = 0; i < M; i += 17u)
+        for (uint32_t j = 0; j < N; j += 19u) {
+          float exp = get_bcast2(bpairs[bi][0], i, j) -
+                      1.5f * get_bcast2(bpairs[bi][1], i, j);
+          if (!float_bits_eq(get_elem(&C.view, i, j), exp))
+            check_fail("mb2_par_multirow_b", get_elem(&C.view, i, j), exp, i,
+                       j);
+        }
+    }
+    check_guarded_mat2("mb2_par_multirow_guard", &C, SENT);
+    free_guarded_mat2(&C);
+    free_guarded_mat2(&A);
+    free_guarded_mat2(&R);
+    free_guarded_mat2(&K);
+    free_guarded_mat2(&S);
+    mat2SetNumThreads(0u);
+  }
+
+  // 4) Wide single-row parallelization [1, 131072] and odd [1, 131111]
+  //    (> MAT2_MAP_BLOCK_THREAD_MIN_WORK = 65536; verifies 64-float-aligned
+  //    1-D parallel split + tail!).
+  {
+    mat2SetNumThreads(4u);
+    const uint32_t widths[2] = {131072u, 131111u};
+    for (int wi = 0; wi < 2; ++wi) {
+      uint32_t N = widths[wi];
+      GuardedMat2 A = alloc_guarded_mat2(1u, N, 0u, 0, SENT);
+      GuardedMat2 B = alloc_guarded_mat2(1u, N, 0u, 0, SENT);
+      GuardedMat2 C = alloc_guarded_mat2(1u, N, 0u, 0, SENT);
+      GuardedMat2 S = alloc_guarded_mat2(1u, 1u, 0u, 0, SENT);
+      HashInitCtx ha = {0x11110000ULL + (uint64_t)wi, -2.0f, 2.0f};
+      HashInitCtx hb = {0x22220000ULL + (uint64_t)wi, -2.0f, 2.0f};
+      initMat2Parallel(&A.view, hash_coord_init, &ha);
+      initMat2Parallel(&B.view, hash_coord_init, &hb);
+      S.view.data[0] = -0.75f;
+
+      MapBlock2ParCtx u_ctx = {1, 0, 1.5f};
+      mapBlockMat2Parallel(&C.view, &A.view, mb2_unary_par_cb, &u_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = A.view.data[j] * 1.5f + 0.5f;
+        if (!float_bits_eq(C.view.data[j], exp)) {
+          check_fail("mb2_wide1d_unary", C.view.data[j], exp, 0u, j);
+          break;
+        }
+      }
+      mapBlockMat2Parallel(&C.view, &S.view, mb2_unary_par_cb, &u_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = S.view.data[0] * 1.5f + 0.5f;
+        if (!float_bits_eq(C.view.data[j], exp)) {
+          check_fail("mb2_wide1d_unary_sc", C.view.data[j], exp, 0u, j);
+          break;
+        }
+      }
+
+      MapBlock2ParCtx b_ctx = {1, 0, 2.0f};
+      // packed + packed
+      mapBlock2Mat2Parallel(&C.view, &A.view, &B.view, mb2_binary_par_cb,
+                            &b_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = A.view.data[j] - 2.0f * B.view.data[j];
+        if (!float_bits_eq(C.view.data[j], exp)) {
+          check_fail("mb2_wide1d_pp", C.view.data[j], exp, 0u, j);
+          break;
+        }
+      }
+      // packed + [1,1]
+      mapBlock2Mat2Parallel(&C.view, &A.view, &S.view, mb2_binary_par_cb,
+                            &b_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = A.view.data[j] - 2.0f * S.view.data[0];
+        if (!float_bits_eq(C.view.data[j], exp)) {
+          check_fail("mb2_wide1d_ps", C.view.data[j], exp, 0u, j);
+          break;
+        }
+      }
+      // [1,1] + packed
+      mapBlock2Mat2Parallel(&C.view, &S.view, &B.view, mb2_binary_par_cb,
+                            &b_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = S.view.data[0] - 2.0f * B.view.data[j];
+        if (!float_bits_eq(C.view.data[j], exp)) {
+          check_fail("mb2_wide1d_sp", C.view.data[j], exp, 0u, j);
+          break;
+        }
+      }
+      // [1,1] + [1,1]
+      mapBlock2Mat2Parallel(&C.view, &S.view, &S.view, mb2_binary_par_cb,
+                            &b_ctx);
+      for (uint32_t j = 0; j < N; ++j) {
+        float exp = S.view.data[0] - 2.0f * S.view.data[0];
+        if (!float_bits_eq(C.view.data[j], exp)) {
+          check_fail("mb2_wide1d_ss", C.view.data[j], exp, 0u, j);
+          break;
+        }
+      }
+
+      check_guarded_mat2("mb2_wide1d_guard", &C, SENT);
+      free_guarded_mat2(&A);
+      free_guarded_mat2(&B);
+      free_guarded_mat2(&C);
+      free_guarded_mat2(&S);
+    }
+    mat2SetNumThreads(0u);
+  }
+}
+
+static void ref_gemm2_bias(double *ref, const Mat2 *A, const Mat2 *B,
+                           float alpha, const Mat2 *D, float beta, uint32_t M,
+                           uint32_t N, uint32_t K) {
+  for (uint32_t i = 0; i < M; ++i) {
+    uint32_t di = (D && D->rows == 1u) ? 0u : i;
+    for (uint32_t j = 0; j < N; ++j) {
+      double acc = 0.0;
+      if (alpha != 0.0f) {
+        for (uint32_t k = 0; k < K; ++k)
+          acc += (double)get_elem(A, i, k) * (double)get_elem(B, k, j);
+        acc *= (double)alpha;
+      }
+      if (D && beta != 0.0f)
+        acc += (double)beta * (double)get_elem(D, di, j);
+      ref[(size_t)i * N + j] = acc;
+    }
+  }
+}
+
+// d_mode: 0=NULL, 1=D[1,N] row-bias, 2=in-place D==C (non-broadcast [M,N]).
+// cmp_1t: if nonzero, also runs with 1 thread and verifies MT vs 1T match.
+static void verify_gemm2_bias_case(const char *tag, uint32_t M, uint32_t N,
+                                   uint32_t K, int transA, int transB,
+                                   int transC, int stridedD, int d_mode,
+                                   float alpha, float beta, int cmp_1t,
+                                   Rng *rng) {
+  const float SENT = 12345.625f;
+  const uint32_t pad = 5u;
+  GuardedMat2 A = alloc_guarded_mat2(M, K, pad, transA, SENT);
+  GuardedMat2 B = alloc_guarded_mat2(K, N, pad, transB, SENT);
+  GuardedMat2 C = alloc_guarded_mat2(M, N, pad, transC, SENT);
+  // For d_mode==1 with stridedD==1, transpose [N, 1] -> [1, N] (col_stride>1).
+  GuardedMat2 D =
+      alloc_guarded_mat2(1u, N, stridedD ? 4u : pad, stridedD, SENT);
+
+  if (alpha == 0.0f) {
+    fillMat2(&A.view, NAN);
+    fillMat2(&B.view, NAN);
+  } else {
+    fill_rand(&A.view, rng);
+    fill_rand(&B.view, rng);
+  }
+  fill_rand(&D.view, rng);
+
+  float *c_init = NULL;
+  if (d_mode == 2) {
+    fill_rand(&C.view, rng);
+    c_init = (float *)malloc((size_t)M * N * sizeof(float));
+    for (uint32_t i = 0; i < M; ++i)
+      for (uint32_t j = 0; j < N; ++j)
+        c_init[(size_t)i * N + j] = get_elem(&C.view, i, j);
+  } else if (beta == 0.0f) {
+    fillMat2(&C.view, NAN);
+  }
+
+  const Mat2 *D_ptr =
+      (d_mode == 0) ? NULL : ((d_mode == 2) ? &C.view : &D.view);
+  double *ref = (double *)calloc((size_t)M * N + 1u, sizeof(double));
+  ref_gemm2_bias(ref, &A.view, &B.view, alpha, D_ptr, beta, M, N, K);
+
+  gemmMat2(&C.view, &A.view, &B.view, alpha, D_ptr, beta);
+
+  float tol = 1e-4f * (1.0f + sqrtf((float)(K > 0u ? K : 1u)) *
+                                  (fabsf(alpha) + fabsf(beta) + 1.0f));
+  int errs = 0;
+  for (uint32_t i = 0; i < M && errs < 3; ++i) {
+    for (uint32_t j = 0; j < N && errs < 3; ++j) {
+      float got = get_elem(&C.view, i, j);
+      float exp = (float)ref[(size_t)i * N + j];
+      if (isnan(got) || fabsf(got - exp) > tol) {
+        check_fail(tag, got, exp, i, j);
+        ++errs;
+      }
+    }
+  }
+
+  if (cmp_1t && errs == 0) {
+    float *mt_snap = (float *)malloc((size_t)M * N * sizeof(float));
+    for (uint32_t i = 0; i < M; ++i)
+      for (uint32_t j = 0; j < N; ++j)
+        mt_snap[(size_t)i * N + j] = get_elem(&C.view, i, j);
+    if (d_mode == 2) {
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t j = 0; j < N; ++j)
+          C.view.data[(size_t)i * C.view.row_stride +
+                      (size_t)j * C.view.col_stride] =
+              c_init[(size_t)i * N + j];
+    } else if (beta == 0.0f) {
+      fillMat2(&C.view, NAN);
+    }
+    uint32_t prev_t = mat2GetNumThreads();
+    mat2SetNumThreads(1u);
+    gemmMat2(&C.view, &A.view, &B.view, alpha, D_ptr, beta);
+    mat2SetNumThreads(prev_t);
+    for (uint32_t i = 0; i < M && errs < 3; ++i) {
+      for (uint32_t j = 0; j < N && errs < 3; ++j) {
+        float st = get_elem(&C.view, i, j);
+        float mt = mt_snap[(size_t)i * N + j];
+        if (isnan(st) || fabsf(mt - st) > tol) {
+          check_fail(tag, mt, st, i, j);
+          ++errs;
+        }
+      }
+    }
+    free(mt_snap);
+  }
+
+  check_guarded_mat2(tag, &C, SENT);
+  check_guarded_mat2(tag, &D, SENT);
+  free(c_init);
+  free(ref);
+  free_guarded_mat2(&A);
+  free_guarded_mat2(&B);
+  free_guarded_mat2(&C);
+  free_guarded_mat2(&D);
+}
+
+static void test_gemm2_bias_and_skinny(Rng *rng) {
+  const float SENT = 12345.625f;
+
+  // 1) alpha == 0 / K == 0 with D[1, N] (small, strided, NAN-poisoned A/B).
+  verify_gemm2_bias_case("gemm2_bias_a0_contig", 13u, 29u, 11u, 0, 0, 0, 0, 1,
+                         0.0f, -1.75f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_a0_strided", 13u, 29u, 11u, 0, 0, 1, 1, 1,
+                         0.0f, 2.25f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_k0_contig", 13u, 29u, 0u, 0, 0, 0, 0, 1,
+                         1.5f, -0.75f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_k0_strided", 13u, 29u, 0u, 0, 0, 1, 1, 1,
+                         1.5f, 1.0f, 0, rng);
+
+  // Large 2049 x 4101 NT path for alpha == 0 with D[1, N] (contiguous &
+  // strided) and NAN-poisoned A[2049,1] / B[1,4101].
+  {
+    const uint32_t M = 2049u, N = 4101u, PAD = 5u, RS = N + PAD;
+    const size_t SPAN = (size_t)M * RS;
+    const size_t GUARD = 32u;
+    float *raw_c =
+        (float *)malloc((GUARD + 16u + 4u + SPAN + GUARD) * sizeof(float));
+    float *a_nan = (float *)malloc((size_t)M * sizeof(float));
+    float *b_nan = (float *)malloc((size_t)N * sizeof(float));
+    float *d_ctg = (float *)malloc((size_t)N * sizeof(float));
+    float *d_str = (float *)malloc((size_t)N * 3u * sizeof(float));
+    if (raw_c && a_nan && b_nan && d_ctg && d_str) {
+      float *c_ptr = nt2_align64_guard_base(raw_c, GUARD) + 1u;
+      for (uint32_t i = 0; i < M; ++i)
+        a_nan[i] = NAN;
+      for (uint32_t j = 0; j < N; ++j) {
+        b_nan[j] = NAN;
+        d_ctg[j] = (float)((int32_t)(j % 37u) - 18) * 0.25f;
+        d_str[(size_t)j * 3u] = d_ctg[j];
+      }
+      Mat2 A = {M, 1u, 1u, 1u, a_nan};
+      Mat2 B = {1u, N, N, 1u, b_nan};
+      Mat2 C = {M, N, RS, 1u, c_ptr};
+      Mat2 Dc = {1u, N, N, 1u, d_ctg};
+      Mat2 Ds_base = {N, 1u, 3u, 1u, d_str};
+      Mat2 Ds = transposeMat2(&Ds_base);
+
+      nt2_set_guards(c_ptr, SPAN, GUARD, SENT);
+      nt2_set_row_pad(c_ptr, M, N, RS, SENT);
+      const Mat2 *ds[2] = {&Dc, &Ds};
+      for (int di = 0; di < 2; ++di) {
+        gemmMat2(&C, &A, &B, 0.0f, ds[di], -1.5f);
+        for (uint32_t i = 0; i < M; i += 127u) {
+          for (uint32_t j = 0; j < N; j += 149u) {
+            float exp = -1.5f * d_ctg[j];
+            if (!float_bits_eq(get_elem(&C, i, j), exp)) {
+              check_fail("gemm2_bias_a0_nt", get_elem(&C, i, j), exp, i, j);
+              goto a0_nt_done;
+            }
+          }
+        }
+      }
+    a0_nt_done:
+      nt2_check_guards("gemm2_bias_a0_nt_guard", c_ptr, SPAN, GUARD, SENT);
+      nt2_check_row_pad("gemm2_bias_a0_nt_rpad", c_ptr, M, N, RS, SENT);
+    }
+    free(raw_c);
+    free(a_nan);
+    free(b_nan);
+    free(d_ctg);
+    free(d_str);
+  }
+
+  // 2) M == 1 Row-GEMV (small N=13 and MT N=1037, K=600 -> 622K >= 524K).
+  verify_gemm2_bias_case("gemm2_bias_rgemv_13_rm", 1u, 13u, 29u, 0, 0, 0, 0, 1,
+                         1.25f, -0.75f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_rgemv_13_cm_strD", 1u, 13u, 29u, 0, 1, 1,
+                         1, 1, -0.5f, 1.5f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_rgemv_1037_rm", 1u, 1037u, 600u, 0, 0, 0,
+                         0, 1, 1.25f, -0.75f, 1, rng);
+  verify_gemm2_bias_case("gemm2_bias_rgemv_1037_cm_strD", 1u, 1037u, 600u, 0, 1,
+                         0, 1, 1, 0.75f, 1.25f, 1, rng);
+
+  // 3) N == 1 Col-GEMV: D[1,1] broadcast to C[M,1] across M=13 & MT M=1037,
+  //    row-major, col-major, and double-strided A, plus transposed C.
+  verify_gemm2_bias_case("gemm2_bias_cgemv_13_rm", 13u, 1u, 29u, 0, 0, 0, 0, 1,
+                         1.25f, -0.5f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_cgemv_13_cm_tC", 13u, 1u, 29u, 1, 0, 1, 1,
+                         1, -0.75f, 1.5f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_cgemv_1037_rm", 1037u, 1u, 600u, 0, 0, 0,
+                         0, 1, 1.25f, -0.5f, 1, rng);
+  verify_gemm2_bias_case("gemm2_bias_cgemv_1037_cm_tC", 1037u, 1u, 600u, 1, 0,
+                         1, 0, 1, 0.5f, -1.25f, 1, rng);
+  // Explicit double-strided A for Col-GEMV with D[1,1].
+  {
+    const uint32_t M = 37u, K = 23u;
+    const uint32_t ars = 3u, acs = M * ars + 5u;
+    size_t acap = (size_t)M * ars + (size_t)K * acs + 8u;
+    float *ab = (float *)calloc(acap, sizeof(float));
+    float *bb = (float *)calloc((size_t)K * 2u, sizeof(float));
+    float *cb = (float *)malloc((size_t)(M * 3u + 32u) * sizeof(float));
+    float d_val[1] = {-2.25f};
+    for (size_t idx = 0; idx < (size_t)(M * 3u + 32u); ++idx)
+      cb[idx] = SENT;
+    Mat2 A = {M, K, ars, acs, ab};
+    Mat2 B = {K, 1u, 2u, 1u, bb};
+    Mat2 C = {M, 1u, 3u, 1u, cb + 16u};
+    Mat2 D = {1u, 1u, 1u, 1u, d_val};
+    fill_rand(&A, rng);
+    fill_rand(&B, rng);
+    double *ref = (double *)calloc(M, sizeof(double));
+    ref_gemm2_bias(ref, &A, &B, 1.5f, &D, -0.75f, M, 1u, K);
+    gemmMat2(&C, &A, &B, 1.5f, &D, -0.75f);
+    for (uint32_t i = 0; i < M; ++i)
+      if (fabsf(get_elem(&C, i, 0u) - (float)ref[i]) > 1e-4f)
+        check_fail("gemm2_bias_cgemv_dblstr", get_elem(&C, i, 0u),
+                   (float)ref[i], i, 0u);
+    nt2_check_guards("gemm2_bias_cgemv_dblstr_g", cb + 16u, (size_t)M * 3u, 16u,
+                     SENT);
+    free(ab);
+    free(bb);
+    free(cb);
+    free(ref);
+  }
+
+  // 4) Tiny GEMM with [1, N] bias (transposed A/B/C and strided D).
+  verify_gemm2_bias_case("gemm2_bias_tiny_4x2", 4u, 2u, 3u, 0, 0, 0, 0, 1, 1.5f,
+                         -0.75f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_tiny_4x2_t", 4u, 2u, 3u, 1, 1, 1, 1, 1,
+                         -1.25f, 1.0f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_tiny_8x8", 8u, 8u, 8u, 0, 1, 0, 1, 1, 2.0f,
+                         -0.5f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_tiny_16x16", 16u, 16u, 16u, 1, 0, 1, 1, 1,
+                         1.25f, 0.75f, 0, rng);
+  verify_gemm2_bias_case("gemm2_bias_tiny_b0_nan", 8u, 8u, 8u, 0, 0, 0, 0, 1,
+                         1.0f, 0.0f, 0, rng);
+
+  // 5) Skinny GEMM N-parallel (mat2SetNumThreads(4), compared vs 1-thread &
+  //    exact double reference).
+  mat2SetNumThreads(4u);
+  // M in {2, 4, 7, 8, 9, 12, 15, 16}, N in {36 (n_panels=3), 48 (4), 385 (33),
+  // 517}, K in {1, 255, 256, 257, 520}, beta in {0 (NAN C), 1.0, -0.5},
+  // alpha = 2.25, D==C in-place, transposed A/B/C/strided D.
+  verify_gemm2_bias_case("skinny_m2_n517_k520", 2u, 517u, 520u, 0, 0, 0, 0, 1,
+                         2.25f, -0.5f, 1, rng);
+  verify_gemm2_bias_case("skinny_m4_n385_k520_b0", 4u, 385u, 520u, 0, 1, 0, 0,
+                         1, 2.25f, 0.0f, 1, rng);
+  verify_gemm2_bias_case("skinny_m7_n385_k257_ipDC", 7u, 385u, 257u, 0, 0, 0, 0,
+                         2, 2.25f, -0.5f, 1, rng);
+  verify_gemm2_bias_case("skinny_m8_n517_k255_strD", 8u, 517u, 255u, 1, 0, 0, 1,
+                         1, 1.5f, 1.0f, 1, rng);
+  verify_gemm2_bias_case("skinny_m9_n385_k256_tABC", 9u, 385u, 256u, 1, 1, 1, 1,
+                         1, 2.25f, -0.5f, 1, rng);
+  verify_gemm2_bias_case("skinny_m12_n385_k257", 12u, 385u, 257u, 0, 1, 0, 0, 1,
+                         -1.25f, 1.0f, 1, rng);
+  verify_gemm2_bias_case("skinny_m15_n385_k520_tC", 15u, 385u, 520u, 0, 0, 1, 1,
+                         1, 2.25f, -0.5f, 1, rng);
+  verify_gemm2_bias_case("skinny_m16_n48_k700_4pan", 16u, 48u, 700u, 0, 0, 0, 0,
+                         1, 2.25f, -0.5f, 1, rng);
+  verify_gemm2_bias_case("skinny_m16_n36_k1000_3pan", 16u, 36u, 1000u, 0, 1, 0,
+                         1, 1, 2.25f, 1.0f, 1, rng);
+  verify_gemm2_bias_case("skinny_m8_n385_k1", 8u, 385u, 1u, 0, 0, 0, 1, 1,
+                         2.25f, -0.5f, 1, rng);
+  // K=1 hitting Skinny N-parallel (>= 524,288): M=16, N=32768, K=1.
+  verify_gemm2_bias_case("skinny_m16_n32768_k1", 16u, 32768u, 1u, 0, 0, 0, 0, 1,
+                         2.25f, -0.5f, 1, rng);
+
+  // 6) Packed GEMM (M=37,64; N=45,259; K=400 > KC=384; Full + Edge tiles,
+  //    C^T, strided D[1,N], beta==0 NAN-poisoned C).
+  verify_gemm2_bias_case("packed_bias_37x45_k400", 37u, 45u, 400u, 0, 0, 0, 0,
+                         1, 1.5f, -0.75f, 0, rng);
+  verify_gemm2_bias_case("packed_bias_64x259_k400_tC", 64u, 259u, 400u, 0, 1, 1,
+                         1, 1, 1.25f, 0.5f, 0, rng);
+  verify_gemm2_bias_case("packed_bias_37x259_k400_b0", 37u, 259u, 400u, 1, 0, 0,
+                         1, 1, -1.5f, 0.0f, 0, rng);
+  mat2SetNumThreads(0u);
+}
+
+static void concurrent_block2_fn(float *dst, const float *a, const float *b,
+                                 uint32_t n, void *ctx) {
+  (void)ctx;
+  for (uint32_t i = 0; i < n; ++i)
+    dst[i] = b[i] > 0.0f ? a[i] : 0.0f;
+}
+
 typedef struct {
   int tid;
   int errors;
@@ -6517,6 +7994,15 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   float *red_rmax1 = (float *)malloc((size_t)CM * sizeof(float));
   uint32_t *red_arg0 = (uint32_t *)malloc((size_t)CN * sizeof(uint32_t));
   uint32_t *red_arg1 = (uint32_t *)malloc((size_t)CM * sizeof(uint32_t));
+  const uint32_t SKM = 8u, SKN = 257u, SKK = 260u; // 534,560 >= 524,288 skinny
+  float *bc_row = (float *)malloc((size_t)CN * sizeof(float));
+  float *bc_col = (float *)malloc((size_t)CM * sizeof(float));
+  float *p_row = (float *)malloc((size_t)PN * sizeof(float));
+  float *d_bias = (float *)malloc((size_t)N * sizeof(float));
+  float *sk_a = (float *)malloc((size_t)SKM * SKK * sizeof(float));
+  float *sk_b = (float *)malloc((size_t)SKK * SKN * sizeof(float));
+  float *sk_c = (float *)malloc((size_t)SKM * SKN * sizeof(float));
+  float *sk_d = (float *)malloc((size_t)SKN * sizeof(float));
   Mat2 A = {N, N, N, 1, a};
   Mat2 B = {N, N, N, 1, b};
   Mat2 C = {N, N, N, 1, c};
@@ -6548,6 +8034,14 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   Mat2 EW_C = {CM, CN, CN, 1u, ew_c};
   Mat2 RED_RSUM0 = {1u, CN, CN, 1u, red_rsum0};
   Mat2 RED_RMAX1 = {CM, 1u, 1u, 1u, red_rmax1};
+  Mat2 BC_ROW = {1u, CN, CN, 1u, bc_row};
+  Mat2 BC_COL = {CM, 1u, 1u, 1u, bc_col};
+  Mat2 P_ROW = {1u, PN, PN, 1u, p_row};
+  Mat2 D_BIAS = {1u, N, N, 1u, d_bias};
+  Mat2 SK_A = {SKM, SKK, SKK, 1u, sk_a};
+  Mat2 SK_B = {SKK, SKN, SKN, 1u, sk_b};
+  Mat2 SK_C = {SKM, SKN, SKN, 1u, sk_c};
+  Mat2 SK_D = {1u, SKN, SKN, 1u, sk_d};
 
   uint64_t base = 0x12345678ULL + (uint64_t)ca->tid * 997ULL;
   HashInitCtx ctx_a = {base + 1u, -1.0f, 1.0f};
@@ -6559,6 +8053,7 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   HashInitCtx ctx_gv_b = {base + 7u, -1.0f, 1.0f};
   HashInitCtx ctx_gv_d = {base + 8u, -1.0f, 1.0f};
   HashInitCtx ctx_ew_b = {base + 9u, -2.0f, 2.0f};
+  HashInitCtx ctx_p1 = {base + 10u, -2.0f, 2.0f};
   initMat2Parallel(&A, hash_coord_init, &ctx_a);
   initMat2Parallel(&B, hash_coord_init, &ctx_b);
   initMat2Parallel(&D, hash_coord_init, &ctx_d);
@@ -6571,8 +8066,17 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   initMat2(&TB, hash_coord_init, &ctx_b);
   initMat2(&TD, hash_coord_init, &ctx_d);
   initMat2Parallel(&EW_B, hash_coord_init, &ctx_ew_b);
+  initMat2(&BC_ROW, hash_coord_init, &ctx_p1);
+  initMat2(&BC_COL, hash_coord_init, &ctx_ew_b);
+  initMat2(&P_ROW, hash_coord_init, &ctx_p1);
+  initMat2(&D_BIAS, hash_coord_init, &ctx_d);
+  initMat2(&SK_A, hash_coord_init, &ctx_a);
+  initMat2(&SK_B, hash_coord_init, &ctx_b);
+  initMat2(&SK_D, hash_coord_init, &ctx_d);
 
   double *ref = (double *)malloc((size_t)N * N * sizeof(double));
+  double *ref_bias = (double *)malloc((size_t)N * N * sizeof(double));
+  double *ref_sk = (double *)malloc((size_t)SKM * SKN * sizeof(double));
   double *ref_rg_rm = (double *)malloc((size_t)GN * sizeof(double));
   double *ref_rg_cm = (double *)malloc((size_t)GN * sizeof(double));
   double *ref_tiny = (double *)malloc((size_t)TM * TN * sizeof(double));
@@ -6585,6 +8089,8 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   float *ref_rmax1 = (float *)malloc((size_t)CM * sizeof(float));
   uint32_t *ref_arg1 = (uint32_t *)malloc((size_t)CM * sizeof(uint32_t));
   ref_gemm(ref, &A, &B, 1.5f, &D, -0.5f, N, N, N);
+  ref_gemm2_bias(ref_bias, &A, &B, 1.25f, &D_BIAS, 0.75f, N, N, N);
+  ref_gemm2_bias(ref_sk, &SK_A, &SK_B, 1.5f, &SK_D, -0.5f, SKM, SKN, SKK);
   ref_gemm(ref_rg_rm, &GV_A, &GV_B_RM, -1.25f, &GV_D, 0.5f, 1u, GN, GK);
   ref_gemm(ref_rg_cm, &GV_A, &GV_B_CM, -1.25f, &GV_D, 0.5f, 1u, GN, GK);
   ref_gemm(ref_tiny, &TA, &TB, 1.25f, &TD, -0.75f, TM, TN, TK);
@@ -6734,6 +8240,42 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
           red_arg1[i] != ref_arg1[i])
         ++ca->errors;
     }
+
+    // Concurrent P1: broadcast addMat2, mapBlock2Mat2Parallel, gemmMat2 bias &
+    // skinny N-parallel.
+    addMat2(&EW_C, &CP_S, &BC_ROW);
+    addMat2InPlace(&EW_C, &BC_COL);
+    for (uint32_t i = 0; i < CM; i += 37u) {
+      for (uint32_t j = 0; j < CN; j += 53u) {
+        float exp = (get_elem(&CP_S, i, j) + bc_row[j]) + bc_col[i];
+        if (fabsf(get_elem(&EW_C, i, j) - exp) > 1e-5f)
+          ++ca->errors;
+      }
+    }
+    mapBlock2Mat2Parallel(&P_map, &P, &P_ROW, concurrent_block2_fn, NULL);
+    for (uint32_t i = 0; i < PN; i += 19u) {
+      for (uint32_t j = 0; j < PN; j += 23u) {
+        float exp = p_row[j] > 0.0f ? get_elem(&P, i, j) : 0.0f;
+        if (!float_bits_eq(get_elem(&P_map, i, j), exp))
+          ++ca->errors;
+      }
+    }
+    gemmMat2(&C, &A, &B, 1.25f, &D_BIAS, 0.75f);
+    for (uint32_t i = 0; i < N; i += 11u) {
+      for (uint32_t j = 0; j < N; j += 13u) {
+        if (fabsf(get_elem(&C, i, j) - (float)ref_bias[(size_t)i * N + j]) >
+            1e-3f)
+          ++ca->errors;
+      }
+    }
+    gemmMat2(&SK_C, &SK_A, &SK_B, 1.5f, &SK_D, -0.5f);
+    for (uint32_t i = 0; i < SKM; ++i) {
+      for (uint32_t j = 0; j < SKN; j += 17u) {
+        if (fabsf(get_elem(&SK_C, i, j) - (float)ref_sk[(size_t)i * SKN + j]) >
+            2e-3f)
+          ++ca->errors;
+      }
+    }
   }
   free(a);
   free(b);
@@ -6761,7 +8303,17 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   free(red_rmax1);
   free(red_arg0);
   free(red_arg1);
+  free(bc_row);
+  free(bc_col);
+  free(p_row);
+  free(d_bias);
+  free(sk_a);
+  free(sk_b);
+  free(sk_c);
+  free(sk_d);
   free(ref);
+  free(ref_bias);
+  free(ref_sk);
   free(ref_rg_rm);
   free(ref_rg_cm);
   free(ref_tiny);
@@ -6833,6 +8385,9 @@ int main(void) {
   test_large_nt_streaming2();
   test_ew2_wide_and_tall_flat();
   test_reduce2(&rng);
+  test_ew2_broadcast(&rng);
+  test_map_block2(&rng);
+  test_gemm2_bias_and_skinny(&rng);
 
   // Arbitrary double-non-1 strides (both inline and multi-threaded paths).
   {

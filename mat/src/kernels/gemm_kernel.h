@@ -4,9 +4,10 @@
 #include "internal.h"
 #include <stdint.h>
 
-// Maximum MR across all supported GEMM microkernels (8 on NEON, 6 on AVX2,
-// 4 on scalar fallback). Used to size stack-local packA micro-panels.
+// Maximum MR / NR across all supported GEMM microkernels (8x12 on NEON, 6x16
+// on AVX2, 4x8 on scalar fallback). Used to size stack-local pack micro-panels.
 #define MAT2_GEMM_MAX_MR 8u
+#define MAT2_GEMM_MAX_NR 16u
 
 // Shared GEMM blocking & threading tuning parameters across Mat2 / Mat3 / MatN:
 // - KC = 384 keeps stack-local packA (<= 8 * 384 * 4 = 12 KB) 100% L1D-resident
@@ -35,6 +36,12 @@
 #endif
 #ifndef MATMUL_GEMV_THREAD_MIN_WORK
 #define MATMUL_GEMV_THREAD_MIN_WORK (1u << 19)
+#endif
+#ifndef MATMUL_SKINNY_THREAD_MIN_WORK
+#define MATMUL_SKINNY_THREAD_MIN_WORK (1u << 19)
+#endif
+#ifndef MATMUL_SKINNY_KC
+#define MATMUL_SKINNY_KC 256u
 #endif
 
 // Small GEMMs fit packB on the stack and avoid heap allocation entirely.

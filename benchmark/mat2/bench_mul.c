@@ -26,7 +26,8 @@ int main(int argc, char **argv) {
   float *at_store = malloc(elems * sizeof(float));
   float *c = malloc(elems * sizeof(float));
   float *d = malloc(elems * sizeof(float));
-  if (!a || !b || !bt_store || !at_store || !c || !d)
+  float *bias = malloc((size_t)n * sizeof(float));
+  if (!a || !b || !bt_store || !at_store || !c || !d || !bias)
     return 1;
 
   Rng rng = {0};
@@ -36,11 +37,13 @@ int main(int argc, char **argv) {
   Mat2 AtStore = {n, n, n, 1, at_store};
   Mat2 C = {n, n, n, 1, c};
   Mat2 D = {n, n, n, 1, d};
+  Mat2 Bias = {1, n, n, 1, bias};
   initMat2(&A, rng_init2, &rng);
   initMat2(&B, rng_init2, &rng);
   initMat2(&BtStore, rng_init2, &rng);
   initMat2(&AtStore, rng_init2, &rng);
   initMat2(&D, rng_init2, &rng);
+  initMat2(&Bias, rng_init2, &rng);
   Mat2 BT = transposeMat2(&BtStore);
   Mat2 AT = transposeMat2(&AtStore);
 
@@ -66,6 +69,7 @@ int main(int argc, char **argv) {
   RUN("A^T * B", mulMat2(&C, &AT, &B));
   RUN("A^T * B^T", mulMat2(&C, &AT, &BT));
   RUN("gemm fused beta=1", gemmMat2(&C, &A, &B, 1.0f, &D, 1.0f));
+  RUN("gemm bias [1,N]", gemmMat2(&C, &A, &B, 1.0f, &Bias, 1.0f));
 
 #undef RUN
 
@@ -75,5 +79,6 @@ int main(int argc, char **argv) {
   free(at_store);
   free(c);
   free(d);
+  free(bias);
   return 0;
 }

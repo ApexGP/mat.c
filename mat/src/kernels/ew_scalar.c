@@ -349,6 +349,347 @@ void mat2EwCopyNtContiguous(float *restrict dst, const float *restrict src,
   mat2EwCopyContiguous(dst, src, N, m0, m1, dst_row_stride, src_row_stride, 0);
 }
 
+// ======================= Col / Scalar Broadcast =============================
+
+MAT2_SIMD
+static void ewAddColScalar(float *restrict c, const float *restrict v,
+                           const float *restrict s, uint32_t N, uint32_t m0,
+                           uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                           uint32_t s_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (s_rs == 0u && c_rs == N && v_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *restrict cr = c + off;
+    const float *vr = v + off;
+    for (size_t j = 0; j < count; ++j)
+      cr[j] = vr[j] + sv;
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *restrict cr = c + (size_t)i * c_rs;
+    const float *vr = v + (size_t)i * v_rs;
+    const float sv = s[(size_t)i * s_rs];
+    for (uint32_t j = 0; j < N; ++j)
+      cr[j] = vr[j] + sv;
+  }
+}
+
+MAT2_SIMD
+static void ewSubColScalar(float *restrict c, const float *restrict v,
+                           const float *restrict s, uint32_t N, uint32_t m0,
+                           uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                           uint32_t s_rs, int reverse) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (!reverse) {
+    if (s_rs == 0u && c_rs == N && v_rs == N) {
+      const float sv = s[0];
+      const size_t off = (size_t)m0 * (size_t)N;
+      const size_t count = (size_t)(m1 - m0) * (size_t)N;
+      float *restrict cr = c + off;
+      const float *vr = v + off;
+      for (size_t j = 0; j < count; ++j)
+        cr[j] = vr[j] - sv;
+      return;
+    }
+    for (uint32_t i = m0; i < m1; ++i) {
+      float *restrict cr = c + (size_t)i * c_rs;
+      const float *vr = v + (size_t)i * v_rs;
+      const float sv = s[(size_t)i * s_rs];
+      for (uint32_t j = 0; j < N; ++j)
+        cr[j] = vr[j] - sv;
+    }
+  } else {
+    if (s_rs == 0u && c_rs == N && v_rs == N) {
+      const float sv = s[0];
+      const size_t off = (size_t)m0 * (size_t)N;
+      const size_t count = (size_t)(m1 - m0) * (size_t)N;
+      float *restrict cr = c + off;
+      const float *vr = v + off;
+      for (size_t j = 0; j < count; ++j)
+        cr[j] = sv - vr[j];
+      return;
+    }
+    for (uint32_t i = m0; i < m1; ++i) {
+      float *restrict cr = c + (size_t)i * c_rs;
+      const float *vr = v + (size_t)i * v_rs;
+      const float sv = s[(size_t)i * s_rs];
+      for (uint32_t j = 0; j < N; ++j)
+        cr[j] = sv - vr[j];
+    }
+  }
+}
+
+MAT2_SIMD
+static void ewMulColScalar(float *restrict c, const float *restrict v,
+                           const float *restrict s, uint32_t N, uint32_t m0,
+                           uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                           uint32_t s_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (s_rs == 0u && c_rs == N && v_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *restrict cr = c + off;
+    const float *vr = v + off;
+    for (size_t j = 0; j < count; ++j)
+      cr[j] = vr[j] * sv;
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *restrict cr = c + (size_t)i * c_rs;
+    const float *vr = v + (size_t)i * v_rs;
+    const float sv = s[(size_t)i * s_rs];
+    for (uint32_t j = 0; j < N; ++j)
+      cr[j] = vr[j] * sv;
+  }
+}
+
+MAT2_SIMD
+static void ewAddInPlaceColScalar(float *restrict a, const float *restrict s,
+                                  uint32_t N, uint32_t m0, uint32_t m1,
+                                  uint32_t a_rs, uint32_t s_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (s_rs == 0u && a_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *restrict ar = a + off;
+    for (size_t j = 0; j < count; ++j)
+      ar[j] += sv;
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *restrict ar = a + (size_t)i * a_rs;
+    const float sv = s[(size_t)i * s_rs];
+    for (uint32_t j = 0; j < N; ++j)
+      ar[j] += sv;
+  }
+}
+
+MAT2_SIMD
+static void ewSubInPlaceColScalar(float *restrict a, const float *restrict s,
+                                  uint32_t N, uint32_t m0, uint32_t m1,
+                                  uint32_t a_rs, uint32_t s_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (s_rs == 0u && a_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *restrict ar = a + off;
+    for (size_t j = 0; j < count; ++j)
+      ar[j] -= sv;
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *restrict ar = a + (size_t)i * a_rs;
+    const float sv = s[(size_t)i * s_rs];
+    for (uint32_t j = 0; j < N; ++j)
+      ar[j] -= sv;
+  }
+}
+
+MAT2_SIMD
+static void ewMulInPlaceColScalar(float *restrict a, const float *restrict s,
+                                  uint32_t N, uint32_t m0, uint32_t m1,
+                                  uint32_t a_rs, uint32_t s_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (s_rs == 0u && a_rs == N) {
+    const float sv = s[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *restrict ar = a + off;
+    for (size_t j = 0; j < count; ++j)
+      ar[j] *= sv;
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *restrict ar = a + (size_t)i * a_rs;
+    const float sv = s[(size_t)i * s_rs];
+    for (uint32_t j = 0; j < N; ++j)
+      ar[j] *= sv;
+  }
+}
+
+MAT2_SIMD
+static void ewAxpyColScalar(float *restrict y, const float *restrict x,
+                            float alpha, uint32_t N, uint32_t m0, uint32_t m1,
+                            uint32_t y_rs, uint32_t x_rs) {
+  if (m0 >= m1 || N == 0)
+    return;
+  if (x_rs == 0u && y_rs == N) {
+    const float xv = x[0];
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *restrict yr = y + off;
+    for (size_t j = 0; j < count; ++j)
+      yr[j] += alpha * xv;
+    return;
+  }
+  for (uint32_t i = m0; i < m1; ++i) {
+    float *restrict yr = y + (size_t)i * y_rs;
+    const float xv = x[(size_t)i * x_rs];
+    for (uint32_t j = 0; j < N; ++j)
+      yr[j] += alpha * xv;
+  }
+}
+
+MAT2_SIMD
+static void ewBinaryColColScalar(float *restrict c, const float *restrict a,
+                                 const float *restrict b, uint32_t N,
+                                 uint32_t m0, uint32_t m1, uint32_t c_rs,
+                                 uint32_t a_rs, uint32_t b_rs, int op) {
+  if (m0 >= m1 || N == 0)
+    return;
+  assert(op >= 0 && op <= 2);
+  if (a_rs == 0u && b_rs == 0u && c_rs == N) {
+    const float av = a[0];
+    const float bv = b[0];
+    const float val =
+        (op == 0) ? (av + bv) : ((op == 1) ? (av - bv) : (av * bv));
+    const size_t off = (size_t)m0 * (size_t)N;
+    const size_t count = (size_t)(m1 - m0) * (size_t)N;
+    float *restrict cr = c + off;
+    for (size_t j = 0; j < count; ++j)
+      cr[j] = val;
+    return;
+  }
+  if (op == 0) {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float val = a[(size_t)i * a_rs] + b[(size_t)i * b_rs];
+      float *restrict cr = c + (size_t)i * c_rs;
+      for (uint32_t j = 0; j < N; ++j)
+        cr[j] = val;
+    }
+  } else if (op == 1) {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float val = a[(size_t)i * a_rs] - b[(size_t)i * b_rs];
+      float *restrict cr = c + (size_t)i * c_rs;
+      for (uint32_t j = 0; j < N; ++j)
+        cr[j] = val;
+    }
+  } else {
+    for (uint32_t i = m0; i < m1; ++i) {
+      const float val = a[(size_t)i * a_rs] * b[(size_t)i * b_rs];
+      float *restrict cr = c + (size_t)i * c_rs;
+      for (uint32_t j = 0; j < N; ++j)
+        cr[j] = val;
+    }
+  }
+}
+
+void mat2EwAddColContiguous(float *restrict c, const float *restrict v,
+                            const float *restrict s, uint32_t N, uint32_t m0,
+                            uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                            uint32_t s_rs, int use_nt) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwAddColAvx2(c, v, s, N, m0, m1, c_rs, v_rs, s_rs, use_nt);
+    return;
+  }
+#endif
+  (void)use_nt;
+  ewAddColScalar(c, v, s, N, m0, m1, c_rs, v_rs, s_rs);
+}
+
+void mat2EwSubColContiguous(float *restrict c, const float *restrict v,
+                            const float *restrict s, uint32_t N, uint32_t m0,
+                            uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                            uint32_t s_rs, int reverse, int use_nt) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwSubColAvx2(c, v, s, N, m0, m1, c_rs, v_rs, s_rs, reverse, use_nt);
+    return;
+  }
+#endif
+  (void)use_nt;
+  ewSubColScalar(c, v, s, N, m0, m1, c_rs, v_rs, s_rs, reverse);
+}
+
+void mat2EwMulColContiguous(float *restrict c, const float *restrict v,
+                            const float *restrict s, uint32_t N, uint32_t m0,
+                            uint32_t m1, uint32_t c_rs, uint32_t v_rs,
+                            uint32_t s_rs, int use_nt) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwMulColAvx2(c, v, s, N, m0, m1, c_rs, v_rs, s_rs, use_nt);
+    return;
+  }
+#endif
+  (void)use_nt;
+  ewMulColScalar(c, v, s, N, m0, m1, c_rs, v_rs, s_rs);
+}
+
+void mat2EwAddInPlaceColContiguous(float *restrict a, const float *restrict s,
+                                   uint32_t N, uint32_t m0, uint32_t m1,
+                                   uint32_t a_rs, uint32_t s_rs) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwAddInPlaceColAvx2(a, s, N, m0, m1, a_rs, s_rs);
+    return;
+  }
+#endif
+  ewAddInPlaceColScalar(a, s, N, m0, m1, a_rs, s_rs);
+}
+
+void mat2EwSubInPlaceColContiguous(float *restrict a, const float *restrict s,
+                                   uint32_t N, uint32_t m0, uint32_t m1,
+                                   uint32_t a_rs, uint32_t s_rs) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwSubInPlaceColAvx2(a, s, N, m0, m1, a_rs, s_rs);
+    return;
+  }
+#endif
+  ewSubInPlaceColScalar(a, s, N, m0, m1, a_rs, s_rs);
+}
+
+void mat2EwMulInPlaceColContiguous(float *restrict a, const float *restrict s,
+                                   uint32_t N, uint32_t m0, uint32_t m1,
+                                   uint32_t a_rs, uint32_t s_rs) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwMulInPlaceColAvx2(a, s, N, m0, m1, a_rs, s_rs);
+    return;
+  }
+#endif
+  ewMulInPlaceColScalar(a, s, N, m0, m1, a_rs, s_rs);
+}
+
+void mat2EwAxpyColContiguous(float *restrict y, const float *restrict x,
+                             float alpha, uint32_t N, uint32_t m0, uint32_t m1,
+                             uint32_t y_rs, uint32_t x_rs) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwAxpyColAvx2(y, x, alpha, N, m0, m1, y_rs, x_rs);
+    return;
+  }
+#endif
+  ewAxpyColScalar(y, x, alpha, N, m0, m1, y_rs, x_rs);
+}
+
+void mat2EwBinaryColColContiguous(float *restrict c, const float *restrict a,
+                                  const float *restrict b, uint32_t N,
+                                  uint32_t m0, uint32_t m1, uint32_t c_rs,
+                                  uint32_t a_rs, uint32_t b_rs, int op,
+                                  int use_nt) {
+#if MAT2_HAVE_AVX2_RUNTIME
+  if (mat2_cpu_has_avx2_fma()) {
+    mat2EwBinaryColColAvx2(c, a, b, N, m0, m1, c_rs, a_rs, b_rs, op, use_nt);
+    return;
+  }
+#endif
+  (void)use_nt;
+  ewBinaryColColScalar(c, a, b, N, m0, m1, c_rs, a_rs, b_rs, op);
+}
+
 static void
 ewCopyTransposedScalar(float *restrict dst, const float *restrict src,
                        uint32_t N, uint32_t m0, uint32_t m1,
