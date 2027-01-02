@@ -74,10 +74,11 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
 
 | Category | Functions | Release (`-DNDEBUG`) Behavior on Invalid Input |
 |---|---|---|
-| **Defensively guarded** | `subMat2`, `subMat3` | Returns an empty zero-dimension view with `data == NULL` (`0` strides if `m == NULL`; preserves `m`'s strides if out-of-bounds). |
-| **Defensively guarded** | `copyMat2`, `copyMat3`, `copySubMat2`, `copySubMat3` | Returns immediately without writing if pointers are `NULL`, ranges/shapes are out-of-bounds, non-empty `data == NULL`, or snapshot temporary allocation fails / overflows `size_t`. |
+| **Defensively guarded** | `subMat2`, `subMat3` | Returns an empty zero-dimension view with `data == NULL` (`0` strides if `m == NULL`; preserves `m`'s strides if out-of-bounds; unit `1` strides if a non-empty sub-view is requested on `m->data == NULL`). |
+| **Defensively guarded** | `copyMat2`, `copyMat3`, `copySubMat2`, `copySubMat3` | Returns immediately without writing if pointers are `NULL`, ranges/shapes are out-of-bounds, non-empty `data == NULL`, or upfront scratch/snapshot allocation fails / overflows `size_t` (atomic OOM: zero partial writes). |
+| **Defensively guarded** | `printMat2`, `printMat3` | Returns immediately without printing if `m == NULL` or if a non-empty view has `m->data == NULL`. |
 | **Defensively guarded** | `permuteMat3` | Returns `*m` unchanged if `(d0, d1, d2)` is not a valid permutation of `{0, 1, 2}` (`m` must still be non-`NULL`). |
-| **Precondition-unchecked** | `printMat*`, `transposeMat*`, `sliceMat3`, `fillMat*`, `initMat*`, `mulMat*`, `gemmMat*`, `addMat*`, `subtractMat*`, `mulElemMat*`, `axpyMat*`, `mapMat*`, `mapBlockMat*`, `mapBlock2Mat*`, `sumMat*`, `meanMat*`, `maxMat*`, `reduceSumMat*`, `reduceMeanMat*`, `reduceMaxMat*`, `argmaxMat*` | Relies on caller-upheld preconditions; violating them under `-DNDEBUG` is undefined behavior. |
+| **Precondition-unchecked** | `transposeMat*`, `sliceMat3`, `fillMat*`, `initMat*`, `mulMat*`, `gemmMat*`, `addMat*`, `subtractMat*`, `mulElemMat*`, `axpyMat*`, `mapMat*`, `mapBlockMat*`, `mapBlock2Mat*`, `sumMat*`, `meanMat*`, `maxMat*`, `reduceSumMat*`, `reduceMeanMat*`, `reduceMaxMat*`, `argmaxMat*` | Relies on caller-upheld preconditions; violating them under `-DNDEBUG` is undefined behavior. |
 
 ### 1.6 IEEE-754 Floating-Point Notes
 
@@ -92,7 +93,7 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
   - When `alpha == 0.0f` or `K == 0`, neither `A` nor `B` is read; `NaN`/`Inf` in `A` or `B` cannot poison `C`.
   - When `alpha == 0.0f` (or `K == 0`), `D` is the exact same non-broadcast view as `C`, and `beta == 1.0f`, `gemmMat*` returns immediately without modifying `C`.
 - **Reductions (`sumMat*`, `meanMat*`, `maxMat*`, `reduce*`, `argmax*`)**:
-  - `sumMat*`, `meanMat*`, `reduceSumMat*`, and `reduceMeanMat*` accumulate in IEEE-754 `double` precision (contiguous 1-D SIMD paths reduce blocks of up to 256 elements into `double`, falling back to per-element `double` summation if a block sum is non-finite) and divide/narrow once to `float`. Multi-threaded reductions accumulate into fixed ordered slots and merge sequentially for deterministic, scheduling-independent results.
+  - `sumMat*`, `meanMat*`, `reduceSumMat*`, and `reduceMeanMat*` accumulate in IEEE-754 `double` precision and divide/narrow once to `float`: strided, scalar, and row-streaming column paths widen every element to `double`, while contiguous 1-D SIMD paths accumulate 256-float blocks in FP32 vector lanes (`<= 16` adds/lane on NEON, `<= 8` adds/lane on AVX2) before widening and folding each chunk into `double` (automatically re-summing any non-finite block element-by-element in `double`, and accumulating vector/scalar tails directly in `double`). Multi-threaded reductions accumulate into fixed ordered slots and merge sequentially for deterministic, scheduling-independent results.
   - `maxMat*`, `reduceMaxMat*`, and `argmaxMat*` seed running maxima from the slice's first element rather than a finite sentinel (`-FLT_MAX`), so IEEE-754 `-INFINITY` values are handled accurately.
   - `maxMat*` and `reduceMaxMat*` propagate `NaN` (returning `NaN` if any element in the reduced slice is `NaN`). `argmaxMat*` breaks equal-value ties in favor of the smallest index and, if any element in the reduced slice is `NaN`, returns the index of the **first** `NaN`. All `NaN` handling uses pure IEEE-754 comparisons (`x != x` / SIMD unordered predicates) with zero `<math.h>` dependency.
 
@@ -107,7 +108,7 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
 | `printMat2` | `utils.h` | 2 | N/A | Read-only | Sequential |
 | `transposeMat2` | `utils.h` | 2 | N/A | Zero-copy shared `data` | O(1) view |
 | `subMat2` | `utils.h` | 2 | N/A | Zero-copy shared `data` | O(1) view |
-| `copyMat2` | `utils.h` | 2 | N/A | Any `dst`/`src` overlap safe | Pool if disjoint & `>= 512K` elems; seq on direct overlap |
+| `copyMat2` | `utils.h` | 2 | N/A | Any `dst`/`src` overlap safe | Pool at `>= 512K` elems for disjoint, snapshot, & unit-stride square in-place transpose; seq on non-unit-stride square & `memmove` shifts |
 | `copySubMat2` | `utils.h` | 2 | N/A | Any `dst`/`src` overlap safe | Delegates to `copyMat2` |
 | `fillMat2` | `utils.h` | 2 | N/A | Single output view | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
 | `initMat2` | `utils.h` | 2 | N/A | Single output view | Sequential (row-major) |
@@ -117,7 +118,7 @@ When compiled with `-DNDEBUG`, assertions are stripped. Functions fall into two 
 | `transposeMat3` | `utils.h` | 3 | N/A | Zero-copy shared `data` | O(1) view |
 | `permuteMat3` | `utils.h` | 3 | N/A | Zero-copy shared `data` | O(1) view |
 | `subMat3` | `utils.h` | 3 | N/A | Zero-copy shared `data` | O(1) view |
-| `copyMat3` | `utils.h` | 3 | N/A | Any `dst`/`src` overlap safe | Pool if disjoint & `>= 512K` elems; seq on direct overlap |
+| `copyMat3` | `utils.h` | 3 | N/A | Any `dst`/`src` overlap safe | Pool at `>= 512K` elems for disjoint, snapshot, & disjoint-slice same-base overlap (batches or `copyMat2` square transpose); seq on `memmove` shifts |
 | `copySubMat3` | `utils.h` | 3 | N/A | Any `dst`/`src` overlap safe | Delegates to `copyMat3` |
 | `fillMat3` | `utils.h` | 3 | N/A | Single output view | Pool (`>= 512K` elems) + SIMD (`col_stride == 1`) |
 | `initMat3` | `utils.h` | 3 | N/A | Single output view | Sequential (`batch→row→col`) |
@@ -266,9 +267,9 @@ Mat2 subMat2(const Mat2 *m, uint32_t row_off, uint32_t col_off,
   - `row_off`, `col_off` — top-left starting coordinates in `m`.
   - `rows`, `cols` — dimensions of the sub-matrix view.
 - **Returns**: Zero-copy `rows × cols` sub-view with the same `row_stride` and `col_stride` as `m`.
-- **Preconditions**: `m != NULL`, `row_off <= m->rows`, `rows <= m->rows - row_off`, `col_off <= m->cols`, `cols <= m->cols - col_off`.
+- **Preconditions**: `m != NULL`, `row_off <= m->rows`, `rows <= m->rows - row_off`, `col_off <= m->cols`, `cols <= m->cols - col_off`, and `m->data != NULL` when `rows > 0 && cols > 0`.
 - **Defensive release & zero-dim `NULL` safety**:
-  - Under `-DNDEBUG`, returns `{0, 0, 0, 0, NULL}` if `m == NULL`, or `{0, 0, m->row_stride, m->col_stride, NULL}` if out-of-bounds.
+  - Under `-DNDEBUG`, returns `{0, 0, 0, 0, NULL}` if `m == NULL`, `{0, 0, m->row_stride, m->col_stride, NULL}` if out-of-bounds, or `{0, 0, 1, 1, NULL}` if a non-empty sub-view (`rows > 0 && cols > 0`) is requested when `m->data == NULL` (preventing `NULL + offset` pointer arithmetic).
   - Whenever `rows == 0 || cols == 0`, `data` is copied from `m->data` without pointer addition (safe even if `m->data == NULL` or `row_off == m->rows` / `col_off == m->cols`). When non-empty, `data` is advanced only if the computed byte offset is non-zero.
 - **Aliasing**: Shares `m->data`.
 - **Parallelism**: None (O(1)).
@@ -284,7 +285,7 @@ void copyMat2(Mat2 *dst, const Mat2 *src);
   - `dst` — destination view (at least `src->rows × src->cols`).
   - `src` — source view copied into the top-left `src->rows × src->cols` region of `dst`.
 - **Preconditions**: `dst != NULL`, `src != NULL`, `src->rows <= dst->rows`, `src->cols <= dst->cols`. When `src->rows > 0 && src->cols > 0`, `dst->data != NULL && src->data != NULL`. `dst` must not self-overlap.
-- **Defensive release behavior**: Returns without writing if pointers are `NULL`, `src` exceeds `dst`, dimensions are zero, non-empty `data` is `NULL`, or snapshot allocation overflows/fails.
+- **Defensive release behavior**: Returns without writing if pointers are `NULL`, `src` exceeds `dst`, dimensions are zero, non-empty `data` is `NULL`, or upfront snapshot allocation overflows/fails (atomic OOM: zero partial writes to `dst`).
 - **Aliasing & overlap guarantees**: Safely handles **all** overlapping and disjoint `dst`/`src` buffer relationships (exact bit patterns preserved):
   1. **Exact self-copy**: `dst->data == src->data` with matching active strides → immediate no-op.
   2. **Disjoint accessed spans** (determined via overflow-checked `uintptr_t` byte intervals over the accessed `src->rows × src->cols` region — so disjoint sub-regions of the same allocation take the fast path):
@@ -292,10 +293,10 @@ void copyMat2(Mat2 *dst, const Mat2 *src);
      - Both `row_stride == 1`: bulk or per-column `memcpy`.
      - Transposed pair (`dst->col_stride == 1 && src->row_stride == 1` or vice versa): cache-blocked 32×32 padded-tile transpose.
      - General strides: elementwise strided copy.
-  3. **Overlapping square in-place transpose** (`M == N`, `dst->data == src->data`, `dst->row_stride == src->col_stride`, `dst->col_stride == src->row_stride`): zero-allocation 32×32 blocked in-place swap.
+  3. **Overlapping square in-place transpose** (`M == N`, `dst->data == src->data`, `dst->row_stride == src->col_stride`, `dst->col_stride == src->row_stride`): zero-allocation 32×32 blocked in-place swap (parallelized across symmetric block-row pairs when `col_stride == 1` or `row_stride == 1`).
   4. **Overlapping same-stride shift** (both contiguous row-major with equal `row_stride >= N` or `M == 1`; or both column-major with equal `col_stride >= M` or `N == 1`): zero-allocation `memmove` (single `memmove` when densely packed; directional forward/backward row or column `memmove` otherwise).
-  5. **General complex overlap** (e.g., rectangular in-place transpose or cross-strided overlap): snapshots `src` into a contiguous temporary buffer (1024-float stack buffer for `M * N <= 1024`, otherwise `malloc`), then copies into `dst`.
-- **Parallelism**: Disjoint path (and both halves of the snapshot path) uses the shared thread pool when `(uint64_t)src->rows * src->cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements). Overlapping paths 3 and 4 execute sequentially.
+  5. **General complex overlap** (e.g., rectangular in-place transpose or cross-strided overlap): snapshots `src` into a contiguous temporary buffer (1024-float stack buffer for `M * N <= 1024`, otherwise one upfront `malloc` before any writes to `dst` so allocation failure leaves `dst` untouched), then copies into `dst`.
+- **Parallelism**: Disjoint path, both halves of the snapshot path, and unit-stride (`col_stride == 1` or `row_stride == 1`) square in-place transpose use the shared thread pool when `(uint64_t)src->rows * src->cols >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements). Only non-unit-stride square in-place transpose and `memmove` shifts (path 4) execute sequentially.
 - **Usage note**: Elements of `dst` outside `[0, src->rows) × [0, src->cols)` are untouched. Ideal for materializing transposed/strided views into contiguous buffers or safely shifting sub-regions within one matrix.
 
 #### `copySubMat2`
@@ -311,7 +312,7 @@ void copySubMat2(Mat2 *dst, uint32_t dst_row, uint32_t dst_col,
   - `src`, `src_row`, `src_col` — source matrix and top-left source offset.
   - `rows`, `cols` — dimensions of the sub-region to copy.
 - **Preconditions**: `dst != NULL && src != NULL`; both `[dst_row, dst_row + rows) × [dst_col, dst_col + cols)` and `[src_row, src_row + rows) × [src_col, src_col + cols)` must lie within `dst` and `src` respectively. `dst` must not self-overlap.
-- **Defensive release behavior**: Returns without writing if pointers are `NULL`, either sub-range is out-of-bounds, or `rows == 0 || cols == 0`.
+- **Defensive release behavior**: Returns without writing if pointers are `NULL`, either sub-range is out-of-bounds, `rows == 0 || cols == 0`, non-empty `dst->data == NULL || src->data == NULL` (guarded before sub-view pointer arithmetic), or upfront snapshot allocation fails.
 - **Aliasing & Parallelism**: Equivalent to constructing `subMat2` views and calling `copyMat2`, inheriting all overlap-safe and parallel fast paths (`MAT2_ELEMENTWISE_THREAD_MIN_WORK`).
 - **Usage note**: Convenience shorthand for block copies and in-matrix block shifts.
 
@@ -377,8 +378,8 @@ Mat2 sliceMat3(const Mat3 *m, uint32_t b);
 ```
 
 - **Parameters**: `m` — parent 3-D view; `b` — batch index (`0 <= b < m->batch`).
-- **Returns**: Zero-copy `Mat2` view with `rows = m->rows`, `cols = m->cols`, `row_stride = m->row_stride`, `col_stride = m->col_stride`, and `data = m->data + (size_t)b * m->batch_stride`.
-- **Preconditions**: `m != NULL && b < m->batch`. (No release bounds check; relies on `assert`.)
+- **Returns**: Zero-copy `Mat2` view with `rows = m->rows`, `cols = m->cols`, `row_stride = m->row_stride`, `col_stride = m->col_stride`, and `data = m->data + (size_t)b * m->batch_stride` for non-empty slices with `m->data != NULL` (when the offset is non-zero). Empty slices (`rows == 0 || cols == 0`) preserve `m->data` verbatim, including `NULL`, without pointer arithmetic.
+- **Preconditions**: `m != NULL && b < m->batch` (and `m->data != NULL` when `m->rows > 0 && m->cols > 0`; no release bounds check — relies on `assert`, though `m->data == NULL` is preserved without `NULL + offset` pointer arithmetic under `-DNDEBUG`).
 - **Aliasing**: Shares `m->data`.
 - **Parallelism**: None (O(1)).
 - **Usage note**: Returns a plain `Mat2` view usable with **all** `Mat2` library functions, even when `m` was produced by `permuteMat3` or `subMat3`.
@@ -424,9 +425,9 @@ Mat3 subMat3(const Mat3 *m, uint32_t batch_off, uint32_t row_off,
   - `batch_off`, `row_off`, `col_off` — starting coordinates in `m`.
   - `batch`, `rows`, `cols` — extents of the 3-D sub-view.
 - **Returns**: Zero-copy `batch × rows × cols` sub-view preserving all three strides of `m`.
-- **Preconditions**: `m != NULL`, `batch_off <= m->batch && batch <= m->batch - batch_off`, `row_off <= m->rows && rows <= m->rows - row_off`, `col_off <= m->cols && cols <= m->cols - col_off`.
+- **Preconditions**: `m != NULL`, `batch_off <= m->batch && batch <= m->batch - batch_off`, `row_off <= m->rows && rows <= m->rows - row_off`, `col_off <= m->cols && cols <= m->cols - col_off`, and `m->data != NULL` when `batch > 0 && rows > 0 && cols > 0`.
 - **Defensive release & zero-dim `NULL` safety**:
-  - Under `-DNDEBUG`, returns `{0, 0, 0, 0, 0, 0, NULL}` if `m == NULL`, or `{0, 0, 0, m->batch_stride, m->row_stride, m->col_stride, NULL}` if out-of-bounds.
+  - Under `-DNDEBUG`, returns `{0, 0, 0, 0, 0, 0, NULL}` if `m == NULL`, `{0, 0, 0, m->batch_stride, m->row_stride, m->col_stride, NULL}` if out-of-bounds, or `{0, 0, 0, 1, 1, 1, NULL}` if a non-empty sub-view (`batch > 0 && rows > 0 && cols > 0`) is requested when `m->data == NULL` (preventing `NULL + offset` pointer arithmetic).
   - Whenever `batch == 0 || rows == 0 || cols == 0`, keeps `data = m->data` without pointer arithmetic (safe even when `m->data == NULL` or offsets equal parent dimensions).
 - **Aliasing**: Shares `m->data`.
 - **Parallelism**: None (O(1)).
@@ -442,15 +443,15 @@ void copyMat3(Mat3 *dst, const Mat3 *src);
   - `dst` — destination 3-D view (at least `src->batch × src->rows × src->cols`).
   - `src` — source 3-D view copied into the leading `src->batch × src->rows × src->cols` region of `dst`.
 - **Preconditions**: `dst != NULL && src != NULL`, `src->batch <= dst->batch`, `src->rows <= dst->rows`, `src->cols <= dst->cols`. Valid `data` when non-empty. `dst` must not self-overlap.
-- **Defensive release behavior**: Returns without writing on `NULL` pointers, shape mismatch, zero extents, `NULL` data (non-empty), size overflow, or temp buffer allocation failure.
+- **Defensive release behavior**: Returns without writing on `NULL` pointers, shape mismatch, zero extents, non-empty `NULL` data, size overflow, or upfront scratch/snapshot allocation failure (atomic OOM: zero partial writes across all batches).
 - **Aliasing & overlap guarantees**: Safely handles **all** disjoint and overlapping `dst`/`src` layouts (exact float bits preserved):
   1. **Exact self-copy**: matching `data` and active strides → immediate no-op.
   2. **Disjoint accessed spans** (checked over accessed `B × M × N` byte spans): flattened `(batch, row)` parallel dispatch across packed bulk `memcpy`, contiguous row `memcpy`, column-major `memcpy`, 32×32 tiled transpose, or generic strided copy. (Falls back to per-slice `copyMat2` if `(uint64_t)B * M > UINT32_MAX`.)
-  3. **Single-batch overlap (`B == 1`)**: delegates directly to `copyMat2`.
+  3. **Single-batch overlap (`B == 1`)**: delegates directly to `copyMat2` (preserving upfront atomic OOM handling).
   4. **Overlapping same-stride contiguous-row 3-D shift**: both `col_stride == 1`, equal `batch_stride`, and non-overlapping row/batch packing → zero-allocation bulk `memmove` (when densely packed) or directional slice/row `memmove`.
-  5. **Overlapping disjoint-slice same-base views** (`dst->data == src->data`, equal `batch_stride`, and each slice's accessed offset span `< batch_stride`, e.g., batched in-place square transpose): delegates slice-by-slice to `copyMat2` with zero 3-D temp allocation.
-  6. **General complex 3-D overlap** (e.g., cross-batch permutation copy in-place): snapshots `src` into a contiguous temp buffer (1024-float stack buffer or `malloc`) and writes back via disjoint paths.
-- **Parallelism**: Disjoint path (and snapshot passes) flattens `B * M` logical rows onto the shared thread pool when `(uint64_t)B * M * N >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements). Direct overlapping paths run sequentially.
+  5. **Overlapping disjoint-slice same-base views** (`dst->data == src->data`, equal `batch_stride`, and each slice's accessed offset span `< batch_stride`, e.g., batched in-place square transpose): square transposes and slices up to 1024 elements need no heap storage; larger non-transpose slices reserve a single scratch buffer of one packed slice per concurrent task (up to `min(B, active_threads)` slices) upfront before any writes, so allocation failure leaves every batch unchanged.
+  6. **General complex 3-D overlap** (e.g., cross-batch permutation copy in-place): reserves one contiguous temporary buffer upfront before any writes (1024-float stack buffer or `malloc`; allocation failure leaves `dst` untouched), snapshots `src`, and writes back via disjoint paths.
+- **Parallelism**: Disjoint path and snapshot passes flatten `B * M` logical rows onto the shared thread pool when `(uint64_t)B * M * N >= MAT2_ELEMENTWISE_THREAD_MIN_WORK` (default `524,288` elements). Disjoint-slice same-base overlap (path 5) is also parallelized at `>= MAT2_ELEMENTWISE_THREAD_MIN_WORK` — across batches/task slots when `slice_work < threshold` or `B >= active_threads`, or internally inside `copyMat2` (e.g., unit-stride square in-place transpose) for few large slices. Single-batch overlap (path 3) inherits `copyMat2`'s parallelism. Only `memmove` shifts (path 4) and non-unit-stride square transposes execute strictly sequentially.
 - **Usage note**: Ideal for materializing `permuteMat3` views into contiguous memory or safely shifting/transposing batched tensors in place.
 
 #### `copySubMat3`
@@ -464,7 +465,7 @@ void copySubMat3(Mat3 *dst, uint32_t dst_batch, uint32_t dst_row,
 
 - **Parameters**: Destination view & `(dst_batch, dst_row, dst_col)` offset; source view & `(src_batch, src_row, src_col)` offset; `(batch, rows, cols)` copy extents.
 - **Preconditions**: `dst != NULL && src != NULL`; both 3-D sub-regions must fit within their respective tensors; `dst` must not self-overlap.
-- **Defensive release behavior**: Returns without writing if pointers are `NULL`, either range is out-of-bounds, or any extent is `0`.
+- **Defensive release behavior**: Returns without writing if pointers are `NULL`, either range is out-of-bounds, any extent is `0`, non-empty `dst->data == NULL || src->data == NULL` (guarded before sub-view pointer arithmetic), or upfront scratch/snapshot allocation fails.
 - **Aliasing & Parallelism**: Constructs `subMat3` views and delegates to `copyMat3`.
 
 #### `fillMat3`
@@ -999,7 +1000,7 @@ Provides full-matrix/full-tensor reductions (`sum`, `mean`, `max`) and axis redu
 **Shared reduction contracts**:
 - **Zero `<math.h>` dependency**: All reduction implementations use pure IEEE-754 comparisons (`x != x` / SIMD unordered predicates) with zero `<math.h>` (`-lm`) dependency.
 - **Arbitrary positive strides**: All functions support row-major, padded, sub-view, transposed, and arbitrarily permuted views. Full reductions transparently canonicalize unit-stride axes (`row_stride == 1` or `batch_stride == 1`) onto the innermost axis and flatten packed views to maximize contiguous 1-D SIMD throughput.
-- **`double` precision & deterministic threading**: All `sum`/`mean` paths accumulate in `double` precision (contiguous 1-D SIMD kernels accumulate up to 256 elements per block before widening to `double`, with automatic exact per-element `double` fallback on non-finite block sums; row-streaming column reductions accumulate in stack-resident 1024-`double` strips with zero heap allocation). Multi-threaded full reductions (and tall narrow `Mat2` `axis == 0` reductions) write into fixed ordered slots and merge sequentially, guaranteeing zero data races and deterministic results independent of worker scheduling.
+- **`double` precision & deterministic threading**: All `sum`/`mean` paths accumulate chunks in `double` precision and divide/narrow once to `float`: strided, scalar, and row-streaming column reductions (stack-resident 1024-`double` strips, zero heap allocation) widen every element to `double`, while contiguous 1-D SIMD kernels accumulate 256-float blocks in FP32 vector lanes (`<= 16` adds/lane on NEON, `<= 8` adds/lane on AVX2), fold each block into `double`, fall back to exact per-element `double` summation on any non-finite block sum, and accumulate vector/scalar tails directly in `double`. Multi-threaded full reductions (and tall narrow `Mat2` `axis == 0` reductions) write into fixed ordered slots and merge sequentially, guaranteeing zero data races and deterministic results independent of worker scheduling.
 - **Strict `keepdim` output shapes**: `reduceSumMat*`, `reduceMeanMat*`, and `reduceMaxMat*` preserve the input rank with the reduced axis set to extent `1` (checked via `<assert.h>`).
 - **IEEE-754 `-INFINITY`, `NaN`, and tie semantics**:
   - `maxMat*`, `reduceMaxMat*`, and `argmaxMat*` seed running maxima from the slice's first element (no synthetic `-FLT_MAX` sentinel), handling `-INFINITY` inputs accurately.

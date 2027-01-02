@@ -1,5 +1,7 @@
 #include "internal.h"
+#include "kernels/ew_kernel.h"
 #include "kernels/gemm_kernel.h"
+#include "utils.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +20,58 @@ static int g_failures = 0;
 
 static int float_bits_eq(float a, float b) {
   return memcmp(&a, &b, sizeof(float)) == 0;
+}
+
+// A sequential initializer may depend on the preceding store, including
+// across the boundary between an unrolled group and the scalar tail.
+static float init_prev3(uint32_t b, uint32_t i, uint32_t j, void *ctx) {
+  const Mat3 *m = (const Mat3 *)ctx;
+  const float *row =
+      m->data + (size_t)b * m->batch_stride + (size_t)i * m->row_stride;
+  return j == 0 ? 1.0f : row[j - 1] + 1.0f;
+}
+
+static float init_prev2(uint32_t i, uint32_t j, void *ctx) {
+  return init_prev3(0, i, j, ctx);
+}
+
+static void test_init_store_order(void) {
+  for (uint32_t n = 0; n <= 17; ++n) {
+    float data[80] = {0};
+    Mat3 m = {2, 2, n, 40, 20, 1, data};
+    Mat2 slice = sliceMat3(&m, 0);
+    initMat2(&slice, init_prev2, &m);
+    for (uint32_t i = 0; i < 80; ++i)
+      CHECK(data[i] == (i < 40 && i % 20 < n ? (float)(i % 20 + 1) : 0.0f),
+            "initMat2 store order and padding");
+    memset(data, 0, sizeof(data));
+    initMat3(&m, init_prev3, &m);
+    for (uint32_t i = 0; i < 80; ++i)
+      CHECK(data[i] == (i % 20 < n ? (float)(i % 20 + 1) : 0.0f),
+            "initMat3 store order and padding");
+  }
+}
+
+static void test_sum_boundaries(void) {
+  // Include every vector and scalar remainder with no trailing padding.
+  for (size_t n = 0; n <= 65; ++n) {
+    float *data = (float *)malloc((n + 1) * sizeof(float));
+    CHECK(data != NULL, "sum boundary allocation");
+    if (!data)
+      return;
+    float *x = data + 1;
+    double expected = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      x[i] = (float)((int)(i % 13) - 6);
+      expected += x[i];
+    }
+    CHECK(mat2EwSum1D(x, n) == expected, "sum block and tail bounds");
+    if (n) {
+      x[n - 1] = NAN;
+      CHECK(isnan(mat2EwSum1D(x, n)), "sum final NaN");
+    }
+    free(data);
+  }
 }
 
 static float pack_test_val(uint32_t r, uint32_t c) {
@@ -343,6 +397,12 @@ int main(void) {
 
   // 7. Direct pad=0 tight-buffer unit tests for arch.pack_a & arch.pack_b.
   test_gemm_packers();
+
+  // 8. Misaligned & tight-end SIMD sum boundary checks.
+  test_sum_boundaries();
+
+  // 9. Sequential callback dependencies and row padding.
+  test_init_store_order();
 
   if (g_failures == 0) {
     printf("ALL INTERNAL TESTS PASSED\n");

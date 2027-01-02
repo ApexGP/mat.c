@@ -1,5 +1,6 @@
 #include "elementwise.h"
 #include "mul.h"
+#include "numeric_check.h"
 #include "reduce.h"
 #include "rng.h"
 #include "utils.h"
@@ -125,6 +126,82 @@ static void ref_gemm3(double *ref, const Mat3 *A, const Mat3 *B, float alpha,
       }
     }
   }
+}
+
+static void test_empty_slices(void) {
+  Mat3 empty[] = {{2, 0, 3, 3, 3, 1, NULL}, {2, 2, 0, 2, 1, 1, NULL}};
+  for (size_t i = 0; i < sizeof(empty) / sizeof(empty[0]); ++i) {
+    Mat2 slice = sliceMat3(&empty[i], 1);
+    if (slice.data != NULL || slice.rows != empty[i].rows ||
+        slice.cols != empty[i].cols ||
+        slice.row_stride != empty[i].row_stride ||
+        slice.col_stride != empty[i].col_stride) {
+      fprintf(stderr, "FAIL [sliceMat3]: invalid empty slice at batch 1\n");
+      ++g_failures;
+      continue;
+    }
+    printMat2(&slice); // UBSan checks row addressing for zero columns.
+  }
+}
+
+static void test_copy_sub3_null_data_guards(void) {
+  // Empty sub-view on NULL data must preserve NULL without pointer addition.
+  Mat3 empty_rows = {2, 0, 1, 1, 1, 1, NULL};
+  Mat3 empty_sub = subMat3(&empty_rows, 1, 0, 0, 1, 0, 1);
+  if (empty_sub.batch != 1u || empty_sub.rows != 0u || empty_sub.cols != 1u ||
+      empty_sub.data != NULL) {
+    fprintf(stderr, "FAIL [subMat3_empty_null]: unexpected view\n");
+    ++g_failures;
+  }
+
+#ifdef NDEBUG
+  // Release defensive guards must reject non-empty data == NULL without UB.
+  Mat3 bad = {2, 1, 1, 1, 1, 1, NULL};
+  Mat3 sub1 = subMat3(&bad, 1, 0, 0, 1, 1, 1);
+  if (sub1.batch != 0u || sub1.rows != 0u || sub1.cols != 0u ||
+      sub1.data != NULL) {
+    fprintf(stderr, "FAIL [subMat3_null_data_off]: got (%u,%u,%u,%p)\n",
+            sub1.batch, sub1.rows, sub1.cols, (void *)sub1.data);
+    ++g_failures;
+  }
+  Mat3 sub0 = subMat3(&bad, 0, 0, 0, 1, 1, 1);
+  if (sub0.batch != 0u || sub0.rows != 0u || sub0.cols != 0u ||
+      sub0.data != NULL) {
+    fprintf(stderr, "FAIL [subMat3_null_data_zero]: got (%u,%u,%u,%p)\n",
+            sub0.batch, sub0.rows, sub0.cols, (void *)sub0.data);
+    ++g_failures;
+  }
+
+  // sliceMat3 at both b = 0 (NULL + 0) and b = 1 (NULL + offset) must not UB.
+  Mat2 sl0 = sliceMat3(&bad, 0);
+  Mat2 sl1 = sliceMat3(&bad, 1);
+  if (sl0.data != NULL || sl1.data != NULL) {
+    fprintf(stderr, "FAIL [sliceMat3_null_data]: got (%p,%p)\n",
+            (void *)sl0.data, (void *)sl1.data);
+    ++g_failures;
+  }
+
+  float valid_buf[2] = {13.25f, 27.75f};
+  Mat3 valid = {2, 1, 1, 1, 1, 1, valid_buf};
+
+  // src->data == NULL to valid dst (copying 1x1x1 from batch 1).
+  copySubMat3(&valid, 0, 0, 0, &bad, 1, 0, 0, 1, 1, 1);
+  copySubMat3(&valid, 1, 0, 0, &bad, 1, 0, 0, 1, 1, 1);
+  if (!float_bit_eq(valid_buf[0], 13.25f) ||
+      !float_bit_eq(valid_buf[1], 27.75f)) {
+    fprintf(stderr, "FAIL [copySubMat3_null_src]: dst modified\n");
+    ++g_failures;
+  }
+
+  // valid src to dst->data == NULL (copying 1x1x1 from batch 1).
+  copySubMat3(&bad, 1, 0, 0, &valid, 1, 0, 0, 1, 1, 1);
+  copySubMat3(&bad, 0, 0, 0, &valid, 1, 0, 0, 1, 1, 1);
+  if (!float_bit_eq(valid_buf[0], 13.25f) ||
+      !float_bit_eq(valid_buf[1], 27.75f)) {
+    fprintf(stderr, "FAIL [copySubMat3_null_dst]: src modified\n");
+    ++g_failures;
+  }
+#endif
 }
 
 static void test_views(void) {
@@ -262,7 +339,7 @@ static void verify_gemm3_case(const char *name, uint32_t batch, uint32_t M,
       for (uint32_t j = 0; j < N && local_err < 3; ++j) {
         float got = get3(&C, b, i, j);
         float exp = (float)ref[((size_t)b * M + i) * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol) {
+        if (!finite_close(got, exp, tol)) {
           check_fail(name, got, exp, b, i, j);
           ++local_err;
         }
@@ -331,7 +408,7 @@ static void test_permuted_gemm3(Rng *rng) {
       for (uint32_t j = 0; j < N; ++j) {
         float got = get3(&C, b, i, j);
         float exp = (float)ref[((size_t)b * M + i) * N + j];
-        if (fabsf(got - exp) > 1e-3f)
+        if (!finite_close(got, exp, 1e-3f))
           check_fail("permuted_gemm3", got, exp, b, i, j);
       }
     }
@@ -372,8 +449,8 @@ static void test_elementwise3(Rng *rng) {
     for (uint32_t k = 0; k < B; ++k)
       for (uint32_t i = 0; i < M; ++i)
         for (uint32_t j = 0; j < N; ++j)
-          if (fabsf(get3(&C, k, i, j) -
-                    (get3(&A, k, i, j) + get3(&Bm, k, i, j))) > 1e-6f) {
+          if (!finite_close(get3(&C, k, i, j),
+                            (get3(&A, k, i, j) + get3(&Bm, k, i, j)), 1e-6f)) {
             check_fail("addMat3", get3(&C, k, i, j),
                        get3(&A, k, i, j) + get3(&Bm, k, i, j), k, i, j);
             goto next_case;
@@ -384,8 +461,8 @@ static void test_elementwise3(Rng *rng) {
     for (uint32_t k = 0; k < B; ++k)
       for (uint32_t i = 0; i < M; ++i)
         for (uint32_t j = 0; j < N; ++j)
-          if (fabsf(get3(&C, k, i, j) -
-                    (get3(&A, k, i, j) + get3(&B1, 0, i, j))) > 1e-6f) {
+          if (!finite_close(get3(&C, k, i, j),
+                            (get3(&A, k, i, j) + get3(&B1, 0, i, j)), 1e-6f)) {
             check_fail("addMat3_bcast", get3(&C, k, i, j),
                        get3(&A, k, i, j) + get3(&B1, 0, i, j), k, i, j);
             goto next_case;
@@ -400,7 +477,7 @@ static void test_elementwise3(Rng *rng) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp =
               a_copy[(size_t)k * bs + (size_t)i * rs + j] + get3(&B1, 0, i, j);
-          if (fabsf(get3(&A, k, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get3(&A, k, i, j), exp, 1e-6f)) {
             check_fail("addMat3InPlace_bcast", get3(&A, k, i, j), exp, k, i, j);
             free(a_copy);
             goto next_case;
@@ -415,7 +492,7 @@ static void test_elementwise3(Rng *rng) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = a_copy[(size_t)k * bs + (size_t)i * rs + j] -
                       1.25f * get3(&B1, 0, i, j);
-          if (fabsf(get3(&A, k, i, j) - exp) > 1e-5f) {
+          if (!finite_close(get3(&A, k, i, j), exp, 1e-5f)) {
             check_fail("axpyMat3_bcast", get3(&A, k, i, j), exp, k, i, j);
             free(a_copy);
             goto next_case;
@@ -432,8 +509,9 @@ static void test_elementwise3(Rng *rng) {
       for (uint32_t k = 0; k < CP.batch; ++k)
         for (uint32_t i = 0; i < CP.rows; ++i)
           for (uint32_t j = 0; j < CP.cols; ++j)
-            if (fabsf(get3(&CP, k, i, j) -
-                      (get3(&AP, k, i, j) + get3(&BP, k, i, j))) > 1e-6f) {
+            if (!finite_close(get3(&CP, k, i, j),
+                              (get3(&AP, k, i, j) + get3(&BP, k, i, j)),
+                              1e-6f)) {
               check_fail("addMat3_perm", get3(&CP, k, i, j),
                          get3(&AP, k, i, j) + get3(&BP, k, i, j), k, i, j);
               goto next_case;
@@ -2262,7 +2340,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float got = get3(&subC, b, i, j);
           float exp = (float)ref[((size_t)b * M + i) * N + j];
-          if (isnan(got) || fabsf(got - exp) > tol_mul) {
+          if (!finite_close(got, exp, tol_mul)) {
             check_fail("sub3_mul", got, exp, b, i, j);
             ++errs;
           }
@@ -2278,7 +2356,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float got = get3(&subC, b, i, j);
           float exp = (float)ref[((size_t)b * M + i) * N + j];
-          if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+          if (!finite_close(got, exp, tol_gemm)) {
             check_fail("sub3_gemm_bcastD", got, exp, b, i, j);
             ++errs;
           }
@@ -2296,7 +2374,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float got = get3(&subC, b, i, j);
           float exp = (float)ref[((size_t)b * M + i) * N + j];
-          if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+          if (!finite_close(got, exp, tol_gemm)) {
             check_fail("sub3_gemm_fullE", got, exp, b, i, j);
             ++errs;
           }
@@ -2312,7 +2390,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float got = get3(&subC, b, i, j);
           float exp = (float)ref[((size_t)b * M + i) * N + j];
-          if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+          if (!finite_close(got, exp, tol_gemm)) {
             check_fail("sub3_gemm_inplace", got, exp, b, i, j);
             ++errs;
           }
@@ -2328,7 +2406,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float exp = get3(&subE, b, i, j) + get3(&subD, 0u, i, j);
           float got = get3(&subC, b, i, j);
-          if (fabsf(got - exp) > 1e-6f) {
+          if (!finite_close(got, exp, 1e-6f)) {
             check_fail("sub3_add_bcast", got, exp, b, i, j);
             ++errs;
           }
@@ -2343,7 +2421,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float exp = get3(&subE, b, i, j) + 2.0f * get3(&subD, 0u, i, j);
           float got = get3(&subC, b, i, j);
-          if (fabsf(got - exp) > 1e-5f) {
+          if (!finite_close(got, exp, 1e-5f)) {
             check_fail("sub3_add_inplace_bcast", got, exp, b, i, j);
             ++errs;
           }
@@ -2358,7 +2436,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float exp = get3(&subE, b, i, j) + 1.75f * get3(&subD, 0u, i, j);
           float got = get3(&subC, b, i, j);
-          if (fabsf(got - exp) > 1e-5f) {
+          if (!finite_close(got, exp, 1e-5f)) {
             check_fail("sub3_axpy_bcast", got, exp, b, i, j);
             ++errs;
           }
@@ -2373,7 +2451,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float exp = 2.0f * get3(&subD, 0u, i, j);
           float got = get3(&subC, b, i, j);
-          if (fabsf(got - exp) > 1e-6f) {
+          if (!finite_close(got, exp, 1e-6f)) {
             check_fail("sub3_add_dd_bcast", got, exp, b, i, j);
             ++errs;
           }
@@ -2536,7 +2614,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float got = get3(&pSubC, b, i, j);
           float exp = (float)ref[((size_t)b * M + i) * N + j];
-          if (isnan(got) || fabsf(got - exp) > tol_mul) {
+          if (!finite_close(got, exp, tol_mul)) {
             check_fail("sub3_perm_mul", got, exp, b, i, j);
             ++errs;
           }
@@ -2552,7 +2630,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float got = get3(&pSubC, b, i, j);
           float exp = (float)ref[((size_t)b * M + i) * N + j];
-          if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+          if (!finite_close(got, exp, tol_gemm)) {
             check_fail("sub3_perm_gemm", got, exp, b, i, j);
             ++errs;
           }
@@ -2569,7 +2647,7 @@ static void test_submat3_composition(Rng *rng) {
         for (uint32_t j = 0; j < N && errs < 3; ++j) {
           float exp = 2.75f * get3(&pSubD, 0u, i, j);
           float got = get3(&pSubC, b, i, j);
-          if (fabsf(got - exp) > 1e-5f) {
+          if (!finite_close(got, exp, 1e-5f)) {
             check_fail("sub3_perm_ew", got, exp, b, i, j);
             ++errs;
           }
@@ -2772,7 +2850,7 @@ static int check_gemm3_elem_higham(const char *name, const Mat3 *C,
   double tol = (double)(K + 4u) * (double)FLT_EPSILON * abs_bound +
                4.0 * (double)FLT_MIN;
   float got = get3(C, b, i, j);
-  if (isnan(got) || isinf(got) || fabs((double)got - ref) > tol) {
+  if (!finite_close((double)got, ref, tol)) {
     fprintf(stderr,
             "FAIL [%s] at (%u,%u,%u): got=%.9g ref=%.9g diff=%.6e tol=%.6e\n",
             name, b, i, j, (double)got, ref, fabs((double)got - ref), tol);
@@ -4794,7 +4872,7 @@ static void verify_gemm3_nan_dc_beta0(const char *name, uint32_t batch,
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float got = get3(&C, b, i, j);
         float exp = (float)ref[((size_t)b * M + i) * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol) {
+        if (!finite_close(got, exp, tol)) {
           check_fail(name, got, exp, b, i, j);
           ++errs;
         }
@@ -4852,7 +4930,7 @@ static void verify_gemm3_permuted_shape(const char *name, uint32_t B,
       for (uint32_t j = 0; j < N; ++j) {
         float got = get3(&C, b, i, j);
         float exp = (float)ref[((size_t)b * M + i) * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol) {
+        if (!finite_close(got, exp, tol)) {
           check_fail(name, got, exp, b, i, j);
           b = B;
           i = M;
@@ -4869,7 +4947,7 @@ static void verify_gemm3_permuted_shape(const char *name, uint32_t B,
       for (uint32_t j = 0; j < N; ++j) {
         float got = get3(&C, b, i, j);
         float exp = (float)ref[((size_t)b * M + i) * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol) {
+        if (!finite_close(got, exp, tol)) {
           check_fail(name, got, exp, b, i, j);
           b = B;
           i = M;
@@ -5039,7 +5117,7 @@ static void test_sub_mul_elem3(Rng *rng) {
             for (uint32_t j = 0; j < N; ++j) {
               float va = get3(Ap, Ap->batch == 1u ? 0u : k, i, j);
               float vb = get3(Bp, Bp->batch == 1u ? 0u : k, i, j);
-              if (fabsf(get3(&C, k, i, j) - (va - vb)) > 1e-6f) {
+              if (!finite_close(get3(&C, k, i, j), (va - vb), 1e-6f)) {
                 check_fail("subtractMat3", get3(&C, k, i, j), va - vb, k, i, j);
                 k = B;
                 i = M;
@@ -5055,7 +5133,7 @@ static void test_sub_mul_elem3(Rng *rng) {
             for (uint32_t j = 0; j < N; ++j) {
               float va = get3(Ap, Ap->batch == 1u ? 0u : k, i, j);
               float vb = get3(Bp, Bp->batch == 1u ? 0u : k, i, j);
-              if (fabsf(get3(&C, k, i, j) - (va * vb)) > 1e-6f) {
+              if (!finite_close(get3(&C, k, i, j), (va * vb), 1e-6f)) {
                 check_fail("mulElemMat3", get3(&C, k, i, j), va * vb, k, i, j);
                 k = B;
                 i = M;
@@ -5077,7 +5155,7 @@ static void test_sub_mul_elem3(Rng *rng) {
             for (uint32_t j = 0; j < N; ++j) {
               float va = get3(&A0, k, i, j);
               float vb = get3(Bp, bcast ? 0u : k, i, j);
-              if (fabsf(get3(&A, k, i, j) - (va - vb)) > 1e-6f) {
+              if (!finite_close(get3(&A, k, i, j), (va - vb), 1e-6f)) {
                 check_fail("subtractMat3InPlace", get3(&A, k, i, j), va - vb, k,
                            i, j);
                 k = B;
@@ -5095,7 +5173,7 @@ static void test_sub_mul_elem3(Rng *rng) {
             for (uint32_t j = 0; j < N; ++j) {
               float va = get3(&A0, k, i, j);
               float vb = get3(Bp, bcast ? 0u : k, i, j);
-              if (fabsf(get3(&A, k, i, j) - (va * vb)) > 1e-6f) {
+              if (!finite_close(get3(&A, k, i, j), (va * vb), 1e-6f)) {
                 check_fail("mulElemMat3InPlace", get3(&A, k, i, j), va * vb, k,
                            i, j);
                 k = B;
@@ -5159,8 +5237,9 @@ static void test_sub_mul_elem3(Rng *rng) {
       for (uint32_t k = 0; k < B; ++k)
         for (uint32_t i = 0; i < M; ++i)
           for (uint32_t j = 0; j < N; ++j)
-            if (fabsf(get3(&CP, k, i, j) -
-                      (get3(&A1P, 0u, i, j) - get3(&BP, k, i, j))) > 1e-6f) {
+            if (!finite_close(get3(&CP, k, i, j),
+                              (get3(&A1P, 0u, i, j) - get3(&BP, k, i, j)),
+                              1e-6f)) {
               check_fail("sub3_perm_a1", get3(&CP, k, i, j),
                          get3(&A1P, 0u, i, j) - get3(&BP, k, i, j), k, i, j);
               k = B;
@@ -5173,8 +5252,9 @@ static void test_sub_mul_elem3(Rng *rng) {
       for (uint32_t k = 0; k < B; ++k)
         for (uint32_t i = 0; i < M; ++i)
           for (uint32_t j = 0; j < N; ++j)
-            if (fabsf(get3(&CP, k, i, j) -
-                      (get3(&AP, k, i, j) * get3(&B1P, 0u, i, j))) > 1e-6f) {
+            if (!finite_close(get3(&CP, k, i, j),
+                              (get3(&AP, k, i, j) * get3(&B1P, 0u, i, j)),
+                              1e-6f)) {
               check_fail("mul3_perm_b1", get3(&CP, k, i, j),
                          get3(&AP, k, i, j) * get3(&B1P, 0u, i, j), k, i, j);
               k = B;
@@ -5187,8 +5267,9 @@ static void test_sub_mul_elem3(Rng *rng) {
       for (uint32_t k = 0; k < B; ++k)
         for (uint32_t i = 0; i < M; ++i)
           for (uint32_t j = 0; j < N; ++j)
-            if (fabsf(get3(&AP, k, i, j) -
-                      (get3(&A0P, k, i, j) - get3(&B1P, 0u, i, j))) > 1e-6f) {
+            if (!finite_close(get3(&AP, k, i, j),
+                              (get3(&A0P, k, i, j) - get3(&B1P, 0u, i, j)),
+                              1e-6f)) {
               check_fail("sub3_ip_perm", get3(&AP, k, i, j),
                          get3(&A0P, k, i, j) - get3(&B1P, 0u, i, j), k, i, j);
               k = B;
@@ -5202,8 +5283,9 @@ static void test_sub_mul_elem3(Rng *rng) {
       for (uint32_t k = 0; k < B; ++k)
         for (uint32_t i = 0; i < M; ++i)
           for (uint32_t j = 0; j < N; ++j)
-            if (fabsf(get3(&AP, k, i, j) -
-                      (get3(&A0P, k, i, j) * get3(&BP, k, i, j))) > 1e-6f) {
+            if (!finite_close(get3(&AP, k, i, j),
+                              (get3(&A0P, k, i, j) * get3(&BP, k, i, j)),
+                              1e-6f)) {
               check_fail("mul3_ip_perm", get3(&AP, k, i, j),
                          get3(&A0P, k, i, j) * get3(&BP, k, i, j), k, i, j);
               k = B;
@@ -6162,7 +6244,7 @@ static void check_ew3_bcast_all64(const char *tag, uint32_t B, uint32_t M,
         for (uint32_t i = 0; i < M; ++i)
           for (uint32_t j = 0; j < N; ++j) {
             float exp = get_bcast3(A, b, i, j) + get_bcast3(Bm, b, i, j);
-            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f) {
+            if (!finite_close(get3(&C.view, b, i, j), exp, 1e-6f)) {
               check_fail(tag, get3(&C.view, b, i, j), exp, b, i, j);
               goto fail_early;
             }
@@ -6173,7 +6255,7 @@ static void check_ew3_bcast_all64(const char *tag, uint32_t B, uint32_t M,
         for (uint32_t i = 0; i < M; ++i)
           for (uint32_t j = 0; j < N; ++j) {
             float exp = get_bcast3(A, b, i, j) - get_bcast3(Bm, b, i, j);
-            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f) {
+            if (!finite_close(get3(&C.view, b, i, j), exp, 1e-6f)) {
               check_fail(tag, get3(&C.view, b, i, j), exp, b, i, j);
               goto fail_early;
             }
@@ -6184,7 +6266,7 @@ static void check_ew3_bcast_all64(const char *tag, uint32_t B, uint32_t M,
         for (uint32_t i = 0; i < M; ++i)
           for (uint32_t j = 0; j < N; ++j) {
             float exp = get_bcast3(A, b, i, j) * get_bcast3(Bm, b, i, j);
-            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-5f) {
+            if (!finite_close(get3(&C.view, b, i, j), exp, 1e-5f)) {
               check_fail(tag, get3(&C.view, b, i, j), exp, b, i, j);
               goto fail_early;
             }
@@ -6213,7 +6295,7 @@ static void check_ew3_bcast_all64(const char *tag, uint32_t B, uint32_t M,
           for (uint32_t j = 0; j < N; ++j) {
             float exp =
                 snap[((size_t)b * M + i) * N + j] + get_bcast3(Bm, b, i, j);
-            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f) {
+            if (!finite_close(get3(&C.view, b, i, j), exp, 1e-6f)) {
               check_fail("ew3_bcast_add_ip", get3(&C.view, b, i, j), exp, b, i,
                          j);
               goto rhs_done;
@@ -6227,7 +6309,7 @@ static void check_ew3_bcast_all64(const char *tag, uint32_t B, uint32_t M,
           for (uint32_t j = 0; j < N; ++j) {
             float exp =
                 snap[((size_t)b * M + i) * N + j] - get_bcast3(Bm, b, i, j);
-            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f) {
+            if (!finite_close(get3(&C.view, b, i, j), exp, 1e-6f)) {
               check_fail("ew3_bcast_sub_ip", get3(&C.view, b, i, j), exp, b, i,
                          j);
               goto rhs_done;
@@ -6241,7 +6323,7 @@ static void check_ew3_bcast_all64(const char *tag, uint32_t B, uint32_t M,
           for (uint32_t j = 0; j < N; ++j) {
             float exp =
                 snap[((size_t)b * M + i) * N + j] * get_bcast3(Bm, b, i, j);
-            if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-5f) {
+            if (!finite_close(get3(&C.view, b, i, j), exp, 1e-5f)) {
               check_fail("ew3_bcast_mul_ip", get3(&C.view, b, i, j), exp, b, i,
                          j);
               goto rhs_done;
@@ -6256,7 +6338,7 @@ static void check_ew3_bcast_all64(const char *tag, uint32_t B, uint32_t M,
             for (uint32_t j = 0; j < N; ++j) {
               float exp = snap[((size_t)b * M + i) * N + j] +
                           alphas[ai] * get_bcast3(Bm, b, i, j);
-              if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-5f) {
+              if (!finite_close(get3(&C.view, b, i, j), exp, 1e-5f)) {
                 check_fail("ew3_bcast_axpy", get3(&C.view, b, i, j), exp, b, i,
                            j);
                 goto rhs_done;
@@ -6358,7 +6440,7 @@ static void test_ew3_broadcast(Rng *rng) {
       for (uint32_t i = 0; i < M; i += 17u)
         for (uint32_t j = 0; j < N; j += 19u) {
           float exp = get3(&A.view, b, i, j) + S1.view.data[0];
-          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f)
+          if (!finite_close(get3(&C.view, b, i, j), exp, 1e-6f))
             check_fail("ew3_mt_pack_plus_sc", get3(&C.view, b, i, j), exp, b, i,
                        j);
         }
@@ -6369,7 +6451,7 @@ static void test_ew3_broadcast(Rng *rng) {
       for (uint32_t i = 0; i < M; i += 17u)
         for (uint32_t j = 0; j < N; j += 19u) {
           float exp = S1.view.data[0] - get3(&A.view, b, i, j);
-          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f)
+          if (!finite_close(get3(&C.view, b, i, j), exp, 1e-6f))
             check_fail("ew3_mt_sc_minus_pack", get3(&C.view, b, i, j), exp, b,
                        i, j);
         }
@@ -6391,7 +6473,7 @@ static void test_ew3_broadcast(Rng *rng) {
       for (uint32_t i = 0; i < M; i += 17u)
         for (uint32_t j = 0; j < N; j += 19u) {
           float exp = get3(&A.view, b, i, j) + get3(&BR.view, b, 0u, j);
-          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f)
+          if (!finite_close(get3(&C.view, b, i, j), exp, 1e-6f))
             check_fail("ew3_mt_pack_plus_B1N", get3(&C.view, b, i, j), exp, b,
                        i, j);
         }
@@ -6402,7 +6484,7 @@ static void test_ew3_broadcast(Rng *rng) {
       for (uint32_t i = 0; i < M; i += 17u)
         for (uint32_t j = 0; j < N; j += 19u) {
           float exp = get3(&A1.view, 0u, i, j) + get3(&BS.view, b, 0u, 0u);
-          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-6f)
+          if (!finite_close(get3(&C.view, b, i, j), exp, 1e-6f))
             check_fail("ew3_mt_1MN_plus_B11", get3(&C.view, b, i, j), exp, b, i,
                        j);
         }
@@ -6418,7 +6500,7 @@ static void test_ew3_broadcast(Rng *rng) {
           float exp =
               (get3(&A.view, b, i, j) + S1.view.data[0] - S2.view.data[0]) -
               0.5f * get3(&BR.view, b, 0u, j);
-          if (fabsf(get3(&C.view, b, i, j) - exp) > 1e-5f)
+          if (!finite_close(get3(&C.view, b, i, j), exp, 1e-5f))
             check_fail("ew3_mt_inplace_axpy", get3(&C.view, b, i, j), exp, b, i,
                        j);
         }
@@ -7193,7 +7275,7 @@ static void verify_gemm3_bias_case(const char *tag, uint32_t B, uint32_t M,
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float got = get3(&C.view, b, i, j);
         float exp = (float)ref[((size_t)b * M + i) * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol) {
+        if (!finite_close(got, exp, tol)) {
           check_fail(tag, got, exp, b, i, j);
           ++errs;
         }
@@ -7341,7 +7423,7 @@ static void test_gemm3_bias(Rng *rng) {
             acc = (double)alpha * acc +
                   (double)beta * (double)get3(ds[di], bd, 0u, j);
             float got = get3(&C.view, b, i, j);
-            if (isnan(got) || fabsf(got - (float)acc) > tol) {
+            if (!finite_close(got, (float)acc, tol)) {
               check_fail("g3_bias_mode3_512", got, (float)acc, b, i, j);
               ++errs;
             }
@@ -7549,7 +7631,7 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
         for (uint32_t j = 0; j < N; j += 7) {
           float got = get3(&C, k, i, j);
           float exp = (float)ref[((size_t)k * M + i) * N + j];
-          if (fabsf(got - exp) > 1e-3f)
+          if (!finite_close(got, exp, 1e-3f))
             ++ca->errors;
         }
 
@@ -7557,14 +7639,14 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
     mulMat3(&GvC, &GvA, &GvB);
     for (uint32_t b_i = 0; b_i < GB; b_i += 3u)
       for (uint32_t j = 0; j < GM; j += 7u)
-        if (fabsf(get3(&GvC, b_i, 0u, j) -
-                  (float)ref_rg[(size_t)b_i * GM + j]) > 1e-3f)
+        if (!finite_close(get3(&GvC, b_i, 0u, j),
+                          (float)ref_rg[(size_t)b_i * GM + j], 1e-3f))
           ++ca->errors;
     mulMat3(&CgvC, &CgvA, &CgvB);
     for (uint32_t b_i = 0; b_i < GB; b_i += 3u)
       for (uint32_t i = 0; i < GM; i += 7u)
-        if (fabsf(get3(&CgvC, b_i, i, 0u) -
-                  (float)ref_cg[(size_t)b_i * GM + i]) > 1e-3f)
+        if (!finite_close(get3(&CgvC, b_i, i, 0u),
+                          (float)ref_cg[(size_t)b_i * GM + i], 1e-3f))
           ++ca->errors;
 
     // Concurrent P0-3: subtractMat3[InPlace] & mulElemMat3[InPlace] (>512K).
@@ -7575,7 +7657,7 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
         for (uint32_t j = 0; j < CN; j += 53u) {
           float exp = (get3(&CpSrc, k, i, j) - get3(&EwB, k, i, j)) -
                       get3(&EwB, k, i, j);
-          if (fabsf(get3(&EwC, k, i, j) - exp) > 1e-5f)
+          if (!finite_close(get3(&EwC, k, i, j), exp, 1e-5f))
             ++ca->errors;
         }
     mulElemMat3(&EwC, &CpSrc, &EwB);
@@ -7585,7 +7667,7 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
         for (uint32_t j = 0; j < CN; j += 53u) {
           float exp = (get3(&CpSrc, k, i, j) * get3(&EwB, k, i, j)) *
                       get3(&EwB, k, i, j);
-          if (fabsf(get3(&EwC, k, i, j) - exp) > 1e-4f)
+          if (!finite_close(get3(&EwC, k, i, j), exp, 1e-4f))
             ++ca->errors;
         }
 
@@ -7613,7 +7695,7 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
       for (uint32_t i = 0; i < CM; i += 51u)
         for (uint32_t j = 0; j < CN; j += 53u) {
           float exp = (get3(&CpSrc, k, i, j) + bc_row[j]) + bc_col[i];
-          if (fabsf(get3(&EwC, k, i, j) - exp) > 1e-5f)
+          if (!finite_close(get3(&EwC, k, i, j), exp, 1e-5f))
             ++ca->errors;
         }
     mapBlock2Mat3Parallel(&Z, &W, &WRow, concurrent3_block2_fn, NULL);
@@ -7630,7 +7712,7 @@ static TEST_THREAD_RET concurrent3_worker(void *arg) {
         for (uint32_t j = 0; j < N; j += 7u) {
           float got = get3(&C, k, i, j);
           float exp = (float)ref_bias[((size_t)k * M + i) * N + j];
-          if (fabsf(got - exp) > 1e-3f)
+          if (!finite_close(got, exp, 1e-3f))
             ++ca->errors;
         }
   }
@@ -7678,12 +7760,14 @@ int main(void) {
 
   // 1. Views & axis permutations
   test_views();
+  test_empty_slices();
 
   // 2. fillMat3, initMat3, initMat3Parallel
   test_init_fill3(&rng);
 
   // 3. subMat3, copyMat3, copySubMat3
   test_copy_sub3(&rng);
+  test_copy_sub3_null_data_guards();
 
   // 4. mapMat3, mapMat3Parallel
   test_map3(&rng);

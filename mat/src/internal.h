@@ -1,9 +1,22 @@
 #ifndef MAT2_INTERNAL_H
 #define MAT2_INTERNAL_H
 
+#include "utils.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+
+// Mat3 can delegate overlapping slices up to this size to copyMat2 without
+// risking an allocation failure after earlier batches have been written.
+#define MAT_COPY_STACK_FLOATS 1024u
+
+// Internal copy entry points for allocation-failure tests and allocator
+// propagation. The allocator must return storage compatible with free() or
+// NULL.
+void mat2CopyWithAllocator(Mat2 *dst, const Mat2 *src,
+                           void *(*allocate)(size_t));
+void mat3CopyWithAllocator(Mat3 *dst, const Mat3 *src,
+                           void *(*allocate)(size_t));
 
 // Architecture feature detection for hand-written SIMD microkernels.
 #if defined(__aarch64__) || defined(_M_ARM64)

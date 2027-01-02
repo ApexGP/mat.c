@@ -1,5 +1,6 @@
 #include "elementwise.h"
 #include "mul.h"
+#include "numeric_check.h"
 #include "reduce.h"
 #include "rng.h"
 #include "utils.h"
@@ -200,7 +201,7 @@ static void verify_gemm_case(const char *name, uint32_t M, uint32_t N,
     for (uint32_t j = 0; j < N && local_err < 3; ++j) {
       float got = get_elem(&C, i, j);
       float exp = (float)ref[(size_t)i * N + j];
-      if (isnan(got) || fabsf(got - exp) > tol) {
+      if (!finite_close(got, exp, tol)) {
         check_fail(name, got, exp, i, j);
         ++local_err;
       }
@@ -245,7 +246,7 @@ static void test_elementwise(Rng *rng) {
     for (uint32_t i = 0; i < M; ++i) {
       for (uint32_t j = 0; j < N; ++j) {
         float exp = get_elem(&A, i, j) + get_elem(&B, i, j);
-        if (fabsf(get_elem(&C, i, j) - exp) > 1e-6f) {
+        if (!finite_close(get_elem(&C, i, j), exp, 1e-6f)) {
           check_fail("addMat2", get_elem(&C, i, j), exp, i, j);
           goto next_dim;
         }
@@ -258,7 +259,7 @@ static void test_elementwise(Rng *rng) {
     for (uint32_t i = 0; i < M; ++i) {
       for (uint32_t j = 0; j < N; ++j) {
         float exp = a_copy[(size_t)i * stride + j] + get_elem(&B, i, j);
-        if (fabsf(get_elem(&A, i, j) - exp) > 1e-6f) {
+        if (!finite_close(get_elem(&A, i, j), exp, 1e-6f)) {
           check_fail("addMat2InPlace", get_elem(&A, i, j), exp, i, j);
           free(a_copy);
           goto next_dim;
@@ -272,7 +273,7 @@ static void test_elementwise(Rng *rng) {
       for (uint32_t j = 0; j < N; ++j) {
         float exp =
             a_copy[(size_t)i * stride + j] + (-1.75f) * get_elem(&B, i, j);
-        if (fabsf(get_elem(&A, i, j) - exp) > 1e-5f) {
+        if (!finite_close(get_elem(&A, i, j), exp, 1e-5f)) {
           check_fail("axpyMat2", get_elem(&A, i, j), exp, i, j);
           free(a_copy);
           goto next_dim;
@@ -289,7 +290,7 @@ static void test_elementwise(Rng *rng) {
       for (uint32_t i = 0; i < CT.rows; ++i) {
         for (uint32_t j = 0; j < CT.cols; ++j) {
           float exp = get_elem(&AT, i, j) + get_elem(&BT, i, j);
-          if (fabsf(get_elem(&CT, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get_elem(&CT, i, j), exp, 1e-6f)) {
             check_fail("addMat2_trans", get_elem(&CT, i, j), exp, i, j);
             goto next_dim;
           }
@@ -2288,7 +2289,7 @@ static void test_map2(Rng *rng) {
       mapMat2(&D, &S, map_seq_order, &mc);
 
       if (mc.order_errors != 0 || mc.count != R * C ||
-          fabs(mc.sum - exp_sum) > 1e-12) {
+          !finite_close(mc.sum, exp_sum, 1e-12)) {
         fprintf(stderr,
                 "FAIL [map2_order k=%d]: errs=%d cnt=%u exp=%u sum=%.9g "
                 "exp_sum=%.9g\n",
@@ -2351,7 +2352,7 @@ static void test_map2(Rng *rng) {
     MapOrderCtx mc = {seq_exp, 0u, AR * AC, 0.0, 0};
     mapMat2(&D, &S, map_seq_order, &mc);
     if (mc.order_errors != 0 || mc.count != AR * AC ||
-        fabs(mc.sum - exp_sum) > 1e-12) {
+        !finite_close(mc.sum, exp_sum, 1e-12)) {
       fprintf(stderr, "FAIL [map2_order_arb]: errs=%d cnt=%u\n",
               mc.order_errors, mc.count);
       ++g_failures;
@@ -2609,7 +2610,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float got = get_elem(&subC, i, j);
         float exp = (float)ref[(size_t)i * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol_mul) {
+        if (!finite_close(got, exp, tol_mul)) {
           check_fail("sub2_mul", got, exp, i, j);
           ++errs;
         }
@@ -2625,7 +2626,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float got = get_elem(&subC, i, j);
         float exp = (float)ref[(size_t)i * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+        if (!finite_close(got, exp, tol_gemm)) {
           check_fail("sub2_gemm", got, exp, i, j);
           ++errs;
         }
@@ -2646,7 +2647,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float got = get_elem(&subC, i, j);
         float exp = (float)ref[(size_t)i * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+        if (!finite_close(got, exp, tol_gemm)) {
           check_fail("sub2_gemm_inplace", got, exp, i, j);
           ++errs;
         }
@@ -2664,7 +2665,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float exp = get_elem(&subD, i, j) + get_elem(&subD, i, j);
         float got = get_elem(&subC, i, j);
-        if (fabsf(got - exp) > 1e-6f) {
+        if (!finite_close(got, exp, 1e-6f)) {
           check_fail("sub2_add", got, exp, i, j);
           ++errs;
         }
@@ -2679,7 +2680,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float exp = 3.0f * get_elem(&subD, i, j);
         float got = get_elem(&subC, i, j);
-        if (fabsf(got - exp) > 1e-5f) {
+        if (!finite_close(got, exp, 1e-5f)) {
           check_fail("sub2_add_inplace", got, exp, i, j);
           ++errs;
         }
@@ -2694,7 +2695,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float exp = 2.75f * get_elem(&subD, i, j);
         float got = get_elem(&subC, i, j);
-        if (fabsf(got - exp) > 1e-5f) {
+        if (!finite_close(got, exp, 1e-5f)) {
           check_fail("sub2_axpy", got, exp, i, j);
           ++errs;
         }
@@ -2774,7 +2775,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float got = get_elem(&subC, i, j);
         float exp = (float)ref[(size_t)i * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol_mul) {
+        if (!finite_close(got, exp, tol_mul)) {
           check_fail("sub2_chain_mul_AT", got, exp, i, j);
           ++errs;
         }
@@ -2859,7 +2860,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float got = get_elem(&subCT, i, j);
         float exp = (float)ref[(size_t)i * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol_mul) {
+        if (!finite_close(got, exp, tol_mul)) {
           check_fail("sub2_chain_mul_subCT", got, exp, i, j);
           ++errs;
         }
@@ -2875,7 +2876,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float got = get_elem(&subCT, i, j);
         float exp = (float)ref[(size_t)i * N + j];
-        if (isnan(got) || fabsf(got - exp) > tol_gemm) {
+        if (!finite_close(got, exp, tol_gemm)) {
           check_fail("sub2_chain_gemm_subCT", got, exp, i, j);
           ++errs;
         }
@@ -2892,7 +2893,7 @@ static void test_submat2_composition(Rng *rng) {
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float exp = 2.75f * get_elem(&subD, i, j);
         float got = get_elem(&subCT, i, j);
-        if (fabsf(got - exp) > 1e-5f) {
+        if (!finite_close(got, exp, 1e-5f)) {
           check_fail("sub2_chain_ew_subCT", got, exp, i, j);
           ++errs;
         }
@@ -3165,7 +3166,7 @@ static void verify_gemm_precision_case(
         double tol = (double)(K + 4u) * (double)FLT_EPSILON *
                          abs_bound[(size_t)i * N + j] +
                      4.0 * (double)FLT_MIN;
-        if (isnan(got) || isinf(got) || fabs((double)got - ref_v) > tol) {
+        if (!finite_close((double)got, ref_v, tol)) {
           check_fail_tol(name, got, ref_v, tol, i, j);
           ++local_err;
         }
@@ -3264,7 +3265,7 @@ static void verify_gemm_1024_sampled(const char *name, int use_fused_d,
     double tol = (double)(N + 4u) * (double)FLT_EPSILON * abs_bound +
                  4.0 * (double)FLT_MIN;
     float got = get_elem(&C, i, j);
-    if (isnan(got) || isinf(got) || fabs((double)got - ref) > tol) {
+    if (!finite_close((double)got, ref, tol)) {
       check_fail_tol(name, got, ref, tol, i, j);
       ++local_err;
     }
@@ -3400,7 +3401,7 @@ static void verify_gemm_large_sampled(const char *name, uint32_t M, uint32_t N,
     double tol = (double)(K + 4u) * (double)FLT_EPSILON * abs_bound +
                  4.0 * (double)FLT_MIN;
     float got = get_elem(&C, i, j);
-    if (isnan(got) || isinf(got) || fabs((double)got - ref) > tol) {
+    if (!finite_close((double)got, ref, tol)) {
       check_fail_tol(name, got, ref, tol, i, j);
       ++local_err;
     }
@@ -3479,7 +3480,7 @@ static void verify_gemm_tight_case(const char *name, uint32_t M, uint32_t N,
       double tol = (double)(K + 4u) * (double)FLT_EPSILON *
                        abs_bound[(size_t)i * N + j] +
                    4.0 * (double)FLT_MIN;
-      if (isnan(got) || isinf(got) || fabs((double)got - ref_v) > tol) {
+      if (!finite_close((double)got, ref_v, tol)) {
         check_fail_tol(name, got, ref_v, tol, i, j);
         ++local_err;
       }
@@ -4761,7 +4762,7 @@ static void test_sub_mul_elem2(Rng *rng) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_elem(&A0, i, j) - get_elem(&B, i, j);
           float got = get_elem(&C, i, j);
-          if (isnan(got) || fabsf(got - exp) > 1e-6f) {
+          if (!finite_close(got, exp, 1e-6f)) {
             check_fail("subtractMat2", got, exp, i, j);
             i = M;
             break;
@@ -4775,7 +4776,7 @@ static void test_sub_mul_elem2(Rng *rng) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_elem(&A0, i, j) * get_elem(&B, i, j);
           float got = get_elem(&C, i, j);
-          if (isnan(got) || fabsf(got - exp) > 1e-6f) {
+          if (!finite_close(got, exp, 1e-6f)) {
             check_fail("mulElemMat2", got, exp, i, j);
             i = M;
             break;
@@ -4790,7 +4791,7 @@ static void test_sub_mul_elem2(Rng *rng) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_elem(&A0, i, j) - get_elem(&B, i, j);
           float got = get_elem(&A, i, j);
-          if (isnan(got) || fabsf(got - exp) > 1e-6f) {
+          if (!finite_close(got, exp, 1e-6f)) {
             check_fail("subtractMat2InPlace", got, exp, i, j);
             i = M;
             break;
@@ -4806,7 +4807,7 @@ static void test_sub_mul_elem2(Rng *rng) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_elem(&A0, i, j) * get_elem(&B, i, j);
           float got = get_elem(&A, i, j);
-          if (isnan(got) || fabsf(got - exp) > 1e-6f) {
+          if (!finite_close(got, exp, 1e-6f)) {
             check_fail("mulElemMat2InPlace", got, exp, i, j);
             i = M;
             break;
@@ -4851,7 +4852,7 @@ static void test_sub_mul_elem2(Rng *rng) {
       for (uint32_t i = 0; i < M; ++i)
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_elem(&A0, i, j) - get_elem(&B, i, j);
-          if (fabsf(get_elem(&C, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get_elem(&C, i, j), exp, 1e-6f)) {
             check_fail("sub2_arb", get_elem(&C, i, j), exp, i, j);
             i = M;
             break;
@@ -4867,7 +4868,7 @@ static void test_sub_mul_elem2(Rng *rng) {
       for (uint32_t i = 0; i < M; ++i)
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_elem(&A0, i, j) * get_elem(&B, i, j);
-          if (fabsf(get_elem(&C, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get_elem(&C, i, j), exp, 1e-6f)) {
             check_fail("mul2_arb", get_elem(&C, i, j), exp, i, j);
             i = M;
             break;
@@ -4883,7 +4884,7 @@ static void test_sub_mul_elem2(Rng *rng) {
       for (uint32_t i = 0; i < M; ++i)
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_elem(&A0, i, j) - get_elem(&B, i, j);
-          if (fabsf(get_elem(&A, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get_elem(&A, i, j), exp, 1e-6f)) {
             check_fail("sub2_ip_arb", get_elem(&A, i, j), exp, i, j);
             i = M;
             break;
@@ -4900,7 +4901,7 @@ static void test_sub_mul_elem2(Rng *rng) {
       for (uint32_t i = 0; i < M; ++i)
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_elem(&A0, i, j) * get_elem(&B, i, j);
-          if (fabsf(get_elem(&A, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get_elem(&A, i, j), exp, 1e-6f)) {
             check_fail("mul2_ip_arb", get_elem(&A, i, j), exp, i, j);
             i = M;
             break;
@@ -4978,7 +4979,7 @@ static void verify_gemm2_arb_and_nan_dc(const char *tag, uint32_t M, uint32_t N,
     for (uint32_t j = 0; j < N; ++j) {
       float got = get_elem(&C, i, j);
       float exp = (float)ref[(size_t)i * N + j];
-      if (isnan(got) || fabsf(got - exp) > tol) {
+      if (!finite_close(got, exp, tol)) {
         check_fail(tag, got, exp, i, j);
         i = M;
         break;
@@ -4999,7 +5000,7 @@ static void verify_gemm2_arb_and_nan_dc(const char *tag, uint32_t M, uint32_t N,
     for (uint32_t j = 0; j < N; ++j) {
       float got = get_elem(&C, i, j);
       float exp = (float)ref[(size_t)i * N + j];
-      if (isnan(got) || fabsf(got - exp) > tol) {
+      if (!finite_close(got, exp, tol)) {
         check_fail(tag, got, exp, i, j);
         i = M;
         break;
@@ -5021,7 +5022,7 @@ static void verify_gemm2_arb_and_nan_dc(const char *tag, uint32_t M, uint32_t N,
     for (uint32_t j = 0; j < N; ++j) {
       float got = get_elem(&C, i, j);
       float exp = (float)ref[(size_t)i * N + j];
-      if (isnan(got) || fabsf(got - exp) > tol) {
+      if (!finite_close(got, exp, tol)) {
         check_fail(tag, got, exp, i, j);
         i = M;
         break;
@@ -5123,7 +5124,7 @@ static void run_row_gemv_combos(const char *tag, const Mat2 *A, const Mat2 *B,
         }
         float got = get_elem(C, 0u, j);
         float exp = (float)acc;
-        if (isnan(got) || fabsf(got - exp) > tol) {
+        if (!finite_close(got, exp, tol)) {
           check_fail(tag, got, exp, (uint32_t)(ai * 8 + ci), j);
           ++errs;
         }
@@ -5181,7 +5182,7 @@ static void run_col_gemv_combos(const char *tag, const Mat2 *A, const Mat2 *B,
         }
         float got = get_elem(C, i, 0u);
         float exp = (float)acc;
-        if (isnan(got) || fabsf(got - exp) > tol) {
+        if (!finite_close(got, exp, tol)) {
           check_fail(tag, got, exp, i, (uint32_t)(ai * 7 + ci));
           ++errs;
         }
@@ -6607,7 +6608,7 @@ static void check_ew2_bcast_matrix(const char *tag, uint32_t M, uint32_t N,
       for (uint32_t i = 0; i < M; ++i) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_bcast2(A, i, j) + get_bcast2(B, i, j);
-          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get_elem(&C.view, i, j), exp, 1e-6f)) {
             check_fail(tag, get_elem(&C.view, i, j), exp, i, j);
             goto fail_early;
           }
@@ -6618,7 +6619,7 @@ static void check_ew2_bcast_matrix(const char *tag, uint32_t M, uint32_t N,
       for (uint32_t i = 0; i < M; ++i) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_bcast2(A, i, j) - get_bcast2(B, i, j);
-          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get_elem(&C.view, i, j), exp, 1e-6f)) {
             check_fail(tag, get_elem(&C.view, i, j), exp, i, j);
             goto fail_early;
           }
@@ -6629,7 +6630,7 @@ static void check_ew2_bcast_matrix(const char *tag, uint32_t M, uint32_t N,
       for (uint32_t i = 0; i < M; ++i) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = get_bcast2(A, i, j) * get_bcast2(B, i, j);
-          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-5f) {
+          if (!finite_close(get_elem(&C.view, i, j), exp, 1e-5f)) {
             check_fail(tag, get_elem(&C.view, i, j), exp, i, j);
             goto fail_early;
           }
@@ -6654,7 +6655,7 @@ static void check_ew2_bcast_matrix(const char *tag, uint32_t M, uint32_t N,
       for (uint32_t i = 0; i < M; ++i) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = snap[(size_t)i * N + j] + get_bcast2(B, i, j);
-          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get_elem(&C.view, i, j), exp, 1e-6f)) {
             check_fail("ew2_bcast_add_ip", get_elem(&C.view, i, j), exp, i, j);
             break;
           }
@@ -6666,7 +6667,7 @@ static void check_ew2_bcast_matrix(const char *tag, uint32_t M, uint32_t N,
       for (uint32_t i = 0; i < M; ++i) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = snap[(size_t)i * N + j] - get_bcast2(B, i, j);
-          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+          if (!finite_close(get_elem(&C.view, i, j), exp, 1e-6f)) {
             check_fail("ew2_bcast_sub_ip", get_elem(&C.view, i, j), exp, i, j);
             break;
           }
@@ -6678,7 +6679,7 @@ static void check_ew2_bcast_matrix(const char *tag, uint32_t M, uint32_t N,
       for (uint32_t i = 0; i < M; ++i) {
         for (uint32_t j = 0; j < N; ++j) {
           float exp = snap[(size_t)i * N + j] * get_bcast2(B, i, j);
-          if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-5f) {
+          if (!finite_close(get_elem(&C.view, i, j), exp, 1e-5f)) {
             check_fail("ew2_bcast_mul_ip", get_elem(&C.view, i, j), exp, i, j);
             break;
           }
@@ -6692,7 +6693,7 @@ static void check_ew2_bcast_matrix(const char *tag, uint32_t M, uint32_t N,
           for (uint32_t j = 0; j < N; ++j) {
             float exp =
                 snap[(size_t)i * N + j] + alphas[ai] * get_bcast2(B, i, j);
-            if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-5f) {
+            if (!finite_close(get_elem(&C.view, i, j), exp, 1e-5f)) {
               check_fail("ew2_bcast_axpy", get_elem(&C.view, i, j), exp, i, j);
               break;
             }
@@ -6791,7 +6792,7 @@ static void test_ew2_broadcast(Rng *rng) {
     for (uint32_t i = 0; i < M; ++i)
       for (uint32_t j = 0; j < N; ++j) {
         float exp = get_elem(&RowStrided, 0u, j) - get_elem(&ColStrided, i, 0u);
-        if (fabsf(get_elem(&C, i, j) - exp) > 1e-6f)
+        if (!finite_close(get_elem(&C, i, j), exp, 1e-6f))
           check_fail("ew2_bcast_trans_1N_M1", get_elem(&C, i, j), exp, i, j);
       }
     nt2_check_guards("ew2_bcast_trans_guard", c_raw + 16u, (size_t)M * (N + 4u),
@@ -7466,7 +7467,7 @@ static void test_map_block2(Rng *rng) {
             for (uint32_t j = 0; j < N; ++j) {
               float exp = expf(get_bcast2(&A[sa].view, i, j) -
                                get_bcast2(&B[sb].view, i, j));
-              if (fabsf(get_elem(&C.view, i, j) - exp) > 1e-6f) {
+              if (!finite_close(get_elem(&C.view, i, j), exp, 1e-6f)) {
                 check_fail("mb2_bcast16_softmax", get_elem(&C.view, i, j), exp,
                            i, j);
                 goto odd_done;
@@ -7726,7 +7727,7 @@ static void verify_gemm2_bias_case(const char *tag, uint32_t M, uint32_t N,
     for (uint32_t j = 0; j < N && errs < 3; ++j) {
       float got = get_elem(&C.view, i, j);
       float exp = (float)ref[(size_t)i * N + j];
-      if (isnan(got) || fabsf(got - exp) > tol) {
+      if (!finite_close(got, exp, tol)) {
         check_fail(tag, got, exp, i, j);
         ++errs;
       }
@@ -7755,7 +7756,7 @@ static void verify_gemm2_bias_case(const char *tag, uint32_t M, uint32_t N,
       for (uint32_t j = 0; j < N && errs < 3; ++j) {
         float st = get_elem(&C.view, i, j);
         float mt = mt_snap[(size_t)i * N + j];
-        if (isnan(st) || fabsf(mt - st) > tol) {
+        if (!finite_close(mt, st, tol)) {
           check_fail(tag, mt, st, i, j);
           ++errs;
         }
@@ -7882,7 +7883,7 @@ static void test_gemm2_bias_and_skinny(Rng *rng) {
     ref_gemm2_bias(ref, &A, &B, 1.5f, &D, -0.75f, M, 1u, K);
     gemmMat2(&C, &A, &B, 1.5f, &D, -0.75f);
     for (uint32_t i = 0; i < M; ++i)
-      if (fabsf(get_elem(&C, i, 0u) - (float)ref[i]) > 1e-4f)
+      if (!finite_close(get_elem(&C, i, 0u), (float)ref[i], 1e-4f))
         check_fail("gemm2_bias_cgemv_dblstr", get_elem(&C, i, 0u),
                    (float)ref[i], i, 0u);
     nt2_check_guards("gemm2_bias_cgemv_dblstr_g", cb + 16u, (size_t)M * 3u, 16u,
@@ -8167,7 +8168,7 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
       for (uint32_t j = 0; j < N; j += 11) {
         float got = get_elem(&C, i, j);
         float exp = (float)ref[(size_t)i * N + j];
-        if (fabsf(got - exp) > 1e-3f)
+        if (!finite_close(got, exp, 1e-3f))
           ++ca->errors;
       }
     }
@@ -8175,25 +8176,25 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
     // Concurrent P0-2: Row-GEMV (G1 & G2), Col-GEMV, Tiny GEMM.
     gemmMat2(&GV_C, &GV_A, &GV_B_RM, -1.25f, &GV_D, 0.5f);
     for (uint32_t j = 0; j < GN; j += 19u) {
-      if (fabsf(gv_c[j] - (float)ref_rg_rm[j]) > 5e-3f)
+      if (!finite_close(gv_c[j], (float)ref_rg_rm[j], 5e-3f))
         ++ca->errors;
     }
     gemmMat2(&GV_C, &GV_A, &GV_B_CM, -1.25f, &GV_D, 0.5f);
     for (uint32_t j = 0; j < GN; j += 19u) {
-      if (fabsf(gv_c[j] - (float)ref_rg_cm[j]) > 5e-3f)
+      if (!finite_close(gv_c[j], (float)ref_rg_cm[j], 5e-3f))
         ++ca->errors;
     }
     // Col-GEMV: CGV_A is identical to GV_B_CM^T, so CGV_A * CGV_B == ref_rg_cm.
     gemmMat2(&CGV_C, &CGV_A, &CGV_B, -1.25f, &CGV_D, 0.5f);
     for (uint32_t i = 0; i < GN; i += 19u) {
-      if (fabsf(gv_c[i] - (float)ref_rg_cm[i]) > 5e-3f)
+      if (!finite_close(gv_c[i], (float)ref_rg_cm[i], 5e-3f))
         ++ca->errors;
     }
     gemmMat2(&TC, &TA, &TB, 1.25f, &TD, -0.75f);
     for (uint32_t i = 0; i < TM; ++i) {
       for (uint32_t j = 0; j < TN; ++j) {
-        if (fabsf(get_elem(&TC, i, j) - (float)ref_tiny[(size_t)i * TN + j]) >
-            1e-3f)
+        if (!finite_close(get_elem(&TC, i, j),
+                          (float)ref_tiny[(size_t)i * TN + j], 1e-3f))
           ++ca->errors;
       }
     }
@@ -8205,7 +8206,7 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
       for (uint32_t j = 0; j < CN; j += 53u) {
         float exp = (get_elem(&CP_S, i, j) - get_elem(&EW_B, i, j)) -
                     get_elem(&EW_B, i, j);
-        if (fabsf(get_elem(&EW_C, i, j) - exp) > 1e-5f)
+        if (!finite_close(get_elem(&EW_C, i, j), exp, 1e-5f))
           ++ca->errors;
       }
     }
@@ -8215,7 +8216,7 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
       for (uint32_t j = 0; j < CN; j += 53u) {
         float exp = (get_elem(&CP_S, i, j) * get_elem(&EW_B, i, j)) *
                     get_elem(&EW_B, i, j);
-        if (fabsf(get_elem(&EW_C, i, j) - exp) > 1e-4f)
+        if (!finite_close(get_elem(&EW_C, i, j), exp, 1e-4f))
           ++ca->errors;
       }
     }
@@ -8248,7 +8249,7 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
     for (uint32_t i = 0; i < CM; i += 37u) {
       for (uint32_t j = 0; j < CN; j += 53u) {
         float exp = (get_elem(&CP_S, i, j) + bc_row[j]) + bc_col[i];
-        if (fabsf(get_elem(&EW_C, i, j) - exp) > 1e-5f)
+        if (!finite_close(get_elem(&EW_C, i, j), exp, 1e-5f))
           ++ca->errors;
       }
     }
@@ -8263,16 +8264,16 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
     gemmMat2(&C, &A, &B, 1.25f, &D_BIAS, 0.75f);
     for (uint32_t i = 0; i < N; i += 11u) {
       for (uint32_t j = 0; j < N; j += 13u) {
-        if (fabsf(get_elem(&C, i, j) - (float)ref_bias[(size_t)i * N + j]) >
-            1e-3f)
+        if (!finite_close(get_elem(&C, i, j),
+                          (float)ref_bias[(size_t)i * N + j], 1e-3f))
           ++ca->errors;
       }
     }
     gemmMat2(&SK_C, &SK_A, &SK_B, 1.5f, &SK_D, -0.5f);
     for (uint32_t i = 0; i < SKM; ++i) {
       for (uint32_t j = 0; j < SKN; j += 17u) {
-        if (fabsf(get_elem(&SK_C, i, j) - (float)ref_sk[(size_t)i * SKN + j]) >
-            2e-3f)
+        if (!finite_close(get_elem(&SK_C, i, j),
+                          (float)ref_sk[(size_t)i * SKN + j], 2e-3f))
           ++ca->errors;
       }
     }
@@ -8328,7 +8329,67 @@ static TEST_THREAD_RET concurrent_worker(void *arg) {
   TEST_THREAD_RETURN;
 }
 
+static void test_copy_sub_null_data_guards(void) {
+  // Empty view with NULL data must not compute NULL + offset in printMat2.
+  Mat2 empty_cols = {2, 0, 1, 1, NULL};
+  printMat2(&empty_cols);
+
+  // Empty sub-view on NULL data must preserve NULL without pointer addition.
+  Mat2 empty_sub = subMat2(&empty_cols, 1, 0, 1, 0);
+  if (empty_sub.rows != 1u || empty_sub.cols != 0u || empty_sub.data != NULL) {
+    fprintf(stderr, "FAIL [subMat2_empty_null]: unexpected view\n");
+    ++g_failures;
+  }
+
+#ifdef NDEBUG
+  // Release defensive guards must reject non-empty data == NULL without UB.
+  Mat2 bad = {2, 1, 1, 1, NULL};
+  Mat2 sub1 = subMat2(&bad, 1, 0, 1, 1);
+  if (sub1.rows != 0u || sub1.cols != 0u || sub1.data != NULL) {
+    fprintf(stderr, "FAIL [subMat2_null_data_off]: got (%u,%u,%p)\n", sub1.rows,
+            sub1.cols, (void *)sub1.data);
+    ++g_failures;
+  }
+  Mat2 sub0 = subMat2(&bad, 0, 0, 1, 1);
+  if (sub0.rows != 0u || sub0.cols != 0u || sub0.data != NULL) {
+    fprintf(stderr, "FAIL [subMat2_null_data_zero]: got (%u,%u,%p)\n",
+            sub0.rows, sub0.cols, (void *)sub0.data);
+    ++g_failures;
+  }
+
+  float valid_buf[2] = {11.5f, 22.5f};
+  Mat2 valid = {2, 1, 1, 1, valid_buf};
+
+  // src->data == NULL to valid dst (must leave dst untouched, no NULL+offset).
+  copySubMat2(&valid, 0, 0, &bad, 1, 0, 1, 1);
+  copySubMat2(&valid, 1, 0, &bad, 1, 0, 1, 1);
+  if (!float_bits_eq(valid_buf[0], 11.5f) ||
+      !float_bits_eq(valid_buf[1], 22.5f)) {
+    fprintf(stderr, "FAIL [copySubMat2_null_src]: dst modified\n");
+    ++g_failures;
+  }
+
+  // valid src to dst->data == NULL (must no-op without NULL+offset or write).
+  copySubMat2(&bad, 1, 0, &valid, 0, 0, 1, 1);
+  copySubMat2(&bad, 1, 0, &valid, 1, 0, 1, 1);
+  if (!float_bits_eq(valid_buf[0], 11.5f) ||
+      !float_bits_eq(valid_buf[1], 22.5f)) {
+    fprintf(stderr, "FAIL [copySubMat2_null_dst]: src modified\n");
+    ++g_failures;
+  }
+#endif
+}
+
 int main(void) {
+  if (finite_close(NAN, 1.0, 1e-3) || finite_close(1.0, NAN, 1e-3) ||
+      finite_close(INFINITY, 1.0, 1e-3) ||
+      finite_close(INFINITY, INFINITY, 1e-3) || finite_close(1.0, 1.0, NAN) ||
+      finite_close(1.0, 1.0, INFINITY) || finite_close(1.0, 1.5, 0.25) ||
+      !finite_close(1.0, 1.25, 0.25)) {
+    fprintf(stderr, "FAIL [finite_close]: non-finite or boundary check\n");
+    return 1;
+  }
+
   Rng rng;
   rng_seed(&rng, 42);
 
@@ -8376,6 +8437,7 @@ int main(void) {
   test_sub_mul_elem2(&rng);
   test_init_fill2(&rng);
   test_copy_sub2(&rng);
+  test_copy_sub_null_data_guards();
   test_map2(&rng);
   test_submat2_composition(&rng);
   test_gemm_tight_boundaries(&rng);
@@ -8428,7 +8490,7 @@ int main(void) {
     gemmMat2(&C, &A, &B, 1.25f, &D, -0.5f);
     for (uint32_t i = 0; i < M; ++i)
       for (uint32_t j = 0; j < N; ++j)
-        if (fabsf(get_elem(&C, i, j) - ref[(size_t)i * N + j]) > 1e-4f)
+        if (!finite_close(get_elem(&C, i, j), ref[(size_t)i * N + j], 1e-4f))
           check_fail("arbitrary_stride_gemm2_mt", get_elem(&C, i, j),
                      ref[(size_t)i * N + j], i, j);
     for (size_t idx = 0; idx < cap_c; ++idx)
@@ -8441,7 +8503,7 @@ int main(void) {
     axpyMat2(&C, -0.5f, &D);
     for (uint32_t i = 0; i < M; ++i)
       for (uint32_t j = 0; j < N; ++j)
-        if (fabsf(get_elem(&C, i, j) - 2.5f * get_elem(&D, i, j)) > 1e-5f)
+        if (!finite_close(get_elem(&C, i, j), 2.5f * get_elem(&D, i, j), 1e-5f))
           check_fail("arbitrary_stride_ew2", get_elem(&C, i, j),
                      2.5f * get_elem(&D, i, j), i, j);
     for (size_t idx = 0; idx < cap_c; ++idx)
@@ -8475,14 +8537,15 @@ int main(void) {
     axpyMat2(&EC, 0.5f, &ED);
     for (uint32_t i = 0; i < EM; ++i)
       for (uint32_t j = 0; j < EN; ++j)
-        if (fabsf(get_elem(&EC, i, j) - 2.5f * get_elem(&ED, i, j)) > 1e-5f)
+        if (!finite_close(get_elem(&EC, i, j), 2.5f * get_elem(&ED, i, j),
+                          1e-5f))
           check_fail("arbitrary_stride_ew2_mt", get_elem(&EC, i, j),
                      2.5f * get_elem(&ED, i, j), i, j);
     subtractMat2(&EC, &ED, &ED);
     subtractMat2InPlace(&EC, &ED);
     for (uint32_t i = 0; i < EM; ++i)
       for (uint32_t j = 0; j < EN; ++j)
-        if (fabsf(get_elem(&EC, i, j) - (-get_elem(&ED, i, j))) > 1e-5f)
+        if (!finite_close(get_elem(&EC, i, j), (-get_elem(&ED, i, j)), 1e-5f))
           check_fail("arbitrary_stride_sub2_mt", get_elem(&EC, i, j),
                      -get_elem(&ED, i, j), i, j);
     mulElemMat2(&EC, &ED, &ED);
@@ -8490,7 +8553,7 @@ int main(void) {
     for (uint32_t i = 0; i < EM; ++i)
       for (uint32_t j = 0; j < EN; ++j) {
         float d = get_elem(&ED, i, j);
-        if (fabsf(get_elem(&EC, i, j) - (d * d) * d) > 1e-5f)
+        if (!finite_close(get_elem(&EC, i, j), (d * d) * d, 1e-5f))
           check_fail("arbitrary_stride_mul2_mt", get_elem(&EC, i, j),
                      (d * d) * d, i, j);
       }

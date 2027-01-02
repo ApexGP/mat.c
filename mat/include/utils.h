@@ -29,7 +29,8 @@ Mat2 transposeMat2(const Mat2 *m);
 
 // Zero-copy sub-matrix view of `rows x cols` starting at `(row_off, col_off)`.
 // Requires row_off <= m->rows, rows <= m->rows - row_off, col_off <= m->cols,
-// and cols <= m->cols - col_off.
+// and cols <= m->cols - col_off. Non-empty views require non-NULL `m->data`
+// (guarded defensively under `-DNDEBUG`).
 Mat2 subMat2(const Mat2 *m, uint32_t row_off, uint32_t col_off, uint32_t rows,
              uint32_t cols);
 
@@ -45,7 +46,8 @@ void copyMat2(Mat2 *dst, const Mat2 *src);
 
 // Copy a `rows x cols` sub-matrix from `src` at `(src_row, src_col)` into
 // `dst` at `(dst_row, dst_col)`. Requires both sub-regions to lie within their
-// respective matrices (so copied sub-matrix size <= dst size).
+// respective matrices (so copied sub-matrix size <= dst size). Non-empty views
+// require non-NULL `data` (guarded defensively under `-DNDEBUG`).
 void copySubMat2(Mat2 *dst, uint32_t dst_row, uint32_t dst_col, const Mat2 *src,
                  uint32_t src_row, uint32_t src_col, uint32_t rows,
                  uint32_t cols);
@@ -88,6 +90,7 @@ typedef struct {
 void printMat3(const Mat3 *m);
 
 // Zero-copy 2-D slice at batch index `b` (0 <= b < m->batch).
+// Empty slices retain the original data pointer, which may be NULL.
 Mat2 sliceMat3(const Mat3 *m, uint32_t b);
 
 // Zero-copy transpose of the last two dimensions (rows <-> cols).
@@ -100,6 +103,8 @@ Mat3 permuteMat3(const Mat3 *m, uint32_t d0, uint32_t d1, uint32_t d2);
 
 // Zero-copy 3-D sub-view of `batch x rows x cols` starting at
 // `(batch_off, row_off, col_off)`. Requires all sub-ranges to stay in bounds.
+// Non-empty views require non-NULL `m->data` (guarded defensively under
+// `-DNDEBUG`).
 Mat3 subMat3(const Mat3 *m, uint32_t batch_off, uint32_t row_off,
              uint32_t col_off, uint32_t batch, uint32_t rows, uint32_t cols);
 
@@ -113,6 +118,8 @@ void copyMat3(Mat3 *dst, const Mat3 *src);
 // Copy a `batch x rows x cols` sub-tensor from `src` at
 // `(src_batch, src_row, src_col)` into `dst` at
 // `(dst_batch, dst_row, dst_col)`. Requires both sub-regions to lie in bounds.
+// Non-empty views require non-NULL `data` (guarded defensively under
+// `-DNDEBUG`).
 void copySubMat3(Mat3 *dst, uint32_t dst_batch, uint32_t dst_row,
                  uint32_t dst_col, const Mat3 *src, uint32_t src_batch,
                  uint32_t src_row, uint32_t src_col, uint32_t batch,

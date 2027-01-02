@@ -1,4 +1,5 @@
 #include "utils.h"
+#include "internal.h"
 #include "kernels/ew_kernel.h"
 #include "runtime/parallel.h"
 #include <assert.h>
@@ -8,10 +9,19 @@
 #include <string.h>
 
 void printMat2(const Mat2 *m) {
+  if (m == NULL)
+    return;
+  if (m->rows > 0u && m->cols > 0u) {
+    assert(m->data != NULL);
+    if (m->data == NULL)
+      return;
+  }
   for (uint32_t i = 0; i < m->rows; ++i) {
-    const float *row = m->data + (size_t)i * m->row_stride;
-    for (uint32_t j = 0; j < m->cols; ++j) {
-      printf(" %6.4f", row[(size_t)j * m->col_stride]);
+    if (m->cols > 0u) {
+      const float *row = m->data + (size_t)i * m->row_stride;
+      for (uint32_t j = 0; j < m->cols; ++j) {
+        printf(" %6.4f", row[(size_t)j * m->col_stride]);
+      }
     }
     printf("\n");
   }
@@ -43,10 +53,15 @@ Mat2 subMat2(const Mat2 *m, uint32_t row_off, uint32_t col_off, uint32_t rows,
     return empty;
   }
   float *data = m->data;
-  if (rows > 0 && cols > 0) {
+  if (rows > 0u && cols > 0u) {
+    assert(m->data != NULL);
+    if (m->data == NULL) {
+      Mat2 empty = {0, 0, 1, 1, NULL};
+      return empty;
+    }
     size_t offset =
         (size_t)row_off * m->row_stride + (size_t)col_off * m->col_stride;
-    if (offset > 0)
+    if (offset > 0u)
       data += offset;
   }
   Mat2 sub = {
@@ -234,6 +249,11 @@ static void copyMat2InPlaceSquareTranspose(float *p, uint32_t N, uint32_t rs,
 }
 
 void copyMat2(Mat2 *dst, const Mat2 *src) {
+  mat2CopyWithAllocator(dst, src, malloc);
+}
+
+void mat2CopyWithAllocator(Mat2 *dst, const Mat2 *src,
+                           void *(*allocate)(size_t)) {
   assert(dst != NULL && src != NULL);
   if (dst == NULL || src == NULL)
     return;
@@ -333,16 +353,17 @@ void copyMat2(Mat2 *dst, const Mat2 *src) {
 
   // Overlapping path 3: general complex overlap -> snapshot into temp buffer.
   const uint64_t total_elems = (uint64_t)M * (uint64_t)N;
-  float stack_tmp[1024];
+  float stack_tmp[MAT_COPY_STACK_FLOATS];
   float *tmp = stack_tmp;
   int heap_alloc = 0;
-  if (total_elems > 1024u) {
+  if (total_elems > MAT_COPY_STACK_FLOATS) {
     if (total_elems > (uint64_t)(SIZE_MAX / sizeof(float))) {
       assert(total_elems <= (uint64_t)(SIZE_MAX / sizeof(float)));
       return;
     }
-    tmp = (float *)malloc((size_t)total_elems * sizeof(float));
-    assert(tmp != NULL);
+    tmp = allocate != NULL
+              ? (float *)allocate((size_t)total_elems * sizeof(float))
+              : NULL;
     if (tmp == NULL)
       return;
     heap_alloc = 1;
@@ -378,6 +399,10 @@ void copySubMat2(Mat2 *dst, uint32_t dst_row, uint32_t dst_col, const Mat2 *src,
   }
   if (rows == 0 || cols == 0)
     return;
+  assert(dst->data != NULL && src->data != NULL);
+  if (dst->data == NULL || src->data == NULL) {
+    return;
+  }
   Mat2 s = subMat2(src, src_row, src_col, rows, cols);
   Mat2 d = subMat2(dst, dst_row, dst_col, rows, cols);
   copyMat2(&d, &s);

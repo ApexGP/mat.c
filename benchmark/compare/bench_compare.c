@@ -411,6 +411,11 @@ static int run_case(const BenchCase *bc, int show_bw, const BenchConfig *cfg,
   float max_abs = 0.0f;
   for (size_t i = 0; i < c_elems; ++i) {
     float diff = fabsf(c_mat[i] - c_ref[i]);
+    // An unordered comparison would otherwise silently skip NaN.
+    if (!isfinite(diff)) {
+      max_abs = diff;
+      break;
+    }
     if (diff > max_abs) {
       max_abs = diff;
     }
@@ -418,7 +423,7 @@ static int run_case(const BenchCase *bc, int show_bw, const BenchConfig *cfg,
   float tol = 1e-3f * (float)sqrt((double)K) + 1e-4f;
   if (!(max_abs <= tol)) {
     fprintf(stderr,
-            "FAIL correctness on %s (%s %ux%ux%u): max_abs=%.3e > tol=%.3e\n",
+            "FAIL correctness on %s (%s %ux%ux%u): max_abs=%.3e, tol=%.3e\n",
             bc->label, op_short_name(bc->op), M, N, K, (double)max_abs,
             (double)tol);
     status = 1;
@@ -760,6 +765,10 @@ int main(int argc, char **argv) {
             failures);
     return 1;
   }
+#if HAVE_REF_BACKEND
   printf("\nAll cases verified cleanly.\n");
+#else
+  printf("\nTiming only. Correctness checks skipped (no reference backend).\n");
+#endif
   return 0;
 }

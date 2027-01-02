@@ -1,4 +1,5 @@
 #include "utils.h"
+#include "internal.h"
 #include "kernels/ew_kernel.h"
 #include "runtime/parallel.h"
 #include <assert.h>
@@ -8,6 +9,13 @@
 #include <string.h>
 
 void printMat3(const Mat3 *m) {
+  if (m == NULL)
+    return;
+  if (m->batch > 0u && m->rows > 0u && m->cols > 0u) {
+    assert(m->data != NULL);
+    if (m->data == NULL)
+      return;
+  }
   for (uint32_t b = 0; b < m->batch; ++b) {
     printf("[batch %u]\n", b);
     Mat2 slice = sliceMat3(m, b);
@@ -22,8 +30,13 @@ Mat2 sliceMat3(const Mat3 *m, uint32_t b) {
       .cols = m->cols,
       .row_stride = m->row_stride,
       .col_stride = m->col_stride,
-      .data = m->data + (size_t)b * m->batch_stride,
+      .data = m->data,
   };
+  // Empty views (and NULL-backed views under -DNDEBUG) must not perform
+  // pointer arithmetic, including NULL + 0 (Clang UBSan pointer-overflow).
+  if (s.data != NULL && s.rows > 0u && s.cols > 0u && b > 0u) {
+    s.data += (size_t)b * m->batch_stride;
+  }
   return s;
 }
 
@@ -78,11 +91,16 @@ Mat3 subMat3(const Mat3 *m, uint32_t batch_off, uint32_t row_off,
     return empty;
   }
   float *data = m->data;
-  if (batch > 0 && rows > 0 && cols > 0) {
+  if (batch > 0u && rows > 0u && cols > 0u) {
+    assert(m->data != NULL);
+    if (m->data == NULL) {
+      Mat3 empty = {0, 0, 0, 1, 1, 1, NULL};
+      return empty;
+    }
     size_t offset = (size_t)batch_off * m->batch_stride +
                     (size_t)row_off * m->row_stride +
                     (size_t)col_off * m->col_stride;
-    if (offset > 0)
+    if (offset > 0u)
       data += offset;
   }
   Mat3 sub = {
@@ -251,6 +269,8 @@ static void copyMat3Disjoint(Mat3 *dst, const Mat3 *src) {
 typedef struct {
   Mat3 *dst;
   const Mat3 *src;
+  float *scratch;
+  uint32_t slots;
 } CopyMat3SlicesContext;
 
 static void copyMat3DisjointSlices(void *context, uint32_t b0, uint32_t b1) {
@@ -262,7 +282,31 @@ static void copyMat3DisjointSlices(void *context, uint32_t b0, uint32_t b1) {
   }
 }
 
+// Each task owns one packed slice for its entire batch range. No worker
+// needs to allocate after another worker has begun writing the destination.
+static void copyMat3SnapshotSlices(void *context, uint32_t s0, uint32_t s1) {
+  const CopyMat3SlicesContext *c = (const CopyMat3SlicesContext *)context;
+  const uint32_t B = c->src->batch, M = c->src->rows, N = c->src->cols;
+  const size_t slice_elems = (size_t)M * (size_t)N;
+  for (uint32_t slot = s0; slot < s1; ++slot) {
+    Mat2 tmp = {M, N, N, 1, c->scratch + (size_t)slot * slice_elems};
+    uint32_t b0 = (uint32_t)((uint64_t)slot * B / c->slots);
+    uint32_t b1 = (uint32_t)((uint64_t)(slot + 1u) * B / c->slots);
+    for (uint32_t b = b0; b < b1; ++b) {
+      Mat2 ds = sliceMat3(c->dst, b);
+      Mat2 ss = sliceMat3(c->src, b);
+      copyMat2(&tmp, &ss);
+      copyMat2(&ds, &tmp);
+    }
+  }
+}
+
 void copyMat3(Mat3 *dst, const Mat3 *src) {
+  mat3CopyWithAllocator(dst, src, malloc);
+}
+
+void mat3CopyWithAllocator(Mat3 *dst, const Mat3 *src,
+                           void *(*allocate)(size_t)) {
   assert(dst != NULL && src != NULL);
   if (dst == NULL || src == NULL)
     return;
@@ -314,11 +358,12 @@ void copyMat3(Mat3 *dst, const Mat3 *src) {
     return;
   }
 
-  // Single-batch overlapping view reduces directly to 2-D `copyMat2`.
-  if (B == 1) {
-    Mat2 ds = sliceMat3(dst, 0);
-    Mat2 ss = sliceMat3(src, 0);
-    copyMat2(&ds, &ss);
+  // Single-batch overlapping view reduces directly to 2-D
+  // `mat2CopyWithAllocator`.
+  if (B == 1u) {
+    Mat2 ds = sliceMat3(dst, 0u);
+    Mat2 ss = sliceMat3(src, 0u);
+    mat2CopyWithAllocator(&ds, &ss, allocate);
     return;
   }
 
@@ -366,20 +411,39 @@ void copyMat3(Mat3 *dst, const Mat3 *src) {
       dst_off_ok && src_off_ok && dst_rc_off < dst->batch_stride &&
       src_rc_off < src->batch_stride) {
     const uint64_t slice_work = (uint64_t)M * (uint64_t)N;
-    if (slice_work < MAT2_ELEMENTWISE_THREAD_MIN_WORK ||
-        B >= mat2ActiveThreads()) {
-      CopyMat3SlicesContext sc = {dst, src};
-      uint64_t total_work =
-          slice_work <= UINT64_MAX / B ? slice_work * B : UINT64_MAX;
+    const uint64_t total_work =
+        slice_work <= UINT64_MAX / B ? slice_work * B : UINT64_MAX;
+    const int transpose = M == N && dst->row_stride == src->col_stride &&
+                          dst->col_stride == src->row_stride;
+    CopyMat3SlicesContext sc = {dst, src, NULL, 1u};
+    if (!transpose && slice_work > MAT_COPY_STACK_FLOATS) {
+      // Independent per-slice allocations could leave earlier batches
+      // modified on OOM. Reserve all concurrent scratch before the first write.
+      if (total_work >= MAT2_ELEMENTWISE_THREAD_MIN_WORK) {
+        const uint32_t threads = mat2ActiveThreads();
+        if (threads > 1u &&
+            (slice_work < MAT2_ELEMENTWISE_THREAD_MIN_WORK || B >= threads))
+          sc.slots = B < threads ? B : threads;
+      }
+      if (slice_work > (uint64_t)(SIZE_MAX / sizeof(float)) / sc.slots)
+        return;
+      sc.scratch = allocate != NULL
+                       ? (float *)allocate((size_t)slice_work *
+                                           (size_t)sc.slots * sizeof(float))
+                       : NULL;
+      if (sc.scratch == NULL)
+        return;
+      mat2ParallelRowsChunked(sc.slots, 1u, total_work,
+                              MAT2_ELEMENTWISE_THREAD_MIN_WORK,
+                              copyMat3SnapshotSlices, &sc);
+      free(sc.scratch);
+    } else if (slice_work < MAT2_ELEMENTWISE_THREAD_MIN_WORK ||
+               B >= mat2ActiveThreads()) {
       mat2ParallelRowsChunked(B, 1u, total_work,
                               MAT2_ELEMENTWISE_THREAD_MIN_WORK,
                               copyMat3DisjointSlices, &sc);
     } else {
-      for (uint32_t b = 0; b < B; ++b) {
-        Mat2 ds = sliceMat3(dst, b);
-        Mat2 ss = sliceMat3(src, b);
-        copyMat2(&ds, &ss);
-      }
+      copyMat3DisjointSlices(&sc, 0u, B);
     }
     return;
   }
@@ -392,12 +456,12 @@ void copyMat3(Mat3 *dst, const Mat3 *src) {
     return;
   }
   const size_t total_elems = (size_t)(bm * (uint64_t)N);
-  float stack_tmp[1024];
+  float stack_tmp[MAT_COPY_STACK_FLOATS];
   float *tmp = stack_tmp;
   int heap_alloc = 0;
-  if (total_elems > 1024u) {
-    tmp = (float *)malloc(total_elems * sizeof(float));
-    assert(tmp != NULL);
+  if (total_elems > MAT_COPY_STACK_FLOATS) {
+    tmp = allocate != NULL ? (float *)allocate(total_elems * sizeof(float))
+                           : NULL;
     if (tmp == NULL)
       return;
     heap_alloc = 1;
@@ -455,6 +519,10 @@ void copySubMat3(Mat3 *dst, uint32_t dst_batch, uint32_t dst_row,
   }
   if (batch == 0 || rows == 0 || cols == 0)
     return;
+  assert(dst->data != NULL && src->data != NULL);
+  if (dst->data == NULL || src->data == NULL) {
+    return;
+  }
   Mat3 s = subMat3(src, src_batch, src_row, src_col, batch, rows, cols);
   Mat3 d = subMat3(dst, dst_batch, dst_row, dst_col, batch, rows, cols);
   copyMat3(&d, &s);

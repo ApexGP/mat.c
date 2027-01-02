@@ -71,14 +71,21 @@ cc -std=c11 -O3 -Imat/include app.c -Llib -lmat -pthread -o app
 
 ### Makefile Target Guide
 
+Make tracks compiler and build-flag configuration stamps under `obj/`, `lib/`,
+and `bin/`, and compiles objects with `-MMD -MP` header dependency tracking
+(handling deleted or renamed headers cleanly). Changing `CC`, `EXTRA_CFLAGS`, or
+`OBJ` rebuilds affected artifacts, including when switching back to defaults.
+Comparison-only flags (`COMPARE_CFLAGS`, `COMPARE_LDLIBS`) affect only
+`bin/benchmark/compare/bench_compare`.
+
 | Target / Variable | Description |
 | --- | --- |
 | `make` / `make all` | Build `bin/main` (built-in smoke benchmark from `main.c`). |
 | `make lib` | Build the static library `lib/libmat.a` from `mat/src/`. |
 | `make bench` | Build all standard benchmarks in `bin/benchmark/{mat2,mat3}/` (excludes `benchmark/compare/`). |
 | `make bench-compare` | Build and run the optional cross-library comparison benchmark `bin/benchmark/compare/bench_compare` (isolated from `make bench` and `libmat.a`). Auto-enables Apple Accelerate on macOS; standalone by default on Linux. |
-| `make test` | Build and run every test binary (`bin/test_internal`, `bin/test_mat`, `bin/test_mat3`). |
-| `make sanitize` | Build and run tests under ASan + UBSan (`-O2 -g -fsanitize=address,undefined`). |
+| `make test` | Build and run every test binary (`bin/test_copy_failure`, `bin/test_internal`, `bin/test_mat`, `bin/test_mat3`). |
+| `make sanitize` | Build and run tests under ASan + UBSan (`-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined`). |
 | `make tsan` | Build and run tests under ThreadSanitizer (`-O2 -g -fsanitize=thread`). |
 | `make run` | Build (if stale) and run `bin/main`. |
 | `make hot` | Watch `.c`/`.h` sources and re-run `make run` on save (`entr` on POSIX, `watchexec` on Windows). |
@@ -1216,9 +1223,10 @@ make bench-compare \
   COMPARE_LDLIBS="-L/opt/homebrew/opt/openblas/lib -lopenblas"
 ```
 
-> When switching `COMPARE_CFLAGS`/`COMPARE_LDLIBS` on an already-built binary,
-> remove `bin/benchmark/compare/bench_compare` first (or pass `-B` to `make`)
-> so `bench_compare` relinks with the new backend.
+> Make tracks `COMPARE_CFLAGS` and `COMPARE_LDLIBS` via a config stamp, so
+> switching comparison backends automatically relinks
+> `bin/benchmark/compare/bench_compare` without cleaning or rebuilding
+> `lib/libmat.a`.
 
 See [Benchmarks.md](Benchmarks.md) for detailed methodology and results.
 

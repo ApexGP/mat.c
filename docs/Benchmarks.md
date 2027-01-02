@@ -32,7 +32,8 @@ the fastest elapsed time across `iters` runs:
 `libmat.a` remains zero-dependency. On macOS, `make bench-compare` links Apple
 Accelerate (`-DMAT_COMPARE_ACCELERATE -framework Accelerate`) by default;
 OpenBLAS is reserved via `-DMAT_COMPARE_OPENBLAS` (`COMPARE_CFLAGS` /
-`COMPARE_LDLIBS`), and building without either macro runs standalone.
+`COMPARE_LDLIBS`), and building without either macro reports timings only. The
+comparison fails if a reference difference is non-finite or exceeds tolerance.
 
 Typical baseline commands (using `4096 x 4096` for `Mat2` elementwise so each
 64 MB operand exceeds last-level cache and matches `Mat3 [64, 512, 512]`):
@@ -604,7 +605,8 @@ tolerances:
 
 | Target | Source | Role |
 |---|---|---|
-| `bin/test_internal` | `tests/test_internal.c` | Private arithmetic invariants, SIMD `packA`/`packB`, and `packB` allocation |
+| `bin/test_copy_failure` | `tests/test_copy_failure.c` | Atomic OOM on snapshot copies (`Mat2`/`Mat3`), parallel slice reuse, allocation-free transpose |
+| `bin/test_internal` | `tests/test_internal.c` | Private arithmetic invariants, SIMD `packA`/`packB`, `packB` allocation, init order, sum boundaries |
 | `bin/test_mat` | `tests/test_mat.c` | `Mat2` GEMM/Tiny/GEMV/Skinny, bias, Higham precision, bcast/NT/block-map, reductions, concurrency |
 | `bin/test_mat3` | `tests/test_mat3.c` | `Mat3` views, batched GEMM/bias/Tiny/GEMV, bcast/NT/block-map, reductions, concurrency |
 | `cpp17_check` (manual/CI) | `tests/test_cpp17.cpp` | C++17 `extern "C"` headers (`reduce.h`, `MatBlock[2]Fn`, bcast, bias) and `lib/libmat.a` linkage |
@@ -619,7 +621,7 @@ tolerances:
 | **Elementwise & NT Streaming** | `test_mat`, `test_mat3` | `subtract`/`mulElem` (`test_sub_mul_elem{2,3}`), `>= 8M` NT (`test_large_nt_streaming{2,3}`), wide/tall flattening (`test_ew2_wide_and_tall_flat`, `test_wide_short_inplace3`), packed batch NT (`test_large_batch_packed_nt3`), non-packed floor (`test_small_slice_nonpacked_bcast3`). |
 | **Broadcast & Block-Map (P1)** | `test_mat`, `test_mat3` | NumPy broadcast (`add`/`sub`/`mulElem`/`axpy`/`map`) and `MatBlock`/`MatBlock2` (seq/par, in-place, strided) via `test_ew2_broadcast`, `test_ew3_broadcast`, `test_map_block2`, `test_map_block3`. |
 | **Reductions (Full & Axis)** | `test_mat`, `test_mat3` | Full `sum`/`mean`/`max` and axis `reduceSum`/`reduceMean`/`reduceMax`/`argmax` (keepdim, NaN propagation, first-NaN tie-break, strided/tall MT) via `test_reduce{2,3}`. |
-| **Copy, Transpose & IEEE-754 Bits** | `test_mat`, `test_mat3` | `pad=0` SIMD transpose edges, `2048^2` misaligned NT transpose (`>= 4M`), `-0.0f`/qNaN/subnormal bit preservation, 8-dir & 3-D overlaps, MT in-place square transpose. |
+| **Copy, Transpose & IEEE-754 Bits** | `test_mat`, `test_mat3`, `test_copy_failure` | `pad=0` SIMD transpose, `2048^2` NT transpose, IEEE-754 bit preservation, 2-D/3-D overlaps, atomic OOM, MT in-place square transpose, `NULL`-data guards. |
 | **Runtime & Concurrency** | `test_mat`, `test_mat3` | Strict `MAT2_NUM_THREADS` parsing (`test_env_num_threads_parsing`), pool teardown/rebuild (`2->4->1->3->auto`), 6-thread concurrent reentrancy stress across GEMM and transpose. |
 | **Internal Invariants & C++17** | `test_internal`, `test_cpp17` | Overflow-safe helpers, SIMD `pack_a`/`pack_b`, `packB` fallbacks, and C++17 `extern "C"` linkage (`reduce.h`, `MatBlock[2]Fn`, broadcast, bias). |
 
@@ -632,7 +634,7 @@ checks before submitting changes:
 # 1. Release unit & stress suite (-O3)
 make test
 
-# 2. AddressSanitizer + UndefinedBehaviorSanitizer (-O2 -g -fsanitize=address,undefined)
+# 2. AddressSanitizer + UndefinedBehaviorSanitizer (-O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined)
 make sanitize
 
 # 3. ThreadSanitizer (-O2 -g -fsanitize=thread; P1 Apple M5 wall time: 33.68s)
@@ -642,7 +644,7 @@ make tsan
 clang-format --dry-run --Werror \
   main.c mat/include/*.h mat/src/*.h mat/src/*/*.h mat/src/*/*.c \
   vendor/rng/*.h vendor/rng/*.c vendor/timer/*.h \
-  tests/*.c tests/*.cpp benchmark/*/*.c
+  tests/*.h tests/*.c tests/*.cpp benchmark/*/*.c
 ```
 
 #### `x86_64` AVX2 cross-compilation checks (from macOS arm64)
@@ -708,10 +710,10 @@ c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Imat/include \
 | Job | Runner / Toolchain | Checks |
 |---|---|---|
 | **Format** | `ubuntu-latest` / `clang-format 23.x` | `--dry-run --Werror` across all C/C++ sources and headers |
-| **Linux x86-64 (GCC)** | `ubuntu-latest` / GCC | Runtime, static, & forced-runtime AVX2; bench smoke; C++17; ASan+UBSan; TSan (`setarch -R`) |
-| **Linux x86-64 (Clang)** | `ubuntu-latest` / Clang | Runtime, static, & forced-runtime AVX2; bench smoke; C++17; ASan+UBSan; TSan (`setarch -R`) |
+| **Linux x86-64 (GCC)** | `ubuntu-latest` / GCC | Runtime, static, forced-runtime AVX2; incremental `NDEBUG` & `OBJ`-switch rebuilds; bench smoke; C++17; ASan+UBSan; TSan (`setarch -R`) |
+| **Linux x86-64 (Clang)** | `ubuntu-latest` / Clang | Runtime, static, forced-runtime AVX2; incremental `NDEBUG` & `OBJ`-switch rebuilds; bench smoke; C++17; ASan+UBSan; TSan (`setarch -R`) |
 | **Linux ARM64** | `ubuntu-24.04-arm` / GCC | NEON tests; bench smoke; C++17; ASan+UBSan; TSan (`setarch -R`) |
-| **macOS ARM64** | `macos-latest` / Apple Clang | NEON tests; bench smoke; C++17; ASan+UBSan; TSan; 3-mode `x86_64` cross-compile |
+| **macOS ARM64** | `macos-latest` / Apple Clang | NEON tests; bench smoke; Accelerate/standalone switches; C++17; ASan+UBSan; TSan; 3-mode `x86_64` cross-compile |
 | **Windows MSVC** | `windows-latest` / MSVC x64 | Runtime, static `/arch:AVX2`, & forced-runtime AVX2; bench smoke; C++17 |
 | **Windows MinGW** | `windows-latest` / MSYS2 UCRT64 GCC | Native `Makefile` build & test; bench smoke; C++17 |
 

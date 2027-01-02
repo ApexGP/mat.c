@@ -36,7 +36,7 @@ jobs:
           clang-format --dry-run --Werror \
             main.c mat/include/*.h mat/src/*.h mat/src/*/*.h mat/src/*/*.c \
             vendor/rng/*.h vendor/rng/*.c vendor/timer/*.h \
-            tests/*.c tests/*.cpp benchmark/*/*.c
+            tests/*.h tests/*.c tests/*.cpp benchmark/*/*.c
 
   linux-x86_64:
     name: Linux x86_64 (${{ matrix.cc }})
@@ -81,6 +81,22 @@ jobs:
             -Imat/include tests/test_cpp17.cpp lib/libmat.a -pthread -o /tmp/cpp17_check
           /tmp/cpp17_check
 
+      - name: Check incremental build configuration
+        run: |
+          trap 'rm -rf obj_a obj_b lib_cfg' EXIT
+          make CC=${{ matrix.cc }} -q lib/libmat.a
+          make CC=${{ matrix.cc }} -q all
+          status=0
+          make CC=${{ matrix.cc }} -q EXTRA_CFLAGS="-DNDEBUG" lib/libmat.a || status=$?
+          test "$status" -eq 1
+          make CC=${{ matrix.cc }} OBJ=obj_a LIBDIR=lib_cfg lib
+          make CC=${{ matrix.cc }} OBJ=obj_b LIBDIR=lib_cfg EXTRA_CFLAGS="-DNDEBUG" lib
+          status=0
+          make CC=${{ matrix.cc }} -q OBJ=obj_a LIBDIR=lib_cfg lib || status=$?
+          test "$status" -eq 1
+          make CC=${{ matrix.cc }} OBJ=obj_a LIBDIR=lib_cfg lib
+          make CC=${{ matrix.cc }} -q OBJ=obj_a LIBDIR=lib_cfg lib
+
       - name: Build and test (static AVX2+FMA)
         run: |
           make clean
@@ -88,7 +104,7 @@ jobs:
             make test CC=${{ matrix.cc }} EXTRA_CFLAGS="-mavx2 -mfma"
           else
             echo "Host CPU lacks AVX2/FMA; verifying static AVX2+FMA build only."
-            make bin/test_internal bin/test_mat bin/test_mat3 CC=${{ matrix.cc }} EXTRA_CFLAGS="-mavx2 -mfma"
+            make bin/test_internal bin/test_copy_failure bin/test_mat bin/test_mat3 CC=${{ matrix.cc }} EXTRA_CFLAGS="-mavx2 -mfma"
           fi
 
       - name: Build and test (forced-runtime AVX2 per-TU)
@@ -182,6 +198,13 @@ jobs:
           bin/benchmark/mat2/bench_elementwise 512 1
           bin/benchmark/mat3/bench_mul 1
           bin/benchmark/mat3/bench_elementwise 8 128 1
+
+      - name: Switch comparison backends without cleaning
+        run: |
+          args="--threads 1 --only tiny --rounds 1"
+          make bench-compare COMPARE_ARGS="$args" | grep -F 'All cases verified cleanly.'
+          make bench-compare COMPARE_ARGS="$args" COMPARE_CFLAGS= COMPARE_LDLIBS= | grep -F 'Timing only. Correctness checks skipped'
+          make bench-compare COMPARE_ARGS="$args" | grep -F 'All cases verified cleanly.'
 
       - name: C++17 extern "C" linkage check
         run: |
@@ -298,6 +321,7 @@ jobs:
           lib /NOLOGO /OUT:lib\mat.lib @libObjs
 
           cl @cflags /Fo:obj\rt\app\        /Fe:bin\main.exe                             main.c                              obj\rt\vendor\rng.obj lib\mat.lib
+          cl @cflags /Fo:obj\rt\tests\      /Fe:bin\test_copy_failure.exe                tests\test_copy_failure.c           obj\rt\vendor\rng.obj lib\mat.lib
           cl @cflags /Fo:obj\rt\tests\      /Fe:bin\test_internal.exe                    tests\test_internal.c               obj\rt\vendor\rng.obj lib\mat.lib
           cl @cflags /Fo:obj\rt\tests\      /Fe:bin\test_mat.exe                         tests\test_mat.c                    obj\rt\vendor\rng.obj lib\mat.lib
           cl @cflags /Fo:obj\rt\tests\      /Fe:bin\test_mat3.exe                        tests\test_mat3.c                   obj\rt\vendor\rng.obj lib\mat.lib
@@ -306,6 +330,7 @@ jobs:
           cl @cflags /Fo:obj\rt\bench_mat3\ /Fe:bin\benchmark\mat3\bench_mul.exe         benchmark\mat3\bench_mul.c          obj\rt\vendor\rng.obj lib\mat.lib
           cl @cflags /Fo:obj\rt\bench_mat3\ /Fe:bin\benchmark\mat3\bench_elementwise.exe benchmark\mat3\bench_elementwise.c  obj\rt\vendor\rng.obj lib\mat.lib
 
+          .\bin\test_copy_failure.exe
           .\bin\test_internal.exe
           .\bin\test_mat.exe
           .\bin\test_mat3.exe

@@ -195,11 +195,11 @@ View operations are pure O(1) value transforms on the descriptor:
 | Helper | Descriptor Transformation | Notes |
 |---|---|---|
 | `transposeMat2(m)` | Swaps `rows <-> cols`, `row_stride <-> col_stride` | Zero-copy; turns row-major into col-major |
-| `subMat2(m, r0, c0, r, c)` | `data += r0*rs + c0*cs`, shrinks dims, keeps strides | Does not advance `data` when `r == 0 \|\| c == 0` (avoids UB on `NULL`/end pointers); returns empty `{0, 0, rs, cs, NULL}` on OOB after `assert` |
-| `sliceMat3(m, b)` | Returns `Mat2` at `data + b*bs` with `rows, cols, rs, cs` | Bridges `Mat3` directly into every `Mat2` op |
+| `subMat2(m, r0, c0, r, c)` | `data += r0*rs + c0*cs`, shrinks dims, keeps strides | Does not advance `data` when `r == 0 \|\| c == 0` (avoids UB on `NULL`/end pointers); returns empty `{0, 0, rs, cs, NULL}` on OOB or `{0, 0, 1, 1, NULL}` on non-empty `m->data == NULL` after `assert` |
+| `sliceMat3(m, b)` | Returns `Mat2` at `data + b*bs` (skipping pointer addition for empty views or `NULL` data) with `rows, cols, rs, cs` | Bridges `Mat3` directly into every `Mat2` op |
 | `transposeMat3(m)` | Swaps `rows <-> cols`, `row_stride <-> col_stride` | Equivalent to `permuteMat3(m, 0, 2, 1)` |
 | `permuteMat3(m, d0, d1, d2)` | Permutes both `{batch, rows, cols}` and `{bs, rs, cs}` | Can produce slices where both `rs > 1` and `cs > 1` |
-| `subMat3(m, b0, r0, c0, b, r, c)` | `data += b0*bs + r0*rs + c0*cs`, shrinks dims | Same empty-view and OOB safety guards as `subMat2` |
+| `subMat3(m, b0, r0, c0, b, r, c)` | `data += b0*bs + r0*rs + c0*cs`, shrinks dims | Same empty-view, OOB, and non-empty `NULL` data safety guards as `subMat2` |
 
 Internally, every kernel classifies a view into one of three stride regimes:
 
@@ -913,17 +913,24 @@ Two subtle properties make this test both fast and strictly sound:
     otherwise loops `b in [0, B)` on the caller thread so each large slice
     parallelizes internally inside `copyMat2` (e.g., via
     `copyMat2InPlaceSquarePairs`).
+    For non-transpose slices larger than `MAT_COPY_STACK_FLOATS` (`1024`)
+    elements that require snapshots, `copyMat3` reserves a single upfront
+    scratch buffer of up to `min(B, active_threads)` packed slices before
+    writing any destination batch (`copyMat3SnapshotSlices`), and each task
+    reuses its own slice slot across its batch range. Likewise, `copyMat2` and
+    `copyMat3` Path 5 allocate their snapshot buffer upfront before touching
+    `dst`, guaranteeing atomic OOM behavior with zero partial writes.
 
 #### Overlapping Safe Paths (`disjoint == 0`)
 
 | Priority | Overlap Pattern | Strategy | Heap Alloc |
 |---|---|---|---|
 | 0 | Exact self-copy (`data` and active strides match) | Immediate O(1) return | None |
-| 1 | `Mat3` with `B == 1` | Delegate to `copyMat2` (inherits square transpose & col-major shift) | None (unless Path 5) |
+| 1 | `Mat3` with `B == 1` | Delegate to `copyMat2` (inherits square transpose, col-major shift, & atomic OOM) | None (unless Path 5) |
 | 2 | `Mat2` square in-place transpose (`M==N`, `dst.data==src.data`, swapped strides) | `copyMat2InPlaceSquareTranspose`: symmetric block-row pairs (`copyMat2InPlaceSquarePairs`) calling ISA-dispatched `mat2EwTransposeSquareInPlaceBlockRow` (or blocked `32×32` strided swaps) | **Zero** |
 | 3 | Same-stride contiguous-row (or `Mat2` col-major) shift (`N <= rs`, and `M*rs <= bs` for `Mat3`) | Single `memmove` if packed; otherwise directional forward (`dst < src`) or backward (`dst >= src`) per-row/per-column `memmove` | **Zero** |
-| 4 | `Mat3` disjoint-slice same-base overlap (`dst.data == src.data`, equal `bs`, `dst_rc_off < bs && src_rc_off < bs`, e.g., batched in-place square transpose) | Adaptive batch-parallel (`copyMat3DisjointSlices` when `slice_work < 2^19 \|\| B >= threads`) or caller-loop delegating each slice to internally parallel `copyMat2` | **Zero** (for square/shift slices) |
-| 5 | General complex overlap (e.g., non-square in-place transpose, stride mismatch, cross-slice `permuteMat3`) | Snapshot `src -> tmp -> dst` via `copyMat*Disjoint` | Stack `tmp[1024]` (`<= 4 KB`), else `malloc` (`SIZE_MAX` checked; `Mat3` falls back to slice loop if `M*N > UINT32_MAX`) |
+| 4 | `Mat3` disjoint-slice same-base overlap (`dst.data == src.data`, equal `bs`, `dst_rc_off < bs && src_rc_off < bs`, e.g., batched in-place square transpose) | Adaptive batch-parallel (`copyMat3DisjointSlices` / `copyMat3SnapshotSlices` when `slice_work < 2^19 \|\| B >= threads`) or caller-loop delegating each slice to internally parallel `copyMat2` | **Zero** for square transposes or `<= 1024`-elem slices; otherwise one upfront reservation for up to `min(B, threads)` slices (atomic OOM) |
+| 5 | General complex overlap (e.g., non-square in-place transpose, stride mismatch, cross-slice `permuteMat3`) | Snapshot `src -> tmp -> dst` via `copyMat*Disjoint` | Stack `tmp[MAT_COPY_STACK_FLOATS]` (`1024` floats = `4 KB`), else one upfront `malloc` before any writes (`SIZE_MAX` checked; atomic OOM; `Mat3` falls back to slice loop if `M*N > UINT32_MAX`) |
 
 ---
 
@@ -1253,9 +1260,10 @@ stride support, and bitwise cross-run determinism.
      `float` SIMD vectors (`a0..a3`, 16 floats/iter NEON / 32 floats/iter AVX2),
      then widens and folds each block into `double` (`neon_sum4_to_f64` via
      `vcvt_f64_f32`; AVX2 `avx2_ps_to_pd_sum` via `_mm256_cvtps_pd` +
-     `avx2_hsum_pd`). Limiting each `float` lane to `<= 64` (NEON) / `<= 32`
-     (AVX2) additions bounds single-precision drift while sustaining full
-     memory bandwidth. After each block, an explicit zero-`<math.h>` non-finite
+     `avx2_hsum_pd`). Limiting each `float` lane to `<= 16` (NEON, 16 lanes
+     across 4 vectors) / `<= 8` (AVX2, 32 lanes across 4 vectors) FP32
+     additions per 256-float block bounds single-precision drift while
+     sustaining full memory bandwidth. After each block, an explicit zero-`<math.h>` non-finite
      check—`if (block_sum - block_sum != 0.0)`—detects intermediate `float32`
      overflow (e.g., summing large finite values near `1e38f`) or genuine
      `±Inf`/`NaN` without linking `-lm`, cleanly re-summing that 256-float

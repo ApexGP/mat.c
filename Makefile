@@ -61,7 +61,7 @@ BENCH_BINS = $(patsubst %.c,$(BIN)/%,$(BENCH_SRCS))
 TEST_OBJS = $(patsubst tests/%.c,$(OBJ)/tests/%.o,$(TEST_SRCS))
 TEST_BINS = $(patsubst tests/%.c,$(BIN)/%,$(TEST_SRCS))
 
-SAN_CFLAGS = $(filter-out -O3,$(CFLAGS)) -O2 -g -fsanitize=address,undefined
+SAN_CFLAGS = $(filter-out -O3,$(CFLAGS)) -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined
 TSAN_CFLAGS = $(filter-out -O3,$(CFLAGS)) -O2 -g -fsanitize=thread
 
 SAN_LIB_OBJS = $(patsubst %.c,$(OBJ)/san/%.o,$(LIB_SRCS) $(VENDOR_SRCS))
@@ -72,10 +72,16 @@ TSAN_LIB_OBJS = $(patsubst %.c,$(OBJ)/tsan/%.o,$(LIB_SRCS) $(VENDOR_SRCS))
 TSAN_TEST_OBJS = $(patsubst %.c,$(OBJ)/tsan/%.o,$(TEST_SRCS))
 TSAN_TEST_BINS = $(patsubst tests/%.c,$(BIN)/tsan/%,$(TEST_SRCS))
 
+OBJ_STAMP = $(OBJ)/.build-config
+LIB_STAMP = $(LIBDIR)/.lib-config
+BIN_STAMP = $(BIN)/.bin-config
+COMPARE_STAMP = $(BIN)/.compare-config
+
 DEPS = $(APP_OBJS:.o=.d) $(LIB_OBJS:.o=.d) $(VENDOR_OBJS:.o=.d) \
        $(BENCH_OBJS:.o=.d) $(TEST_OBJS:.o=.d) \
        $(SAN_LIB_OBJS:.o=.d) $(SAN_TEST_OBJS:.o=.d) \
-       $(TSAN_LIB_OBJS:.o=.d) $(TSAN_TEST_OBJS:.o=.d)
+       $(TSAN_LIB_OBJS:.o=.d) $(TSAN_TEST_OBJS:.o=.d) \
+       $(OBJ)/benchmark/compare/bench_compare.d
 
 all: $(EXE)
 
@@ -86,9 +92,9 @@ bench: $(BENCH_BINS)
 bench-compare: $(COMPARE_BIN)
 	@$(COMPARE_BIN) $(COMPARE_ARGS)
 
-$(COMPARE_BIN): $(COMPARE_SRC) $(VENDOR_OBJS) $(LIB)
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(COMPARE_CFLAGS) $(COMPARE_SRC) $(VENDOR_OBJS) $(LIB) $(LDFLAGS) $(LDLIBS) $(COMPARE_LDLIBS) -lm -o $@
+$(COMPARE_BIN): $(COMPARE_SRC) $(VENDOR_OBJS) $(LIB) $(COMPARE_STAMP)
+	@mkdir -p $(@D) $(OBJ)/benchmark/compare
+	$(CC) $(CFLAGS) $(COMPARE_CFLAGS) -MMD -MP -MF $(OBJ)/benchmark/compare/bench_compare.d $(COMPARE_SRC) $(VENDOR_OBJS) $(LIB) $(LDFLAGS) $(LDLIBS) $(COMPARE_LDLIBS) -lm -o $@
 
 test: $(TEST_BINS)
 	@for t in $(TEST_BINS); do $$t || exit 1; done
@@ -99,41 +105,78 @@ sanitize: $(SAN_TEST_BINS)
 tsan: $(TSAN_TEST_BINS)
 	@for t in $(TSAN_TEST_BINS); do $$t || exit 1; done
 
-$(LIB): $(LIB_OBJS)
+$(LIB): $(LIB_OBJS) $(LIB_STAMP)
 	@mkdir -p $(@D)
-	$(AR) $(ARFLAGS) $@ $^
+	@rm -f $@
+	$(AR) $(ARFLAGS) $@ $(LIB_OBJS)
 
-$(EXE): $(APP_OBJS) $(VENDOR_OBJS) $(LIB)
+$(EXE): $(APP_OBJS) $(VENDOR_OBJS) $(LIB) $(BIN_STAMP)
 	@mkdir -p $(@D)
-	$(CC) $(LDFLAGS) $(APP_OBJS) $(VENDOR_OBJS) $(LIB) $(LDLIBS) -o $@
+	$(CC) $(LDFLAGS) $(filter %.o %.a,$^) $(LDLIBS) -o $@
 
-$(BENCH_BINS): $(BIN)/%: $(OBJ)/%.o $(VENDOR_OBJS) $(LIB)
+$(BENCH_BINS): $(BIN)/%: $(OBJ)/%.o $(VENDOR_OBJS) $(LIB) $(BIN_STAMP)
 	@mkdir -p $(@D)
-	$(CC) $(LDFLAGS) $^ $(LDLIBS) -lm -o $@
+	$(CC) $(LDFLAGS) $(filter %.o %.a,$^) $(LDLIBS) -lm -o $@
 
-$(TEST_BINS): $(BIN)/%: $(OBJ)/tests/%.o $(VENDOR_OBJS) $(LIB)
+$(TEST_BINS): $(BIN)/%: $(OBJ)/tests/%.o $(VENDOR_OBJS) $(LIB) $(BIN_STAMP)
 	@mkdir -p $(@D)
-	$(CC) $(LDFLAGS) $^ $(LDLIBS) -lm -o $@
+	$(CC) $(LDFLAGS) $(filter %.o %.a,$^) $(LDLIBS) -lm -o $@
 
-$(OBJ)/%.o: %.c
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $< -c -MMD -o $@
+# Track per-directory build configuration so switching flags, compilers, or
+# OBJ/LIBDIR/BIN directories always rebuilds stale outputs (even within the
+# same second on Make versions with one-second timestamp resolution).
+quote = '$(subst ','"'"',$(1))'
+obj_config = printf '%s\n' $(foreach v,CC CFLAGS SAN_CFLAGS TSAN_CFLAGS,$(call quote,$(v)=$($(v))))
+lib_config = printf '%s\n' $(foreach v,OBJ CC CFLAGS AR ARFLAGS,$(call quote,$(v)=$($(v)))) $(call quote,LIB_OBJS=$(sort $(LIB_OBJS)))
+bin_config = printf '%s\n' $(foreach v,OBJ LIBDIR CC CFLAGS SAN_CFLAGS TSAN_CFLAGS LDFLAGS LDLIBS,$(call quote,$(v)=$($(v))))
+compare_config = printf '%s\n' $(foreach v,OBJ LIBDIR CC CFLAGS LDFLAGS LDLIBS COMPARE_CFLAGS COMPARE_LDLIBS,$(call quote,$(v)=$($(v))))
 
-$(BIN)/san/%: $(OBJ)/san/tests/%.o $(SAN_LIB_OBJS)
-	@mkdir -p $(@D)
-	$(CC) $(SAN_CFLAGS) $^ $(LDLIBS) -lm -o $@
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+ifneq ($(shell $(obj_config) | cmp -s - $(call quote,$(OBJ_STAMP)) 2>/dev/null && echo match),match)
+.PHONY: $(OBJ_STAMP)
+endif
+ifneq ($(shell $(lib_config) | cmp -s - $(call quote,$(LIB_STAMP)) 2>/dev/null && echo match),match)
+.PHONY: $(LIB_STAMP)
+endif
+ifneq ($(shell $(bin_config) | cmp -s - $(call quote,$(BIN_STAMP)) 2>/dev/null && echo match),match)
+.PHONY: $(BIN_STAMP)
+endif
+ifneq ($(shell $(compare_config) | cmp -s - $(call quote,$(COMPARE_STAMP)) 2>/dev/null && echo match),match)
+.PHONY: $(COMPARE_STAMP)
+endif
+endif
 
-$(OBJ)/san/%.o: %.c
-	@mkdir -p $(@D)
-	$(CC) $(SAN_CFLAGS) $< -c -MMD -o $@
+$(OBJ_STAMP):
+	@mkdir -p $(@D) && $(obj_config) > $@.tmp && mv $@.tmp $@
 
-$(BIN)/tsan/%: $(OBJ)/tsan/tests/%.o $(TSAN_LIB_OBJS)
-	@mkdir -p $(@D)
-	$(CC) $(TSAN_CFLAGS) $^ $(LDLIBS) -lm -o $@
+$(LIB_STAMP):
+	@mkdir -p $(@D) && $(lib_config) > $@.tmp && mv $@.tmp $@
 
-$(OBJ)/tsan/%.o: %.c
+$(BIN_STAMP):
+	@mkdir -p $(@D) && $(bin_config) > $@.tmp && mv $@.tmp $@
+
+$(COMPARE_STAMP):
+	@mkdir -p $(@D) && $(compare_config) > $@.tmp && mv $@.tmp $@
+
+$(OBJ)/%.o: %.c $(OBJ_STAMP)
 	@mkdir -p $(@D)
-	$(CC) $(TSAN_CFLAGS) $< -c -MMD -o $@
+	$(CC) $(CFLAGS) $< -c -MMD -MP -o $@
+
+$(BIN)/san/%: $(OBJ)/san/tests/%.o $(SAN_LIB_OBJS) $(BIN_STAMP)
+	@mkdir -p $(@D)
+	$(CC) $(SAN_CFLAGS) $(LDFLAGS) $(filter %.o %.a,$^) $(LDLIBS) -lm -o $@
+
+$(OBJ)/san/%.o: %.c $(OBJ_STAMP)
+	@mkdir -p $(@D)
+	$(CC) $(SAN_CFLAGS) $< -c -MMD -MP -o $@
+
+$(BIN)/tsan/%: $(OBJ)/tsan/tests/%.o $(TSAN_LIB_OBJS) $(BIN_STAMP)
+	@mkdir -p $(@D)
+	$(CC) $(TSAN_CFLAGS) $(LDFLAGS) $(filter %.o %.a,$^) $(LDLIBS) -lm -o $@
+
+$(OBJ)/tsan/%.o: %.c $(OBJ_STAMP)
+	@mkdir -p $(@D)
+	$(CC) $(TSAN_CFLAGS) $< -c -MMD -MP -o $@
 
 run: $(EXE)
 	@$(EXE)

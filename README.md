@@ -57,7 +57,7 @@ This project was inspired by the video below.
 ```sh
 make           # bin/main (built-in smoke benchmark)
 make lib       # lib/libmat.a
-make test      # build and run tests/ (bin/test_internal, bin/test_mat, bin/test_mat3)
+make test      # build and run tests/ (bin/test_*)
 make sanitize  # build and run tests with ASan + UBSan
 make tsan      # build and run tests with ThreadSanitizer
 make bench     # bin/benchmark/{mat2,mat3}/bench_{mul,elementwise}
